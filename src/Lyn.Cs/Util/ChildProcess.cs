@@ -1,0 +1,65 @@
+using System.ComponentModel;
+using System.Diagnostics;
+
+namespace Lyn.Util;
+
+/// <summary>
+/// Runs a child binary (sqlite3, node, dotnet csc, scheduled commands) with a hard timeout. A missing or
+/// non-executable binary fails with an error naming the path, and a child that outlives its timeout is killed
+/// with its whole process tree instead of hanging the caller.
+/// </summary>
+public static class ChildProcess
+{
+    public sealed record Result(int ExitCode, string Stdout, string Stderr);
+
+    public static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(60);
+
+    public static Result Run(ProcessStartInfo psi, string? stdin = null, TimeSpan? timeout = null)
+    {
+        psi.UseShellExecute = false;
+        psi.RedirectStandardOutput = true;
+        psi.RedirectStandardError = true;
+        psi.RedirectStandardInput = stdin is not null;
+        var limit = timeout ?? DefaultTimeout;
+
+        using var proc = Start(psi);
+        var outTask = proc.StandardOutput.ReadToEndAsync();
+        var errTask = proc.StandardError.ReadToEndAsync();
+        if (stdin is not null)
+        {
+            try
+            {
+                proc.StandardInput.Write(stdin);
+                proc.StandardInput.Close();
+            }
+            catch (IOException) { /* the child exited early; its stderr says why */ }
+        }
+        if (!proc.WaitForExit((int)Math.Min(int.MaxValue, limit.TotalMilliseconds)))
+        {
+            Kill(proc);
+            throw new TimeoutException($"'{psi.FileName}' did not finish within {limit.TotalSeconds:0.#}s and was killed");
+        }
+        proc.WaitForExit(); // flush the redirected streams
+        return new Result(proc.ExitCode, outTask.GetAwaiter().GetResult(), errTask.GetAwaiter().GetResult());
+    }
+
+    /// <summary>Process.Start with an error that names the binary when it is missing or not executable.</summary>
+    public static Process Start(ProcessStartInfo psi)
+    {
+        try
+        {
+            return Process.Start(psi) ?? throw new InvalidOperationException($"Could not start '{psi.FileName}'");
+        }
+        catch (Win32Exception ex)
+        {
+            throw new InvalidOperationException(
+                $"Could not start '{psi.FileName}': {ex.Message}. Check that it is installed, on PATH and executable.", ex);
+        }
+    }
+
+    public static void Kill(Process proc)
+    {
+        try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { /* already gone */ }
+        try { proc.WaitForExit(5000); } catch { /* ignore */ }
+    }
+}

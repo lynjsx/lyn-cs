@@ -57,6 +57,8 @@ async function run() {
   }
 
   console.log('NODE LIVE HYDRATION + HTML5 DND + 422 FIELDERRORS + REACTIVE TITLE + RBAC SECURITY PASSED!');
+  // Live polling timers would keep Node running after the checks: end here so the caller never waits on them
+  process.exit(0);
   process.exit(0);
 }
 

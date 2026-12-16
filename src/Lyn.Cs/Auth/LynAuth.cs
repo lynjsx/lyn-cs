@@ -23,7 +23,7 @@ public sealed class FileTokenRevocations : ITokenRevocations
     {
         _path = Path.GetFullPath(filePath);
         string? dir = Path.GetDirectoryName(_path);
-        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+        if (!string.IsNullOrEmpty(dir)) Lyn.Util.PrivateFiles.EnsureDir(dir);
     }
 
     public void Revoke(string jti, long expiresAtUnix)
@@ -34,7 +34,7 @@ public sealed class FileTokenRevocations : ITokenRevocations
             long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
             foreach (var k in map.Where(kv => kv.Value < now).Select(kv => kv.Key).ToList()) map.Remove(k);
             map[jti] = expiresAtUnix;
-            File.WriteAllText(_path, LynJson.Stringify(map), Encoding.UTF8);
+            Lyn.Util.PrivateFiles.WriteAllText(_path, LynJson.Stringify(map));
         }
     }
 
@@ -185,13 +185,52 @@ public static class LynAuth
             found = RegisteredUsersRaw().FirstOrDefault(u =>
                 u.TryGetValue(identifierCol, out var v) && string.Equals(v?.ToString(), identifier, StringComparison.OrdinalIgnoreCase));
         }
-        if (found is null) return null;
-        string? stored = found.GetValueOrDefault(PasswordColumn)?.ToString()
-            ?? found.GetValueOrDefault("password_hash")?.ToString();
-        if (string.IsNullOrEmpty(stored) || !VerifyPassword(password, stored)) return null;
+        string? stored = found?.GetValueOrDefault(PasswordColumn)?.ToString()
+            ?? found?.GetValueOrDefault("password_hash")?.ToString();
+        if (found is null || string.IsNullOrEmpty(stored))
+        {
+            // Same work as a real check, so the time taken doesn't tell which accounts exist
+            DummyVerify(password);
+            return null;
+        }
+        if (!VerifyPassword(password, stored)) return null;
+        if (NeedsRehash(stored)) RehashStored(found, password);
         var clean = StripPassword(found);
         Login(clean);
         return clean;
+    }
+
+    private static readonly Lazy<string> DummyHashValue = new(() => HashPassword("lyn-dummy-timing-password"));
+
+    /// <summary>Runs a password check against a dummy hash at the default cost (for unknown accounts).</summary>
+    public static void DummyVerify(string? password) => VerifyPassword(password ?? "", DummyHashValue.Value);
+
+    // Login with a hash made at a lower cost (or the old format): store a hash at today's cost
+    private static void RehashStored(Dictionary<string, object?> found, string password)
+    {
+        try
+        {
+            object? id = found.GetValueOrDefault(IdColumn);
+            if (id is null) return;
+            string col = found.ContainsKey(PasswordColumn) ? PasswordColumn : "password_hash";
+            string fresh = HashPassword(password);
+            if (LynDb.HasConnection() && LynDb.HasTable(TableName))
+            {
+                LynDb.Table(TableName).Where(IdColumn, id).Update(new Dictionary<string, object?> { [col] = fresh });
+                return;
+            }
+            // Users registered in memory (RegisterUsers) are upgraded in place
+            lock (UsersLock)
+            {
+                foreach (var u in RegisteredUsers)
+                    if (string.Equals(u.GetValueOrDefault(IdColumn)?.ToString(), id.ToString(), StringComparison.Ordinal))
+                        u[col] = fresh;
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine("[lyn] password rehash failed: " + ex.Message);
+        }
     }
 
     public static void DefineGate(string ability, Func<object, bool>? gate)
@@ -256,10 +295,16 @@ public static class LynAuth
         if (string.IsNullOrEmpty(s)) s = LynEnv.Get("LYN_APP_SECRET");
         if (!string.IsNullOrEmpty(s))
         {
-            if (Encoding.UTF8.GetByteCount(s) < 32 && !_warnedShort)
+            if (Encoding.UTF8.GetByteCount(s) < 32)
             {
-                _warnedShort = true;
-                Console.Error.WriteLine("[lyn] WARNING: LYN_APP_SECRET is shorter than 32 bytes; use a long random value.");
+                // A short key can be guessed offline from any signed token: refuse it where it matters
+                if (LynConfig.IsProductionEnv())
+                    throw new InvalidOperationException("LYN_APP_SECRET must be at least 32 bytes in production: refusing to sign or verify with a short key");
+                if (!_warnedShort)
+                {
+                    _warnedShort = true;
+                    Console.Error.WriteLine("[lyn] WARNING: LYN_APP_SECRET is shorter than 32 bytes; use a long random value.");
+                }
             }
             return s;
         }
@@ -319,20 +364,49 @@ public static class LynAuth
         return Convert.ToHexString(dk).ToLowerInvariant();
     }
 
-    // --- Stateless HMAC-SHA256 Sessions & Revocable Bearer Tokens ---
+    // --- Stateless HMAC-SHA256 tokens with a purpose: sessions, Bearer tokens, the Admin cookie ---
 
-    public static string EncodeSession(Dictionary<string, object?> payload, long ttlSeconds = 8 * 3600)
+    /// <summary>Purpose of app session tokens (EncodeSession / DecodeSession).</summary>
+    public const string SessionPurpose = "session";
+    /// <summary>Purpose of Bearer API tokens (IssueToken / VerifyToken).</summary>
+    public const string ApiPurpose = "api";
+    /// <summary>Purpose of the Lyn Admin session cookie.</summary>
+    public const string AdminPurpose = "admin";
+
+    private static readonly HashSet<string> ReservedClaims = new(StringComparer.Ordinal) { "_exp", "_aud", "_jti" };
+
+    /// <summary>
+    /// Signs claims for one purpose ("session", "api", "admin", "password-reset", ...). The token carries the
+    /// purpose, an expiry and a random id, so it can be revoked, and a token minted for one purpose is refused
+    /// for every other.
+    /// </summary>
+    public static string SignToken(string purpose, Dictionary<string, object?> claims, long ttlSeconds)
     {
-        var data = new Dictionary<string, object?>(payload, StringComparer.Ordinal)
-        {
-            ["_exp"] = DateTimeOffset.UtcNow.ToUnixTimeSeconds() + ttlSeconds
-        };
+        if (string.IsNullOrWhiteSpace(purpose)) throw new ArgumentException("Token purpose is required", nameof(purpose));
+        var data = new Dictionary<string, object?>(StringComparer.Ordinal);
+        foreach (var kv in claims) if (!ReservedClaims.Contains(kv.Key)) data[kv.Key] = kv.Value;
+        data["_aud"] = purpose.Trim();
+        data["_jti"] = Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
+        data["_exp"] = DateTimeOffset.UtcNow.ToUnixTimeSeconds() + Math.Max(1, ttlSeconds);
         string b64 = Base64UrlEncode(Encoding.UTF8.GetBytes(LynJson.Stringify(data)));
         string sig = HmacHex(b64, Secret());
         return $"{b64}.{sig}";
     }
 
-    public static Dictionary<string, object?>? DecodeSession(string? token)
+    /// <summary>The claims of a valid, unexpired, unrevoked token minted for <paramref name="purpose"/>, else null.</summary>
+    public static Dictionary<string, object?>? VerifyToken(string purpose, string? token)
+    {
+        var parsed = DecodeSigned(token);
+        if (parsed is null) return null;
+        if (parsed.GetValueOrDefault("_aud") as string != purpose) return null;
+        string? jti = parsed.GetValueOrDefault("_jti") as string;
+        if (string.IsNullOrEmpty(jti) || IsRevoked(jti)) return null;
+        foreach (string k in ReservedClaims) parsed.Remove(k);
+        return parsed;
+    }
+
+    // Signature and expiry only: callers check the purpose and revocation
+    private static Dictionary<string, object?>? DecodeSigned(string? token)
     {
         if (string.IsNullOrEmpty(token) || token.Length > 16_384) return null;
         int dot = token.IndexOf('.');
@@ -347,42 +421,52 @@ public static class LynAuth
             if (!parsed.TryGetValue("_exp", out var expObj) || expObj is null) return null;
             long exp = Convert.ToInt64(expObj);
             if (DateTimeOffset.UtcNow.ToUnixTimeSeconds() > exp) return null;
-            parsed.Remove("_exp");
             return parsed;
         }
         catch { return null; }
     }
 
-    public static string IssueToken(Dictionary<string, object?> claims, long ttlSeconds = 24 * 3600)
+    private static bool IsRevoked(string jti)
     {
-        var data = new Dictionary<string, object?>(claims, StringComparer.Ordinal)
-        {
-            ["jti"] = Convert.ToHexString(RandomNumberGenerator.GetBytes(12)).ToLowerInvariant()
-        };
-        return EncodeSession(data, ttlSeconds);
+        if (_tokenRevocations is not null && _tokenRevocations.IsRevoked(jti)) return true;
+        return MemRevocations.TryGetValue(jti, out long exp) && exp >= DateTimeOffset.UtcNow.ToUnixTimeSeconds();
     }
 
-    public static Dictionary<string, object?>? VerifyToken(string? token)
-    {
-        var claims = DecodeSession(token);
-        if (claims is null) return null;
-        string? jti = claims.GetValueOrDefault("jti")?.ToString();
-        if (!string.IsNullOrEmpty(jti))
-        {
-            if (_tokenRevocations is not null && _tokenRevocations.IsRevoked(jti)) return null;
-            if (MemRevocations.TryGetValue(jti, out long exp) && exp >= DateTimeOffset.UtcNow.ToUnixTimeSeconds()) return null;
-        }
-        return claims;
-    }
+    /// <summary>An app session token (purpose "session"), revocable with RevokeToken (logout).</summary>
+    public static string EncodeSession(Dictionary<string, object?> payload, long ttlSeconds = 8 * 3600) =>
+        SignToken(SessionPurpose, payload, ttlSeconds);
 
-    public static void RevokeToken(string token)
+    /// <summary>The claims of a valid app session token; Bearer, Admin and other tokens are refused.</summary>
+    public static Dictionary<string, object?>? DecodeSession(string? token) => VerifyToken(SessionPurpose, token);
+
+    /// <summary>A Bearer API token (purpose "api"); its claims also carry its id as "jti".</summary>
+    public static string IssueToken(Dictionary<string, object?> claims, long ttlSeconds = 24 * 3600) =>
+        SignToken(ApiPurpose, claims, ttlSeconds);
+
+    /// <summary>The claims of a valid Bearer API token (session and Admin tokens are refused).</summary>
+    public static Dictionary<string, object?>? VerifyToken(string? token) => VerifyToken(ApiPurpose, token);
+
+    /// <summary>Revokes any token this app signed (session, Bearer, Admin) until it would have expired.</summary>
+    public static void RevokeToken(string? token)
     {
-        var claims = DecodeSession(token);
-        string? jti = claims?.GetValueOrDefault("jti")?.ToString();
+        var claims = DecodeSigned(token);
+        string? jti = claims?.GetValueOrDefault("_jti") as string;
         if (string.IsNullOrEmpty(jti)) return;
-        long exp = DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 86400;
+        long exp = Convert.ToInt64(claims!["_exp"]);
         if (_tokenRevocations is not null) _tokenRevocations.Revoke(jti, exp);
-        else MemRevocations[jti] = exp;
+        else
+        {
+            MemRevocations[jti] = exp;
+            PruneRevocations();
+        }
+    }
+
+    private static void PruneRevocations()
+    {
+        if (MemRevocations.Count < 10_000) return;
+        long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        foreach (var kv in MemRevocations)
+            if (kv.Value < now) MemRevocations.TryRemove(kv.Key, out _);
     }
 
     // --- CSRF & OAuth 2.0 PKCE S256 ---

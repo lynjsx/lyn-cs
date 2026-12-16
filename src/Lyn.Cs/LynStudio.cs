@@ -171,6 +171,9 @@ public sealed class LynStudio
     private readonly Func<List<string>>? _globalMiddlewareNames;
     private static volatile bool _impersonating;
 
+    /// <summary>Forgets a Studio impersonation (tests and LynReset.All).</summary>
+    public static void ResetImpersonation() => _impersonating = false;
+
     public LynStudio(LynProject project, RequestProfiler profiler, Func<List<string>>? globalMiddlewareNames = null)
     {
         _project = project;

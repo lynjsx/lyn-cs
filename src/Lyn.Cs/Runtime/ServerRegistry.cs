@@ -51,7 +51,17 @@ public sealed class ServerRegistry
     }
 
     private static volatile Func<string, object?, bool>? _globalGuard;
-    private static readonly ConcurrentDictionary<string, Queue<long>> RateBuckets = new(StringComparer.Ordinal);
+    private sealed class RateBucket
+    {
+        public readonly Queue<long> Hits = new();
+        public long WindowMs;
+        public bool Dead;
+    }
+    private static readonly ConcurrentDictionary<string, RateBucket> RateBuckets = new(StringComparer.Ordinal);
+    /// <summary>Above this many tracked (function, client) keys, idle ones are swept on the next check.</summary>
+    public const int MaxRateKeys = 10_000;
+    private static long _lastSweepMs;
+    internal static int RateBucketCount => RateBuckets.Count;
 
     private readonly Dictionary<string, Entry> _entries = new(StringComparer.Ordinal);
 
@@ -86,6 +96,9 @@ public sealed class ServerRegistry
         // If annotated with [Service("billing")] and service mesh target registered, forward over signed RPC!
         if (entry.Service is not null && LynService.HasService(entry.Service.Name) && !LynService.IsLocalService(entry.Service.Name))
         {
+            // The caller's own limit applies before the call leaves this node
+            if (entry.RateLimit is not null)
+                CheckRateLimit(fnName, remoteAddr, entry.RateLimit.Max, entry.RateLimit.PerSeconds);
             return LynService.Call(entry.Service.Name, fnName, args ?? new List<object?>());
         }
 
@@ -126,6 +139,14 @@ public sealed class ServerRegistry
         if (rateLimit is not null)
         {
             CheckRateLimit(fnName, remoteAddr, rateLimit.Max, rateLimit.PerSeconds);
+        }
+
+        // Positional calls may not send more arguments than the function takes (a typo or a probe, not a call)
+        if (namedArgs is null && positionalArgs is not null)
+        {
+            int accepts = method.GetParameters().Count(p => p.ParameterType != typeof(LynRequest) && p.ParameterType != typeof(UploadedFile));
+            if (positionalArgs.Count > accepts)
+                throw new LynErrors.HttpError($"Too many arguments for '{fnName}': it takes {accepts}", 400);
         }
 
         var paramInfos = method.GetParameters();
@@ -214,13 +235,39 @@ public sealed class ServerRegistry
         string bucketKey = $"{key}:{remoteAddr}";
         long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         long windowMs = Math.Max(1, perSeconds) * 1000L;
-        var q = RateBuckets.GetOrAdd(bucketKey, _ => new Queue<long>());
-        lock (q)
+        if (RateBuckets.Count > MaxRateKeys || now - Interlocked.Read(ref _lastSweepMs) > 60_000)
+            SweepRateBuckets(now);
+        while (true)
         {
-            while (q.Count > 0 && now - q.Peek() >= windowMs) q.Dequeue();
-            if (q.Count >= max)
-                throw new LynErrors.HttpError("Too many requests", 429);
-            q.Enqueue(now);
+            var b = RateBuckets.GetOrAdd(bucketKey, _ => new RateBucket());
+            lock (b)
+            {
+                if (b.Dead) continue; // swept between the lookup and the lock: use the fresh one
+                b.WindowMs = Math.Max(b.WindowMs, windowMs);
+                var q = b.Hits;
+                while (q.Count > 0 && now - q.Peek() >= windowMs) q.Dequeue();
+                if (q.Count >= max)
+                    throw new LynErrors.HttpError("Too many requests", 429);
+                q.Enqueue(now);
+                return;
+            }
+        }
+    }
+
+    /// <summary>Drops buckets whose every hit has left its window, so one entry per client IP doesn't pile up forever.</summary>
+    private static void SweepRateBuckets(long now)
+    {
+        Interlocked.Exchange(ref _lastSweepMs, now);
+        foreach (var kv in RateBuckets)
+        {
+            var b = kv.Value;
+            lock (b)
+            {
+                while (b.Hits.Count > 0 && now - b.Hits.Peek() >= b.WindowMs) b.Hits.Dequeue();
+                if (b.Hits.Count > 0) continue;
+                b.Dead = true;
+                RateBuckets.TryRemove(new KeyValuePair<string, RateBucket>(kv.Key, b));
+            }
         }
     }
 

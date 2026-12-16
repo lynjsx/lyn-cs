@@ -29,6 +29,8 @@ public static class Validator
             input.TryGetValue(field, out object? val);
             bool nullable = ruleList.Any(r => r.Equals("nullable", StringComparison.OrdinalIgnoreCase));
             bool missing = val is null || (val is string sv && string.IsNullOrWhiteSpace(sv));
+            // With integer/numeric among the rules, min and max compare the number, not the text length
+            bool numeric = ruleList.Any(r => NumericRules.Contains(RuleName(r)));
 
             if (nullable && missing)
             {
@@ -40,10 +42,10 @@ public static class Validator
             {
                 if (rawRule.Equals("nullable", StringComparison.OrdinalIgnoreCase)) continue;
                 int colon = rawRule.IndexOf(':');
-                string rName = (colon >= 0 ? rawRule[..colon] : rawRule).Trim().ToLowerInvariant();
+                string rName = RuleName(rawRule);
                 string rArg = colon >= 0 ? rawRule[(colon + 1)..].Trim() : "";
 
-                string? err = CheckRule(field, val, missing, rName, rArg, input);
+                string? err = CheckRule(field, val, missing, rName, rArg, input, numeric);
                 if (err is not null)
                 {
                     errors[field] = err;
@@ -63,14 +65,36 @@ public static class Validator
         return validated;
     }
 
+    private static readonly HashSet<string> NumericRules = new(StringComparer.Ordinal)
+        { "int", "integer", "numeric", "number", "float", "double" };
+
+    private static string RuleName(string rawRule)
+    {
+        int colon = rawRule.IndexOf(':');
+        return (colon >= 0 ? rawRule[..colon] : rawRule).Trim().ToLowerInvariant();
+    }
+
+    private static double RuleNumber(string rule, string arg)
+    {
+        if (!double.TryParse(arg, NumberStyles.Float, CultureInfo.InvariantCulture, out double v) || double.IsNaN(v))
+            throw new ArgumentException($"Rule '{rule}' needs a number: {rule}:<n> (got '{arg}')");
+        return v;
+    }
+
     private static string? CheckRule(
         string field,
         object? val,
         bool missing,
         string rule,
         string arg,
-        Dictionary<string, object?> all)
+        Dictionary<string, object?> all,
+        bool numeric = false)
     {
+        // A misspelt rule or argument is a programming error: fail loudly instead of silently passing
+        if (rule is "min" or "max") RuleNumber(rule, arg);
+        if (rule is "regex" && arg.Length == 0) throw new ArgumentException("Rule 'regex' needs a pattern: regex:<pattern>");
+        if (!KnownRules.Contains(rule)) throw new ArgumentException($"Unknown validation rule: '{rule}'");
+
         if (rule == "required")
             return missing ? $"The {field} field is required." : null;
 
@@ -105,7 +129,10 @@ public static class Validator
                     ? null : $"The {field} must be a valid http(s) URL.";
             case "min":
             {
-                if (!double.TryParse(arg, NumberStyles.Any, CultureInfo.InvariantCulture, out double minVal)) return null;
+                double minVal = RuleNumber(rule, arg);
+                if (numeric)
+                    return !TryDouble(val, out double n) ? $"The {field} must be a number."
+                        : n >= minVal ? null : $"The {field} must be at least {arg}.";
                 if (val is string strVal)
                     return strVal.Length >= minVal ? null : $"The {field} must be at least {(int)minVal} characters.";
                 if (val is ICollection col)
@@ -116,7 +143,10 @@ public static class Validator
             }
             case "max":
             {
-                if (!double.TryParse(arg, NumberStyles.Any, CultureInfo.InvariantCulture, out double maxVal)) return null;
+                double maxVal = RuleNumber(rule, arg);
+                if (numeric)
+                    return !TryDouble(val, out double n) ? $"The {field} must be a number."
+                        : n <= maxVal ? null : $"The {field} may not be greater than {arg}.";
                 if (val is string strVal)
                     return strVal.Length <= maxVal ? null : $"The {field} may not be greater than {(int)maxVal} characters.";
                 if (val is ICollection col)
@@ -146,9 +176,15 @@ public static class Validator
                     ? null : $"The {field} confirmation does not match.";
             }
             default:
-                return null;
+                throw new ArgumentException($"Unknown validation rule: '{rule}'");
         }
     }
+
+    private static readonly HashSet<string> KnownRules = new(StringComparer.Ordinal)
+    {
+        "required", "string", "int", "integer", "numeric", "number", "float", "double", "bool", "boolean",
+        "array", "list", "email", "url", "min", "max", "in", "not_in", "regex", "confirmed",
+    };
 
     private static bool TryInt(object? val, out long result)
     {
@@ -166,6 +202,8 @@ public static class Validator
             result = Convert.ToDouble(val, CultureInfo.InvariantCulture);
             return true;
         }
-        return double.TryParse(Convert.ToString(val, CultureInfo.InvariantCulture)?.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out result);
+        // "NaN" and "Infinity" parse as doubles but are not numbers a form means
+        return double.TryParse(Convert.ToString(val, CultureInfo.InvariantCulture)?.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out result)
+            && double.IsFinite(result);
     }
 }

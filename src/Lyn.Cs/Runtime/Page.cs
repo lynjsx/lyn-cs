@@ -13,6 +13,8 @@ public static class Page
         public bool IsNotFound { get; set; }
         public string? RedirectUrl { get; set; }
         public int RedirectStatus { get; set; } = 302;
+        /// <summary>Set by redirectExternal: the target may be another site.</summary>
+        public bool RedirectExternal { get; set; }
         public Dictionary<string, string> Query { get; } = new(StringComparer.OrdinalIgnoreCase);
         public List<string> HeadTags { get; } = new();
         public Dictionary<string, string> Headers { get; } = new(StringComparer.OrdinalIgnoreCase);
@@ -117,10 +119,31 @@ public static class Page
         {
             st.RedirectUrl = trimmed;
             st.RedirectStatus = statusCode;
+            st.RedirectExternal = false;
         }
     }
 
+    /// <summary>
+    /// Page.redirect stays on this site: a local path, or an absolute URL for this request's own host or a host in
+    /// lyn.json "redirect_hosts" (anything else is sent to "/" and logged). Use redirectExternal to leave on purpose.
+    /// </summary>
     public static void Redirect(string url, int statusCode = 302) => redirect(url, statusCode);
+
+    /// <summary>Redirects to another site on purpose (http/https only).</summary>
+    public static void redirectExternal(string url, int statusCode = 302)
+    {
+        string trimmed = (url ?? "").Trim();
+        if (!Uri.TryCreate(trimmed, UriKind.Absolute, out var uri) || uri.Scheme is not ("http" or "https") || HasUnsafeChars(trimmed))
+            throw new LynErrors.HttpError("Unsafe redirect URL", 400);
+        if (Current.Value is { } st)
+        {
+            st.RedirectUrl = trimmed;
+            st.RedirectStatus = statusCode;
+            st.RedirectExternal = true;
+        }
+    }
+
+    public static void RedirectExternal(string url, int statusCode = 302) => redirectExternal(url, statusCode);
 
     /// <summary>
     /// Redirects strictly to a same-origin local path (refuses scheme-relative //evil.com, external URLs, and javascript:).
@@ -143,9 +166,17 @@ public static class Page
         return t;
     }
 
+    // Browsers read "\" as "/" in URLs ("/\evil.example" is "//evil.example") and drop tabs and newlines
+    private static bool HasUnsafeChars(string url)
+    {
+        foreach (char c in url)
+            if (c < 0x20 || c == 0x7f || c == '\\') return true;
+        return false;
+    }
+
     public static bool IsSafeRedirectUrl(string url)
     {
-        if (url.Contains('\r') || url.Contains('\n')) return false;
+        if (HasUnsafeChars(url)) return false;
         if (url.StartsWith('/') && !url.StartsWith("//", StringComparison.Ordinal)) return true;
         if (Uri.TryCreate(url, UriKind.Absolute, out var uri))
         {

@@ -21,7 +21,9 @@
     'multiple', 'hidden', 'open', 'autofocus', 'novalidate'
   ]);
   // As Lyn\Runtime\Html: attributes holding a URL (see safeUrl), and those whose values are "true" and "false"
-  const URL_ATTRS = new Set(['href', 'xlink:href', 'src', 'action', 'formaction', 'poster', 'cite', 'background', 'data', 'ping', 'manifest', 'codebase', 'longdesc', 'lowsrc', 'dynsrc']);
+  const URL_ATTRS = new Set(['href', 'xlink:href', 'src', 'action', 'formaction', 'poster', 'cite', 'background', 'data', 'ping', 'manifest', 'codebase', 'longdesc', 'lowsrc', 'dynsrc', 'srcset', 'imagesrcset']);
+  // Where data:image/ URLs are kept: attributes that load an image, never ones the browser goes to (href, action)
+  const IMAGE_ATTRS = new Set(['src', 'poster', 'srcset', 'imagesrcset', 'lowsrc', 'dynsrc']);
   const SAFE_SCHEMES = new Set(['http', 'https', 'mailto', 'tel', 'sms', 'blob']);
   const BLOCKED_URL = 'about:invalid#lyn-blocked';
   const STRING_BOOLEANS = new Set(['draggable', 'spellcheck', 'contenteditable']);
@@ -101,14 +103,23 @@
 
   /**
    * url, or about:blank when its scheme could run script on the page (javascript:) or open a page of its own
-   * (data:text/html): as Lyn\Runtime\Html::safeUrl(), which says what is kept.
+   * (data:text/html): as LynBase.SanitizeUrl on the server. data:image/ is kept only where an image loads (attr).
    */
-  function safeUrl(url) {
+  function safeUrl(url, attr) {
+    if (attr === 'srcset' || attr === 'imagesrcset') {
+      // Each candidate is "URL [descriptor]"; one unsafe URL blanks the whole list (as LynBase.SanitizeSrcset)
+      const ok = String(url).split(',').every((c) => {
+        const u = c.trim().split(/[\t\n\f\r ]+/)[0] || '';
+        return safeUrl(u, 'src') === u;
+      });
+      return ok ? url : BLOCKED_URL;
+    }
     const bare = String(url).replace(/[\x00-\x20\x7f]+/g, '');
     const m = /^([a-z][a-z0-9+.-]*):/i.exec(bare);
     if (!m) return url;
     const scheme = m[1].toLowerCase();
-    return SAFE_SCHEMES.has(scheme) || (scheme === 'data' && /^data:image\/(?:png|gif|jpe?g|webp|avif|bmp|x-icon);/i.test(bare)) ? url : BLOCKED_URL;
+    const image = IMAGE_ATTRS.has(attr);
+    return SAFE_SCHEMES.has(scheme) || (scheme === 'data' && image && /^data:image\/(?:png|gif|jpe?g|webp|avif|bmp|x-icon);/i.test(bare)) ? url : BLOCKED_URL;
   }
 
   /** A ; { or } in a style value stays part of it (as server CSS escaping). */
@@ -214,7 +225,7 @@
       el.setAttribute(attrName, '');
     } else {
       const str = isArrayLike(val) ? tokenList(val) : php.strval(val);
-      el.setAttribute(attrName, URL_ATTRS.has(lower) ? safeUrl(str) : str);
+      el.setAttribute(attrName, URL_ATTRS.has(lower) ? safeUrl(str, lower) : str);
     }
   }
 
@@ -973,7 +984,7 @@
               const dest = php.strval(val);
               if (slot.last !== dest) {
                 slot.last = dest;
-                lyn.navigate(dest, { replace: true });
+                lyn.navigate(dest, { replace: true, sameOrigin: true });
               }
             } else {
               slot.last = undefined;
@@ -1065,12 +1076,17 @@
   /**
    * href as a URL navigate() may go to, or null (reported): one a link could go to (see safeUrl), or this page's own
    * scheme on its origin. A javascript: URL would run as script on the page, and a handler that calls
-   * Page::redirect($next) with ?next= from a link someone sent is how one gets there.
+   * Page::redirect($next) with ?next= from a link someone sent is how one gets there. With sameOrigin (what
+   * Page.redirect asks for), only this page's origin: no open redirect either.
    */
-  function pageUrl(href) {
+  function pageUrl(href, sameOrigin) {
     const here = new URL(global.location.href);
     const url = new URL(href, here.href);
-    if (safeUrl(url.href) === url.href || (url.protocol === here.protocol && url.origin === here.origin)) return url;
+    if (sameOrigin && url.origin !== here.origin) {
+      report(new Error('Page.redirect to another site (' + url.origin + '): use Page.redirectExternal when that is meant'), null, 'navigate()');
+      return null;
+    }
+    if (safeUrl(url.href, 'href') === url.href || (url.protocol === here.protocol && url.origin === here.origin)) return url;
     report(new Error('a ' + url.protocol + ' URL is not a page to go to'), null, 'navigate()');
     return null;
   }
@@ -1111,7 +1127,7 @@
     navigate(href, options) {
       const opts = options || {};
       const here = new URL(global.location.href);
-      const url = pageUrl(href);
+      const url = pageUrl(href, opts.sameOrigin);
       if (!url) return;
       if (opts.shallow && !opts.reload && url.origin === here.origin && global.history) {
         const state = Object.assign({}, global.history.state || {}, { lyn: true, shallow: true });

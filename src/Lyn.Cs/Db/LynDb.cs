@@ -7,6 +7,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using Lyn.Json;
 using Lyn.Runtime;
+using Lyn.Util;
 
 namespace Lyn.Db;
 
@@ -29,12 +30,14 @@ public static class LynDb
     {
         Factories[name] = factory;
         Connections.TryRemove(name, out _);
+        DatabaseChanged();
     }
 
     public static Conn Connect(string sqlitePath, string name = "default", bool wal = false)
     {
         var c = new Conn(sqlitePath, wal, null);
         Connections[name] = c;
+        DatabaseChanged();
         return c;
     }
 
@@ -42,8 +45,16 @@ public static class LynDb
     {
         var c = new Conn(":ado:", false, dbConn);
         Connections[name] = c;
+        DatabaseChanged();
         return c;
     }
+
+    // Values read from one database must not answer for another (another tenant, another test suite)
+    private static void DatabaseChanged() => Permissions.ResetDatabaseCaches();
+
+    /// <summary>True while a transaction is open on the connection in the current flow (see Conn.InTransaction).</summary>
+    public static bool InTransaction(string connName = "default") =>
+        Connections.TryGetValue(connName, out var c) && c.InTransaction;
 
     public static bool HasConnection(string name = "default") =>
         Connections.ContainsKey(name) || Factories.ContainsKey(name);
@@ -79,6 +90,7 @@ public static class LynDb
     {
         Factories.Clear();
         Connections.Clear();
+        DatabaseChanged();
     }
 
     public static string QuoteIdent(string? name)
@@ -91,15 +103,32 @@ public static class LynDb
     public sealed class Conn
     {
         private static bool? _sqliteSafeSupported;
+        private static readonly Regex TxControlRe = new(@"^\s*(BEGIN|COMMIT|END|ROLLBACK)\b(?!\s+TO\b)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
         private readonly string _path;
         private readonly bool _wal;
         private readonly DbConnection? _ado;
         private readonly object _walLock = new();
         private bool _walApplied;
-        private int _txDepth;
+
+        // The transaction open in this flow of execution (thread or async flow), if any: its depth, the ADO
+        // transaction or the sqlite3 process that holds it, and the live notifications waiting for COMMIT.
+        private readonly AsyncLocal<TxState?> _tx = new();
+
+        private sealed class TxState
+        {
+            public int Depth;
+            public bool Manual;
+            public DbTransaction? AdoTx;
+            public SqliteSession? Cli;
+            public readonly List<(string Channel, object? Payload)> Pending = new();
+        }
 
         public bool IsAdo => _ado is not null;
         public string PathSpec => _path;
+
+        /// <summary>True while a transaction is open on this connection in the current flow: one begun by
+        /// Transaction() (nested ones and savepoints included) or by a raw BEGIN passed to Execute().</summary>
+        public bool InTransaction => _tx.Value is { Depth: > 0 };
 
         public Conn(string path, bool wal, DbConnection? ado)
         {
@@ -118,22 +147,18 @@ public static class LynDb
             if (_sqliteSafeSupported.HasValue) return _sqliteSafeSupported.Value;
             try
             {
-                var psi = new ProcessStartInfo("sqlite3") { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false };
+                var psi = new ProcessStartInfo("sqlite3");
                 psi.ArgumentList.Add("-safe");
                 psi.ArgumentList.Add(":memory:");
                 psi.ArgumentList.Add("SELECT 1;");
-                using var p = Process.Start(psi);
-                if (p is null) { _sqliteSafeSupported = false; return false; }
-                string outStr = p.StandardOutput.ReadToEnd().Trim();
-                p.WaitForExit(3000);
-                _sqliteSafeSupported = p.ExitCode == 0 && outStr == "1";
-                return _sqliteSafeSupported.Value;
+                var r = ChildProcess.Run(psi, null, TimeSpan.FromSeconds(10));
+                _sqliteSafeSupported = r.ExitCode == 0 && r.Stdout.Trim() == "1";
             }
             catch
             {
                 _sqliteSafeSupported = false;
-                return false;
             }
+            return _sqliteSafeSupported.Value;
         }
 
         public static string QuoteVal(object? val)
@@ -147,6 +172,8 @@ public static class LynDb
             if (val is decimal m) return m.ToString(CultureInfo.InvariantCulture);
             if (val is byte[] bytes) return $"X'{Convert.ToHexString(bytes)}'";
             string s = Convert.ToString(val, CultureInfo.InvariantCulture) ?? "";
+            // SQLite text stops at a NUL: the value would be stored cut short without an error
+            if (s.Contains('\0')) throw new ArgumentException("NUL byte in an SQL text value");
             foreach (char c in s)
             {
                 if (c < 0x20 || c == 0x7f || c is '\u2028' or '\u2029')
@@ -183,42 +210,44 @@ public static class LynDb
             }
         }
 
-        private static string RedactStderr(string stderr)
+        internal static string RedactStderr(string stderr)
         {
             string first = stderr.Split('\n', 2)[0].Trim();
             first = Regex.Replace(first, @"'(?:[^']|'')*'", "'…'");
             return first.Length > 300 ? first[..300] + "…" : first;
         }
 
-        private string RunSqliteCli(string sql, string template, bool asJson)
+        private ProcessStartInfo SqlitePsi(bool asJson)
         {
-            var psi = new ProcessStartInfo("sqlite3")
-            {
-                RedirectStandardInput = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false
-            };
+            var psi = new ProcessStartInfo("sqlite3");
             psi.ArgumentList.Add("-bail");
             if (SqliteSafeSupported()) psi.ArgumentList.Add("-safe");
             if (asJson) psi.ArgumentList.Add("-json");
             psi.ArgumentList.Add(_path.StartsWith('-') ? "./" + _path : _path);
+            return psi;
+        }
 
-            using var proc = Process.Start(psi) ?? throw new InvalidOperationException("sqlite3 CLI not found in PATH");
-            proc.StandardInput.WriteLine(sql);
-            proc.StandardInput.Close();
-            string stdout = proc.StandardOutput.ReadToEnd();
-            string stderr = proc.StandardError.ReadToEnd();
-            proc.WaitForExit();
-            if (proc.ExitCode != 0)
-                throw new InvalidOperationException($"SQLite error: {RedactStderr(stderr)} (SQL: {template})");
-            return stdout;
+        private string RunSqliteCli(string sql, string template, bool asJson)
+        {
+            var tx = _tx.Value;
+            if (tx is not null && tx.Depth > 0)
+            {
+                if (tx.Cli is null) throw new InvalidOperationException("The transaction was aborted by an earlier error; roll it back");
+                return tx.Cli.Run(sql, template);
+            }
+            // .timeout: wait for a lock another process (or an open transaction) holds instead of failing at once
+            var r = ChildProcess.Run(SqlitePsi(asJson), ".timeout 5000\n" + sql + "\n");
+            if (r.ExitCode != 0)
+                throw new InvalidOperationException($"SQLite error: {RedactStderr(r.Stderr)} (SQL: {template})");
+            return r.Stdout;
         }
 
         private DbCommand CreateAdoCommand(string sql, IReadOnlyList<object?>? parameters)
         {
             if (_ado!.State != ConnectionState.Open) _ado.Open();
             var cmd = _ado.CreateCommand();
+            var tx = _tx.Value;
+            if (tx?.AdoTx is not null) cmd.Transaction = tx.AdoTx;
             if (parameters is { Count: > 0 })
             {
                 var sb = new StringBuilder();
@@ -247,6 +276,8 @@ public static class LynDb
 
         public int Execute(string sql, IReadOnlyList<object?>? parameters = null)
         {
+            var ctl = TxControlRe.Match(sql);
+            if (ctl.Success) return ExecuteTxControl(ctl.Groups[1].Value.ToUpperInvariant(), sql);
             if (_ado is not null)
             {
                 using var cmd = CreateAdoCommand(sql, parameters);
@@ -308,27 +339,247 @@ public static class LynDb
             return 0;
         }
 
+        /// <summary>
+        /// Runs work in a transaction: committed when it returns, rolled back when it throws. Nested calls use
+        /// savepoints. On the sqlite3 CLI driver one sqlite3 process holds the transaction for its whole length, so
+        /// it really is one transaction (before, each statement ran in a process of its own and nothing rolled back).
+        /// Live notifications for writes inside it are sent after the outermost COMMIT, and dropped on ROLLBACK.
+        /// </summary>
         public T Transaction<T>(Func<Conn, T> work, bool immediate = false)
+        {
+            var st = _tx.Value;
+            if (st is null || st.Depth == 0)
+            {
+                st = new TxState();
+                BeginOuter(st, immediate ? "BEGIN IMMEDIATE;" : "BEGIN;");
+                try
+                {
+                    T r = work(this);
+                    CommitOuter(st);
+                    return r;
+                }
+                catch
+                {
+                    RollbackOuter(st);
+                    throw;
+                }
+            }
+
+            string sp = "lyn_sp_" + (++st.Depth);
+            int mark = st.Pending.Count;
+            try
+            {
+                RunInTx($"SAVEPOINT {sp};");
+                T r = work(this);
+                RunInTx($"RELEASE SAVEPOINT {sp};");
+                return r;
+            }
+            catch
+            {
+                try { RunInTx($"ROLLBACK TO SAVEPOINT {sp};"); RunInTx($"RELEASE SAVEPOINT {sp};"); } catch { /* the outer rollback undoes it */ }
+                if (st.Pending.Count > mark) st.Pending.RemoveRange(mark, st.Pending.Count - mark);
+                throw;
+            }
+            finally
+            {
+                st.Depth--;
+            }
+        }
+
+        private void RunInTx(string sql)
+        {
+            if (_ado is not null)
+            {
+                using var cmd = CreateAdoCommand(sql, null);
+                cmd.ExecuteNonQuery();
+            }
+            else
+            {
+                RunSqliteCli(sql, sql, false);
+            }
+        }
+
+        private void BeginOuter(TxState st, string beginSql)
         {
             if (_ado is not null)
             {
                 if (_ado.State != ConnectionState.Open) _ado.Open();
-                if (_txDepth == 0)
+                if (st.Manual)
                 {
-                    using var tx = _ado.BeginTransaction();
-                    _txDepth++;
-                    try { T r = work(this); tx.Commit(); return r; }
-                    catch { tx.Rollback(); throw; }
-                    finally { _txDepth--; }
+                    using var cmd = _ado.CreateCommand();
+                    cmd.CommandText = beginSql;
+                    cmd.ExecuteNonQuery();
                 }
-                string sp = "lyn_sp_" + (++_txDepth);
-                Execute($"SAVEPOINT {sp};");
-                try { T r = work(this); Execute($"RELEASE SAVEPOINT {sp};"); return r; }
-                catch { Execute($"ROLLBACK TO SAVEPOINT {sp};"); throw; }
-                finally { _txDepth--; }
+                else
+                {
+                    st.AdoTx = _ado.BeginTransaction();
+                }
             }
-            // In sqlite3 CLI mode, run body inside lock (individual statements are atomic)
-            return work(this);
+            else
+            {
+                EnsureWal();
+                st.Cli = new SqliteSession(SqlitePsi(true));
+                try { st.Cli.Run(beginSql, beginSql); }
+                catch { st.Cli.Dispose(); throw; }
+            }
+            st.Depth = 1;
+            _tx.Value = st;
+        }
+
+        private void CommitOuter(TxState st)
+        {
+            try
+            {
+                if (st.AdoTx is not null) st.AdoTx.Commit();
+                else if (_ado is not null) RunInTxRaw("COMMIT;");
+                else if (st.Cli is not null) st.Cli.Run("COMMIT;", "COMMIT;");
+                else throw new InvalidOperationException("The transaction was aborted by an earlier error and was rolled back");
+            }
+            catch
+            {
+                EndOuter(st);
+                throw;
+            }
+            var pending = st.Pending.ToList();
+            EndOuter(st);
+            foreach (var (ch, payload) in pending) LiveHub.Global.Notify(ch, payload);
+        }
+
+        private void RollbackOuter(TxState st)
+        {
+            try
+            {
+                if (st.AdoTx is not null) st.AdoTx.Rollback();
+                else if (_ado is not null) RunInTxRaw("ROLLBACK;");
+                else st.Cli?.Run("ROLLBACK;", "ROLLBACK;");
+            }
+            catch { /* a sqlite3 process that died already rolled back */ }
+            EndOuter(st);
+        }
+
+        private void RunInTxRaw(string sql)
+        {
+            using var cmd = _ado!.CreateCommand();
+            cmd.CommandText = sql;
+            cmd.ExecuteNonQuery();
+        }
+
+        private void EndOuter(TxState st)
+        {
+            st.Pending.Clear();
+            st.Depth = 0;
+            try { st.AdoTx?.Dispose(); } catch { /* ignore */ }
+            st.AdoTx = null;
+            st.Cli?.Dispose();
+            st.Cli = null;
+            _tx.Value = null;
+        }
+
+        // A raw BEGIN / COMMIT / ROLLBACK passed to Execute(): opens or ends a transaction the framework tracks
+        // like its own, so writes and live notifications inside it wait for COMMIT on every driver.
+        private int ExecuteTxControl(string verb, string sql)
+        {
+            var st = _tx.Value;
+            if (verb == "BEGIN")
+            {
+                if (st is { Depth: > 0 })
+                    throw new InvalidOperationException("A transaction is already open on this connection (use Transaction() to nest)");
+                BeginOuter(new TxState { Manual = true }, sql.TrimEnd().TrimEnd(';') + ";");
+                return 0;
+            }
+            if (st is null || st.Depth == 0)
+            {
+                if (verb == "ROLLBACK") return 0;
+                throw new InvalidOperationException($"{verb} without an open transaction");
+            }
+            if (!st.Manual)
+                throw new InvalidOperationException($"Raw {verb} inside Transaction(): return or throw from the callback instead");
+            if (verb == "ROLLBACK") RollbackOuter(st);
+            else CommitOuter(st);
+            return 0;
+        }
+
+        /// <summary>
+        /// Sends a live notification, or holds it until the outermost COMMIT when a transaction is open in this
+        /// flow (dropped on ROLLBACK), so no client hears about a write that never happened.
+        /// </summary>
+        public void Notify(string channel, object? payload)
+        {
+            var st = _tx.Value;
+            if (st is { Depth: > 0 }) st.Pending.Add((channel, payload));
+            else LiveHub.Global.Notify(channel, payload);
+        }
+
+        /// <summary>One sqlite3 -json process that holds a transaction open between statements.</summary>
+        private sealed class SqliteSession : IDisposable
+        {
+            private readonly Process _proc;
+            private readonly Task<string> _stderr;
+            private readonly string _nonce = Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(8)).ToLowerInvariant();
+            private bool _dead;
+
+            public SqliteSession(ProcessStartInfo psi)
+            {
+                psi.UseShellExecute = false;
+                psi.RedirectStandardInput = true;
+                psi.RedirectStandardOutput = true;
+                psi.RedirectStandardError = true;
+                _proc = ChildProcess.Start(psi);
+                _stderr = _proc.StandardError.ReadToEndAsync();
+                _proc.StandardInput.WriteLine(".timeout 5000");
+            }
+
+            public string Run(string sql, string template)
+            {
+                if (_dead) throw new InvalidOperationException("The transaction was aborted by an earlier error and was rolled back");
+                string marker = $"[{{\"__lyn_sync\":\"{_nonce}\"}}]";
+                try
+                {
+                    _proc.StandardInput.WriteLine(sql);
+                    _proc.StandardInput.WriteLine($"SELECT '{_nonce}' AS __lyn_sync;");
+                    _proc.StandardInput.Flush();
+                }
+                catch (IOException) { /* the process exited: reported below */ }
+
+                var sb = new StringBuilder();
+                var deadline = DateTime.UtcNow.AddSeconds(60);
+                while (true)
+                {
+                    var lineTask = _proc.StandardOutput.ReadLineAsync();
+                    var left = deadline - DateTime.UtcNow;
+                    if (left <= TimeSpan.Zero || !lineTask.Wait(left))
+                    {
+                        Fail();
+                        throw new TimeoutException($"SQLite did not answer within 60s (SQL: {template})");
+                    }
+                    string? line = lineTask.Result;
+                    if (line is null)
+                    {
+                        Fail();
+                        string err = _stderr.Wait(5000) ? _stderr.Result : "";
+                        throw new InvalidOperationException($"SQLite error: {RedactStderr(err)} (SQL: {template})");
+                    }
+                    if (line == marker) return sb.ToString();
+                    sb.Append(line).Append('\n');
+                }
+            }
+
+            private void Fail()
+            {
+                _dead = true;
+                ChildProcess.Kill(_proc);
+            }
+
+            public void Dispose()
+            {
+                if (!_dead)
+                {
+                    try { _proc.StandardInput.Close(); } catch { /* ignore */ }
+                    if (!_proc.WaitForExit(10_000)) ChildProcess.Kill(_proc);
+                }
+                _dead = true;
+                _proc.Dispose();
+            }
         }
 
         public Query Table(string name) => new(this, name);
@@ -542,7 +793,7 @@ public static class LynDb
             string placeholders = string.Join(", ", Enumerable.Repeat("?", vals.Count));
             string sql = $"INSERT INTO {QuoteIdent(_table)} ({string.Join(", ", cols)}) VALUES ({placeholders});";
             long id = _conn.InsertReturningId(sql, vals);
-            LiveHub.Global.Notify("table:" + _table, new Dictionary<string, object?> { ["action"] = "insert", ["id"] = id });
+            _conn.Notify("table:" + _table, new Dictionary<string, object?> { ["action"] = "insert", ["id"] = id });
             return id;
         }
 
@@ -559,9 +810,9 @@ public static class LynDb
             allBinds.AddRange(_binds);
             string sql = $"UPDATE {QuoteIdent(_table)} SET {string.Join(", ", sets)}{BuildWhereSql()};";
             int n = _conn.Execute(sql, allBinds);
-            LiveHub.Global.Notify("table:" + _table, new Dictionary<string, object?> { ["action"] = "update" });
+            _conn.Notify("table:" + _table, new Dictionary<string, object?> { ["action"] = "update" });
             if (_trackedId is not null)
-                LiveHub.Global.Notify($"table:{_table}:{_trackedId}", new Dictionary<string, object?> { ["action"] = "update", ["id"] = _trackedId });
+                _conn.Notify($"table:{_table}:{_trackedId}", new Dictionary<string, object?> { ["action"] = "update", ["id"] = _trackedId });
             return n;
         }
 
@@ -569,9 +820,9 @@ public static class LynDb
         {
             string sql = $"DELETE FROM {QuoteIdent(_table)}{BuildWhereSql()};";
             int n = _conn.Execute(sql, _binds);
-            LiveHub.Global.Notify("table:" + _table, new Dictionary<string, object?> { ["action"] = "delete" });
+            _conn.Notify("table:" + _table, new Dictionary<string, object?> { ["action"] = "delete" });
             if (_trackedId is not null)
-                LiveHub.Global.Notify($"table:{_table}:{_trackedId}", new Dictionary<string, object?> { ["action"] = "delete", ["id"] = _trackedId });
+                _conn.Notify($"table:{_table}:{_trackedId}", new Dictionary<string, object?> { ["action"] = "delete", ["id"] = _trackedId });
             return n;
         }
     }
@@ -726,8 +977,10 @@ public static class LynDb
             _connName = connName;
         }
 
-        public Model Fillable(params string[] cols) { _fillable = new HashSet<string>(cols, StringComparer.Ordinal); _guarded = null; return this; }
-        public Model Guarded(params string[] cols) { _guarded = new HashSet<string>(cols, StringComparer.Ordinal); _fillable = null; return this; }
+        // Column names compare trimmed and case-folded: SQLite treats IS_ADMIN and is_admin as one column
+        public Model Fillable(params string[] cols) { _fillable = new HashSet<string>(cols.Select(NormalizeColumn), StringComparer.Ordinal); _guarded = null; return this; }
+        public Model Guarded(params string[] cols) { _guarded = new HashSet<string>(cols.Select(NormalizeColumn), StringComparer.Ordinal); _fillable = null; return this; }
+        private static string NormalizeColumn(string c) => (c ?? "").Trim().Trim('"', '`', '[', ']').ToLowerInvariant();
         public Model Hidden(params string[] cols) { foreach (var c in cols) _hidden.Add(c); return this; }
         public Model Cast(string col, string type) { _casts[col] = type.ToLowerInvariant(); return this; }
         public Model SoftDeletes(bool enabled = true) { SoftDeletesEnabled = enabled; return this; }
@@ -765,8 +1018,9 @@ public static class LynDb
             var outMap = new Dictionary<string, object?>(StringComparer.Ordinal);
             foreach (var kv in input)
             {
-                if (_fillable is not null && !_fillable.Contains(kv.Key)) continue;
-                if (_guarded is not null && _guarded.Contains(kv.Key)) continue;
+                string norm = NormalizeColumn(kv.Key);
+                if (_fillable is not null && !_fillable.Contains(norm)) continue;
+                if (_guarded is not null && _guarded.Contains(norm)) continue;
                 outMap[kv.Key] = kv.Value;
             }
             return outMap;
@@ -819,7 +1073,7 @@ public static class LynDb
             var filtered = FilterMassAssignment(data);
             long id = Table(TableName, _connName).Insert(filtered);
             if (!string.IsNullOrEmpty(LiveChannelName))
-                LiveHub.Global.Notify(LiveChannelName, new Dictionary<string, object?> { ["action"] = "create", ["id"] = id });
+                Connection(_connName).Notify(LiveChannelName, new Dictionary<string, object?> { ["action"] = "create", ["id"] = id });
             return Find(id) ?? new Dictionary<string, object?>(filtered) { [PrimaryKey] = id };
         }
 
@@ -828,7 +1082,7 @@ public static class LynDb
             var filtered = FilterMassAssignment(data);
             int n = BaseQuery().Where(PrimaryKey, id).Update(filtered);
             if (!string.IsNullOrEmpty(LiveChannelName))
-                LiveHub.Global.Notify(LiveChannelName, new Dictionary<string, object?> { ["action"] = "update", ["id"] = id });
+                Connection(_connName).Notify(LiveChannelName, new Dictionary<string, object?> { ["action"] = "update", ["id"] = id });
             return n;
         }
 
@@ -838,7 +1092,7 @@ public static class LynDb
                 ? Table(TableName, _connName).Where(PrimaryKey, id).Update(new Dictionary<string, object?> { ["deleted_at"] = DateTime.UtcNow.ToString("O") })
                 : Table(TableName, _connName).Where(PrimaryKey, id).Delete();
             if (!string.IsNullOrEmpty(LiveChannelName))
-                LiveHub.Global.Notify(LiveChannelName, new Dictionary<string, object?> { ["action"] = "delete", ["id"] = id });
+                Connection(_connName).Notify(LiveChannelName, new Dictionary<string, object?> { ["action"] = "delete", ["id"] = id });
             return n;
         }
 

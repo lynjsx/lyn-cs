@@ -4,6 +4,8 @@ using System.Runtime.Loader;
 using System.Text;
 using System.Text.RegularExpressions;
 
+using Lyn.Util;
+
 namespace Lyn.Compiler;
 
 /// <summary>
@@ -118,6 +120,28 @@ public static class RoslynCompiler
         return refs.ToArray();
     }
 
+    /// <summary>
+    /// SDK folders (named by version, e.g. sdk/9.0.300, sdk/11.0.101), best first: the SDKs whose major version
+    /// matches the running runtime, then the rest, each group newest first. Versions are compared as versions:
+    /// as strings "9.0.300" sorts after "11.0.101", which picked an older SDK's Roslyn for the .lyncs code.
+    /// </summary>
+    public static List<string> OrderSdkDirs(IEnumerable<string> dirs, int runtimeMajor)
+    {
+        static Version Parse(string dir)
+        {
+            string name = Path.GetFileName(dir.TrimEnd('/', '\\'));
+            int dash = name.IndexOfAny(new[] { '-', '+' });
+            string core = dash >= 0 ? name[..dash] : name;
+            return Version.TryParse(core, out var v) ? v : new Version(0, 0);
+        }
+        static bool IsPrerelease(string dir) => Path.GetFileName(dir.TrimEnd('/', '\\')).IndexOfAny(new[] { '-', '+' }) >= 0;
+        return dirs
+            .OrderByDescending(d => Parse(d).Major == runtimeMajor)
+            .ThenByDescending(Parse)
+            .ThenBy(IsPrerelease)
+            .ToList();
+    }
+
     private static string? FindRoslynBinCoreDir()
     {
         var roots = new List<string>();
@@ -149,8 +173,7 @@ public static class RoslynCompiler
         {
             string sdkParent = Path.Combine(root, "sdk");
             if (!Directory.Exists(sdkParent)) continue;
-            var sdkDirs = Directory.GetDirectories(sdkParent).OrderByDescending(d => d, StringComparer.Ordinal);
-            foreach (string sd in sdkDirs)
+            foreach (string sd in OrderSdkDirs(Directory.GetDirectories(sdkParent), Environment.Version.Major))
             {
                 string cand = Path.Combine(sd, "Roslyn", "bincore");
                 if (File.Exists(Path.Combine(cand, "Microsoft.CodeAnalysis.CSharp.dll"))
@@ -170,23 +193,19 @@ public static class RoslynCompiler
                 RedirectStandardError = true,
                 UseShellExecute = false
             };
-            using var p = Process.Start(psi);
-            if (p is not null)
+            string output = ChildProcess.Run(psi, null, TimeSpan.FromSeconds(15)).Stdout;
+            var listed = new List<string>();
+            foreach (string line in output.Split('\n', StringSplitOptions.RemoveEmptyEntries))
             {
-                string output = p.StandardOutput.ReadToEnd();
-                p.WaitForExit(3000);
-                foreach (string line in output.Split('\n', StringSplitOptions.RemoveEmptyEntries).Reverse())
-                {
-                    int lb = line.IndexOf('[');
-                    int rb = line.IndexOf(']');
-                    if (lb > 0 && rb > lb)
-                    {
-                        string ver = line[..lb].Trim();
-                        string sdkBase = line.Substring(lb + 1, rb - lb - 1).Trim();
-                        string cand = Path.Combine(sdkBase, ver, "Roslyn", "bincore");
-                        if (Directory.Exists(cand)) return cand;
-                    }
-                }
+                int lb = line.IndexOf('[');
+                int rb = line.IndexOf(']');
+                if (lb > 0 && rb > lb)
+                    listed.Add(Path.Combine(line.Substring(lb + 1, rb - lb - 1).Trim(), line[..lb].Trim()));
+            }
+            foreach (string sd in OrderSdkDirs(listed, Environment.Version.Major))
+            {
+                string cand = Path.Combine(sd, "Roslyn", "bincore");
+                if (Directory.Exists(cand)) return cand;
             }
         }
         catch { /* ignore */ }
@@ -382,12 +401,11 @@ public static class RoslynCompiler
                 RedirectStandardError = true,
                 UseShellExecute = false
             };
-            using var proc = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start dotnet csc.dll");
-            string stdout = proc.StandardOutput.ReadToEnd();
-            string stderr = proc.StandardError.ReadToEnd();
-            proc.WaitForExit();
+            var run = ChildProcess.Run(psi, null, TimeSpan.FromMinutes(5));
+            string stdout = run.Stdout;
+            string stderr = run.Stderr;
 
-            if (proc.ExitCode != 0 || !File.Exists(outDll))
+            if (run.ExitCode != 0 || !File.Exists(outDll))
             {
                 string combined = (stdout + "\n" + stderr).Trim();
                 foreach (string line in combined.Split('\n'))

@@ -85,7 +85,7 @@ public static class LynCache
         public FileStore(string dir)
         {
             _dir = Path.GetFullPath(dir);
-            Directory.CreateDirectory(_dir);
+            Lyn.Util.PrivateFiles.EnsureDir(_dir); // 0700: cached values may be private
         }
 
         private string FileFor(string key) => Path.Combine(_dir, FileCompiler.Sha1Hex(key) + ".cache");
@@ -112,7 +112,7 @@ public static class LynCache
         {
             long? exp = ttlSeconds.HasValue ? DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + ttlSeconds.Value * 1000L : null;
             string json = LynJson.Stringify(new Dictionary<string, object?> { ["val"] = value, ["exp"] = exp });
-            File.WriteAllText(FileFor(key), json, Encoding.UTF8);
+            Lyn.Util.PrivateFiles.WriteAllText(FileFor(key), json);
             return value;
         }
 
@@ -181,8 +181,7 @@ public static class LynCache
 
         private object? Command(params string[] args)
         {
-            using var client = new TcpClient();
-            client.Connect(_host, _port);
+            using var client = Lyn.Util.OutboundHttp.ConnectTcp(_host, _port);
             client.ReceiveTimeout = 2000;
             client.SendTimeout = 2000;
             using var stream = client.GetStream();

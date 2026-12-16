@@ -38,7 +38,11 @@ public static class LynService
         }
     }
 
-    private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(10) };
+    /// <summary>Header carrying the V3 signature (timestamp, method, path and body).</summary>
+    public const string HeaderV3 = "X-Lyn-Service-Sig-V3";
+
+    // No redirects: a signed call must never be forwarded somewhere else with its headers
+    private static readonly HttpClient Http = Lyn.Util.OutboundHttp.Create(TimeSpan.FromSeconds(10));
     private static readonly ConcurrentDictionary<string, Target> Registry = new(StringComparer.Ordinal);
     private static readonly ConcurrentDictionary<string, long> Seen = new(StringComparer.Ordinal);
     private const int MaxSeen = 100_000;
@@ -77,26 +81,45 @@ public static class LynService
     public static string SignV2(string timestamp, string body, string secret) =>
         LynAuth.HmacHex($"{timestamp}.{body}", secret);
 
-    public static bool VerifyRequest(LynRequest? req, string? secret, long maxSkewSeconds = 300)
+    /// <summary>
+    /// V3 signature: HMAC over "&lt;unix-seconds&gt;.&lt;METHOD&gt;.&lt;path&gt;.&lt;body&gt;" (the same format as lyn-java), so a
+    /// captured call can't be replayed later, sent to another path or re-sent with another method. The path is the
+    /// receiver's RPC path (e.g. /_lyn/rpc), so a proxy prefix in the caller's base URL doesn't change it.
+    /// </summary>
+    public static string SignV3(string timestamp, string method, string path, string body, string secret) =>
+        LynAuth.HmacHex($"{timestamp}.{method.ToUpperInvariant()}.{path}.{body}", secret);
+
+    /// <summary>
+    /// Verifies a service request: X-Lyn-Service-Sig-V3 (or, when <paramref name="allowV2"/> and no V3 header is
+    /// sent, the older X-Lyn-Service-Sig-V2) over X-Lyn-Service-Ts, with the timestamp within
+    /// <paramref name="maxSkewSeconds"/> of now and each signature accepted once. Service-only nodes pass
+    /// allowV2: false. The body-only legacy header is never accepted here.
+    /// </summary>
+    public static bool VerifyRequest(LynRequest? req, string? secret, long maxSkewSeconds = 300, bool allowV2 = true)
     {
         if (req is null || string.IsNullOrEmpty(secret)) return false;
         if (req.ServiceVerified.HasValue) return req.ServiceVerified.Value;
-        bool ok = CheckV2(req, secret, maxSkewSeconds);
+        bool ok = CheckSigned(req, secret, maxSkewSeconds, allowV2);
         req.ServiceVerified = ok;
         return ok;
     }
 
-    private static bool CheckV2(LynRequest req, string secret, long maxSkewSeconds)
+    private static bool CheckSigned(LynRequest req, string secret, long maxSkewSeconds, bool allowV2)
     {
         string? ts = req.Header("x-lyn-service-ts");
-        string? sig = req.Header("x-lyn-service-sig-v2");
+        string? sig = req.Header("x-lyn-service-sig-v3");
+        bool v3 = !string.IsNullOrEmpty(sig);
+        if (!v3 && allowV2) sig = req.Header("x-lyn-service-sig-v2");
         if (string.IsNullOrEmpty(ts) || string.IsNullOrEmpty(sig)) return false;
         if (!long.TryParse(ts.Trim(), out long t)) return false;
 
         long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         long skew = Math.Max(1, maxSkewSeconds);
         if (Math.Abs(now - t) > skew) return false;
-        if (!LynAuth.SecureCompare(sig, SignV2(ts.Trim(), req.RawBody(), secret))) return false;
+        string expected = v3
+            ? SignV3(ts.Trim(), req.Method, req.Path, req.RawBody(), secret)
+            : SignV2(ts.Trim(), req.RawBody(), secret);
+        if (!LynAuth.SecureCompare(sig, expected)) return false;
 
         if (Seen.Count > MaxSeen)
         {
@@ -131,7 +154,8 @@ public static class LynService
                     string ts = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString();
                     req.Headers.TryAddWithoutValidation("X-Lyn-Service-Sig", Sign(body, target.Secret));
                     req.Headers.TryAddWithoutValidation("X-Lyn-Service-Ts", ts);
-                    req.Headers.TryAddWithoutValidation("X-Lyn-Service-Sig-V2", SignV2(ts, body, target.Secret));
+                    req.Headers.TryAddWithoutValidation("X-Lyn-Service-Sig-V2", SignV2(ts, body, target.Secret)); // older receivers
+                    req.Headers.TryAddWithoutValidation(HeaderV3, SignV3(ts, "POST", target.RpcPath, body, target.Secret));
                 }
                 req.Content = new StringContent(body, Encoding.UTF8, "application/json");
 

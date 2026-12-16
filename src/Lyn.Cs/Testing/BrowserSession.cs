@@ -22,6 +22,9 @@ public sealed class BrowserSession
     private readonly List<Dictionary<string, object?>> _rpcMocks = new();
     private bool _checkNoErrors = true;
 
+    /// <summary>How long the Node child may run before it is killed and the session fails (default 60s).</summary>
+    public int TimeoutSeconds { get; set; } = 60;
+
     public BrowserSession(LynApp app, string startUri = "/", params string[] extraUris)
     {
         _app = app;
@@ -153,24 +156,15 @@ console.log(JSON.stringify({ url: dom.window.location.href, title: dom.document.
 process.exit(0);
 """, new UTF8Encoding(false));
 
-            var psi = new ProcessStartInfo("node")
-            {
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false
-            };
+            var psi = new ProcessStartInfo("node");
             psi.ArgumentList.Add(scriptFile);
             psi.ArgumentList.Add(cfgFile);
-            using var proc = Process.Start(psi) ?? throw new InvalidOperationException("node executable not found in PATH");
-            var stderrTask = proc.StandardError.ReadToEndAsync();
-            string stdout = proc.StandardOutput.ReadToEnd();
-            if (!proc.WaitForExit(30_000))
-            {
-                try { proc.Kill(entireProcessTree: true); } catch { /* ignore */ }
-                throw new TimeoutException("BrowserSession timed out after 30s");
-            }
-            string stderr = stderrTask.GetAwaiter().GetResult();
-            if (proc.ExitCode != 0)
+            // Reads both streams while waiting, with a hard limit: a Node child that keeps running (a live poll
+            // or timer left open) is killed with its process tree instead of hanging the caller forever
+            var run = Lyn.Util.ChildProcess.Run(psi, null, TimeSpan.FromSeconds(TimeoutSeconds));
+            string stdout = run.Stdout;
+            string stderr = run.Stderr;
+            if (run.ExitCode != 0)
                 throw new InvalidOperationException($"BrowserSession failed: {(stderr + "\n" + stdout).Trim()}");
 
             var parsed = LynJson.ParseObject(stdout.Trim());

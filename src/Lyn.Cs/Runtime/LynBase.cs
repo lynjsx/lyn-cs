@@ -26,7 +26,13 @@ public abstract class LynBase
     private static readonly HashSet<string> UrlAttrs = new(StringComparer.OrdinalIgnoreCase)
     {
         "href", "src", "action", "formaction", "xlink:href", "poster", "cite", "background",
-        "data", "ping", "manifest", "codebase", "longdesc", "lowsrc", "dynsrc"
+        "data", "ping", "manifest", "codebase", "longdesc", "lowsrc", "dynsrc", "srcset", "imagesrcset"
+    };
+
+    // Where data:image/ URLs are kept: attributes that load an image, never ones the browser goes to (href, action)
+    private static readonly HashSet<string> ImageAttrs = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "src", "poster", "srcset", "imagesrcset", "lowsrc", "dynsrc"
     };
 
     private static readonly Regex AttrNameRe = new(@"^[A-Za-z_:][-A-Za-z0-9_:.]*$", RegexOptions.Compiled);
@@ -103,16 +109,39 @@ public abstract class LynBase
         return _esc(val);
     }
 
-    public static string SanitizeUrl(string? url)
+    /// <summary>
+    /// srcset / imagesrcset: each candidate is "URL [descriptor]"; one unsafe URL blanks the whole list.
+    /// </summary>
+    public static string SanitizeSrcset(string? srcset)
+    {
+        if (srcset is null) return "";
+        foreach (string candidate in srcset.Split(','))
+        {
+            string first = candidate.Trim().Split(new[] { ' ', '\t', '\n', '\f', '\r' }, 2, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? "";
+            if (SanitizeUrl(first, "src") == BlockedUrl) return BlockedUrl;
+        }
+        return srcset;
+    }
+
+    public static string SanitizeUrl(string? url) => SanitizeUrl(url, null);
+
+    /// <summary>
+    /// The URL, or the blocked placeholder when its scheme could run script (javascript:, vbscript:) or open a page
+    /// of its own (data: other than data:image/ on an attribute that loads an image).
+    /// </summary>
+    public static string SanitizeUrl(string? url, string? attr)
     {
         if (url is null) return "";
+        if (attr is not null && (attr.Equals("srcset", StringComparison.OrdinalIgnoreCase) || attr.Equals("imagesrcset", StringComparison.OrdinalIgnoreCase)))
+            return SanitizeSrcset(url);
         var sb = new StringBuilder(url.Length);
         foreach (char c in url)
             if (c > 0x20 && c != 0x7f) sb.Append(c);
         string compact = sb.ToString().ToLowerInvariant();
         if (compact.StartsWith("javascript:", StringComparison.Ordinal) || compact.StartsWith("vbscript:", StringComparison.Ordinal))
             return BlockedUrl;
-        if (compact.StartsWith("data:", StringComparison.Ordinal) && !SafeDataImageRe.IsMatch(compact))
+        if (compact.StartsWith("data:", StringComparison.Ordinal)
+            && (!SafeDataImageRe.IsMatch(compact) || (attr is not null && !ImageAttrs.Contains(attr))))
             return BlockedUrl;
         return url;
     }
@@ -143,7 +172,7 @@ public abstract class LynBase
             return parts.Count == 0 ? "" : $" style=\"{_attrEsc(string.Join("; ", parts))}\"";
         }
         if (UrlAttrs.Contains(lowerName))
-            return $" {attr}=\"{_attrEsc(SanitizeUrl(Convert.ToString(val, CultureInfo.InvariantCulture)))}\"";
+            return $" {attr}=\"{_attrEsc(SanitizeUrl(Convert.ToString(val, CultureInfo.InvariantCulture), lowerName))}\"";
         return $" {attr}=\"{_attrEsc(val)}\"";
     }
 

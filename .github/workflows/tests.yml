@@ -1,0 +1,53 @@
+name: tests
+
+# Full suite (compiler, HTTP, batteries, admin/RBAC, CLI/LSP, demo apps, hardening, Node E2E) on the supported
+# .NET SDK. The suite compiles .lyncs files with the SDK's Roslyn at run time (so the job needs the SDK, not only
+# the runtime), uses the sqlite3 CLI for LynDb, and Node for the browser-runtime tests.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: .NET ${{ matrix.dotnet }}
+    strategy:
+      fail-fast: false
+      matrix:
+        dotnet: ['11.0.x']
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      DOTNET_NOLOGO: 'true'
+      DOTNET_CLI_TELEMETRY_OPTOUT: 'true'
+      # A fresh install dir holding only this SDK, so RoslynCompiler can't pick one of the image's other SDKs
+      DOTNET_INSTALL_DIR: ${{ github.workspace }}/.dotnet
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ matrix.dotnet }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: sqlite3
+        run: |
+          command -v sqlite3 >/dev/null || { sudo apt-get update && sudo apt-get install -y sqlite3; }
+          sqlite3 --version
+      - name: Show SDKs
+        run: dotnet --list-sdks && echo "DOTNET_ROOT=$DOTNET_ROOT"
+      - name: runtime/dist is built from runtime/*.js
+        run: |
+          npm ci --no-audit --no-fund
+          node runtime/build.mjs
+          git diff --exit-code -- runtime/dist
+      - name: Tests
+        run: dotnet run --project tests/Lyn.Cs.Tests/Lyn.Cs.Tests.csproj -c Release

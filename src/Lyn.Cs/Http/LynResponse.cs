@@ -54,6 +54,17 @@ public sealed class LynResponse
         return this;
     }
 
+    /// <summary>
+    /// Sets an app session cookie the safe way: HttpOnly, SameSite=Lax, a bounded lifetime, and Secure in
+    /// production or when the request came over HTTPS. Pair with LynAuth.EncodeSession, and revoke the token
+    /// with LynAuth.RevokeToken on logout.
+    /// </summary>
+    public LynResponse WithSessionCookie(string name, string token, int maxAgeSeconds = 8 * 3600, LynRequest? req = null) =>
+        WithCookie(name, token, Math.Max(0, maxAgeSeconds), "/", httpOnly: true, secure: SecureCookieFor(req), sameSite: "Lax");
+
+    /// <summary>Whether a cookie should carry Secure: always in production, and on any HTTPS request.</summary>
+    public static bool SecureCookieFor(LynRequest? req) => LynConfig.IsProductionEnv() || req?.IsHttps == true;
+
     public LynResponse SanitizeHeaders()
     {
         var keys = Headers.Keys.ToList();

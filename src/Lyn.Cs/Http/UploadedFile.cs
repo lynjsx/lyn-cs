@@ -121,9 +121,37 @@ public sealed class UploadedFile
         return string.IsNullOrEmpty(clean) ? "upload.bin" : clean;
     }
 
+    private static readonly Dictionary<string, string> ExtensionFor = new(StringComparer.Ordinal)
+    {
+        ["image/png"] = ".png", ["image/jpeg"] = ".jpg", ["image/gif"] = ".gif", ["image/webp"] = ".webp",
+        ["application/pdf"] = ".pdf", ["application/json"] = ".json", ["text/csv"] = ".csv",
+        // Never stored under a name a web server would serve as a page: .html, .svg, .xml become .bin
+        ["text/html"] = ".bin", ["image/svg+xml"] = ".bin", ["application/xml"] = ".bin",
+        ["application/octet-stream"] = ".bin",
+    };
+
+    // Zip-based office formats and plain-text names keep the client's extension when the content agrees
+    private static readonly HashSet<string> ZipExtensions = new(StringComparer.OrdinalIgnoreCase)
+        { ".zip", ".docx", ".xlsx", ".pptx", ".odt", ".ods", ".odp", ".epub" };
+    private static readonly HashSet<string> TextExtensions = new(StringComparer.OrdinalIgnoreCase)
+        { ".txt", ".md", ".csv", ".tsv", ".log", ".json" };
+
+    /// <summary>
+    /// The extension the stored file gets: from the detected content, not the client's name, so a PNG named
+    /// avatar.html is stored as .png and an HTML page named photo.png as .bin.
+    /// </summary>
+    public string SafeExtension()
+    {
+        string detected = DetectedType();
+        string clientExt = Path.GetExtension(SafeName()).ToLowerInvariant();
+        if (detected == "application/zip") return ZipExtensions.Contains(clientExt) ? clientExt : ".zip";
+        if (detected == "text/plain") return TextExtensions.Contains(clientExt) ? clientExt : ".txt";
+        return ExtensionFor.TryGetValue(detected, out var ext) ? ext : ".bin";
+    }
+
     public string SafeFilename()
     {
-        string ext = Path.GetExtension(SafeName());
+        string ext = SafeExtension();
         string rand = Convert.ToHexString(RandomNumberGenerator.GetBytes(8)).ToLowerInvariant();
         return $"{DateTimeOffset.UtcNow.ToUnixTimeSeconds()}_{rand}{ext}";
     }
@@ -132,7 +160,14 @@ public sealed class UploadedFile
     {
         string root = Path.GetFullPath(directory);
         Directory.CreateDirectory(root);
-        string name = string.IsNullOrWhiteSpace(customName) ? SafeFilename() : Path.GetFileName(customName);
+        string name = SafeFilename();
+        if (!string.IsNullOrWhiteSpace(customName))
+        {
+            // Same cleaning as SafeName(): no directories, control characters or leading dots
+            string baseName = Path.GetFileName(customName.Replace('\\', '/'));
+            name = UnsafeNameRe.Replace(baseName, "_").TrimStart('.');
+            if (name.Length == 0) throw new ArgumentException("Invalid target file name");
+        }
         string dest = Path.GetFullPath(Path.Combine(root, name));
         if (!dest.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.Ordinal) && dest != root)
             throw new ArgumentException("Target file escapes destination directory");

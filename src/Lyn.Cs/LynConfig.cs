@@ -30,6 +30,15 @@ public sealed class LynConfig
     public bool Csrf { get; set; } = true;
     public bool ServiceOnly { get; set; }
     public long MaxBodyBytes { get; set; } = 10L * 1024L * 1024L;
+    /// <summary>Limit for RPC calls and application/json bodies (lyn.json "max_json_bytes", default 1 MiB).</summary>
+    public long MaxJsonBytes { get; set; } = 1024L * 1024L;
+    /// <summary>Proxies whose X-Forwarded-For / X-Forwarded-Proto / X-Forwarded-Host are believed: IPs or CIDR
+    /// ranges (lyn.json "trusted_proxies", LYN_TRUSTED_PROXIES). Empty: those headers are ignored.</summary>
+    public List<string> TrustedProxies { get; set; } = new();
+    /// <summary>Other hosts Page.redirect may send users to (lyn.json "redirect_hosts").</summary>
+    public List<string> RedirectHosts { get; set; } = new();
+    /// <summary>Strict-Transport-Security max-age sent on HTTPS responses; 0 = off (lyn.json "hsts": true or seconds).</summary>
+    public long HstsMaxAge { get; set; }
     public string? LoginPath { get; set; }
     public string? Bootstrap { get; set; }
 
@@ -39,9 +48,26 @@ public sealed class LynConfig
         UiDir = Path.Combine(Root, "ui");
         PublicDir = Path.Combine(Root, "public");
         CacheDir = Path.Combine(Root, ".lyn-cache");
+        // Production is decided by the environment for every way a config is made, not only Load()
+        if (IsProductionEnv())
+        {
+            Dev = false;
+            Studio = false;
+        }
+        string? proxies = LynEnv.Get("LYN_TRUSTED_PROXIES");
+        if (!string.IsNullOrWhiteSpace(proxies))
+            TrustedProxies = proxies.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList();
     }
 
     public bool StudioEnabled() => Dev && Studio && !IsProductionEnv();
+
+    /// <summary>The body limit for a request: MaxJsonBytes for RPC calls and JSON bodies, else MaxBodyBytes (0 = none).</summary>
+    public long BodyLimitFor(string path, string? contentType)
+    {
+        bool json = path == RpcPath || (contentType ?? "").Contains("json", StringComparison.OrdinalIgnoreCase);
+        if (!json || MaxJsonBytes <= 0) return MaxBodyBytes;
+        return MaxBodyBytes > 0 ? Math.Min(MaxBodyBytes, MaxJsonBytes) : MaxJsonBytes;
+    }
 
     public static void MarkProduction() => _productionMarked = true;
     public static void ResetProduction() => _productionMarked = false;
@@ -84,6 +110,13 @@ public sealed class LynConfig
             if (map.TryGetValue("csrf", out var cf) && cf is bool cfb) cfg.Csrf = cfb;
             if (map.TryGetValue("service_only", out var so) && so is bool sob) cfg.ServiceOnly = sob;
             if (map.TryGetValue("max_body_bytes", out var mb) && mb is not null) cfg.MaxBodyBytes = Convert.ToInt64(mb);
+            if (map.TryGetValue("max_json_bytes", out var mj) && mj is not null) cfg.MaxJsonBytes = Convert.ToInt64(mj);
+            if (map.TryGetValue("trusted_proxies", out var tp) && tp is List<object?> tpl)
+                cfg.TrustedProxies = tpl.Where(x => x is not null).Select(x => x!.ToString()!.Trim()).Where(x => x.Length > 0).ToList();
+            if (map.TryGetValue("redirect_hosts", out var rh) && rh is List<object?> rhl)
+                cfg.RedirectHosts = rhl.Where(x => x is not null).Select(x => x!.ToString()!.Trim().ToLowerInvariant()).Where(x => x.Length > 0).ToList();
+            if (map.TryGetValue("hsts", out var hs) && hs is not null)
+                cfg.HstsMaxAge = hs is bool hb ? (hb ? 31_536_000 : 0) : Convert.ToInt64(hs);
             if (map.TryGetValue("login_path", out var lpath) && lpath is string lpaths) cfg.LoginPath = lpaths;
             if (map.TryGetValue("bootstrap", out var bs) && bs is string bss) cfg.Bootstrap = bss;
             if (map.TryGetValue("studio_hosts", out var sh) && sh is List<object?> shl)

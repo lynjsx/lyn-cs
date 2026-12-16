@@ -116,7 +116,7 @@ public static class LynStorage
         {
             long exp = DateTimeOffset.UtcNow.ToUnixTimeSeconds() + Math.Max(1, ttlSeconds);
             string cleanKey = key.TrimStart('/');
-            string sig = LynAuth.HmacHex($"{cleanKey}:{exp}", LynAuth.Secret());
+            string sig = LynAuth.HmacHex(UrlSigningMessage(cleanKey, exp), LynAuth.Secret());
             return $"{Url(cleanKey)}?exp={exp}&sig={sig}";
         }
 
@@ -124,14 +124,17 @@ public static class LynStorage
         {
             if (DateTimeOffset.UtcNow.ToUnixTimeSeconds() > exp) return false;
             string cleanKey = key.TrimStart('/');
-            return LynAuth.SecureCompare(sig, LynAuth.HmacHex($"{cleanKey}:{exp}", LynAuth.Secret()));
+            return LynAuth.SecureCompare(sig, LynAuth.HmacHex(UrlSigningMessage(cleanKey, exp), LynAuth.Secret()));
         }
+
+        // Domain-separated: a storage-URL signature can't be mistaken for (or made from) any other HMAC under the app secret
+        internal static string UrlSigningMessage(string key, long exp) => $"lyn-storage-url\n{key}\n{exp}";
     }
 
     /// <summary>Pure-C# AWS Signature V4 S3 / Cloudflare R2 / MinIO client using built-in HttpClient + HMACSHA256.</summary>
     public sealed class S3Disk : IDisk
     {
-        private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(30) };
+        private static readonly HttpClient Http = Lyn.Util.OutboundHttp.Create(TimeSpan.FromSeconds(30));
 
         public string Bucket { get; }
         public string Region { get; }
@@ -155,7 +158,7 @@ public static class LynStorage
             string dateStamp = dt.ToString("yyyyMMdd", CultureInfo.InvariantCulture);
             string payloadHash = Sha256Hex(payload);
 
-            var uri = new Uri($"{Endpoint}/{Bucket}/{Uri.EscapeDataString(key.TrimStart('/')).Replace("%2F", "/")}");
+            var uri = new Uri(ObjectUrl(key));
             string host = uri.IsDefaultPort ? uri.Host : $"{uri.Host}:{uri.Port}";
             string canonicalUri = uri.AbsolutePath;
             string canonicalHeaders = $"host:{host}\nx-amz-content-sha256:{payloadHash}\nx-amz-date:{amzDate}\n";
@@ -209,12 +212,34 @@ public static class LynStorage
 
         private HttpResponseMessage Send(HttpMethod method, string key, byte[] payload)
         {
-            string url = $"{Endpoint}/{Bucket}/{Uri.EscapeDataString(key.TrimStart('/')).Replace("%2F", "/")}";
+            string url = ObjectUrl(key);
             using var req = new HttpRequestMessage(method, url);
             foreach (var kv in SignHeaders(method.Method, key, payload))
                 req.Headers.TryAddWithoutValidation(kv.Key, kv.Value);
             if (payload.Length > 0) req.Content = new ByteArrayContent(payload);
             return Http.Send(req);
+        }
+
+        /// <summary>
+        /// The object's URL. Keys are checked first: an empty, "." or ".." segment, a backslash or a control
+        /// character would let the request leave this bucket (".." is resolved by the URL, "../tenant-b/x" is
+        /// another bucket), so it is refused.
+        /// </summary>
+        public string ObjectUrl(string key)
+        {
+            string clean = CheckKey(key);
+            return $"{Endpoint}/{Bucket}/{Uri.EscapeDataString(clean).Replace("%2F", "/")}";
+        }
+
+        public static string CheckKey(string key)
+        {
+            string clean = (key ?? "").TrimStart('/');
+            if (clean.Length == 0 || clean.Length > 1024) throw new ArgumentException("Invalid storage key");
+            foreach (char c in clean)
+                if (c < 0x20 || c == 0x7f || c == '\\') throw new ArgumentException("Invalid storage key");
+            foreach (string seg in clean.Split('/'))
+                if (seg is "" or "." or "..") throw new ArgumentException("Invalid storage key");
+            return clean;
         }
 
         private static string Sha256Hex(byte[] data) => Convert.ToHexString(SHA256.HashData(data)).ToLowerInvariant();

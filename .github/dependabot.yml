@@ -1,0 +1,17 @@
+version: 2
+updates:
+  # NuGet: lyn-cs has no package references today; this catches any that get added
+  - package-ecosystem: "nuget"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+  # npm: the runtime build tooling (terser) in package.json
+  - package-ecosystem: "npm"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+  # GitHub Actions used by .github/workflows
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"

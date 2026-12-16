@@ -54,7 +54,7 @@
   "flatten": "flatten:r=>Array.isArray(r)?r.reduce((r,a)=>r.concat(Array.isArray(a)?a:[a]),[]):[]",
   "chunk": "chunk(r,t){if(!Array.isArray(r))return[];const a=Math.max(1,Math.trunc(toNum(t))),n=[];for(let t=0;t<r.length;t+=a)n.push(r.slice(t,t+a));return n}",
   "sortBy": "sortBy(r,e,t){if(!Array.isArray(r))return[];const s=r=>\"number\"==typeof r||\"string\"==typeof r&&\"\"!==r.trim()&&!Number.isNaN(Number(r)),n=!0===t?-1:1;return r.slice().sort((r,t)=>{const o=null==r?null:r[e],u=null==t?null:t[e];let l;if(s(o)&&s(u))l=Number(o)-Number(u);else{const r=cs.str(o).toLowerCase(),e=cs.str(u).toLowerCase();l=r<e?-1:r>e?1:0}return n*(l<0?-1:l>0?1:0)})}",
-  "withKey": "withKey(e,r,t){const a=isMap(e)?Object.assign({},e):{},i=cs.str(r);return\"__proto__\"===i?Object.defineProperty(a,i,{value:t,writable:!0,enumerable:!0,configurable:!0}):a[i]=t,a}",
+  "withKey": "withKey(e,r,t){const o={},a=(e,r)=>Object.defineProperty(o,e,{value:r,writable:!0,enumerable:!0,configurable:!0});if(isMap(e))for(const r of Object.keys(e))a(r,e[r]);return a(cs.str(r),t),o}",
   "without": "without:(r,a)=>Array.isArray(r)?r.filter(r=>!cs.eq(r,a)):[]",
   "fieldErrors": "fieldErrors(r){const t=r&&r.data&&r.data.errors,a={};if(!isMap(t))return a;for(const r of Object.keys(t)){const o=t[r];a[r]=Array.isArray(o)?o.length?o[0]:\"\":o}return a}",
   "zIndex": "zIndex:(o,t)=>(({base:0,dropdown:1e3,sticky:1100,overlay:1200,modal:1300,popover:1400,toast:1500,tooltip:1600}[cs.str(o||\"base\")]??0)+toNum(t))",
