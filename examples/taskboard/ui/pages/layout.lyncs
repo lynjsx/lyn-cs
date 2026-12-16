@@ -1,0 +1,23 @@
+public LynNode Layout(Dict props) {
+    var children = get(props, "children");
+    return (
+        <html lang="en">
+        <head>
+            <meta charset="utf-8" />
+            <meta name="viewport" content="width=device-width, initial-scale=1" />
+            <link rel="stylesheet" href="/style.css" />
+        </head>
+        <body>
+            <header class="top">
+                <strong>TaskBoard &middot; Lyn C# (.lyncs)</strong>
+                <nav>
+                    <a href="/">Board</a>
+                    <a href="/_lyn/studio">Studio</a>
+                    <a href="/_lyn/admin">Admin</a>
+                </nav>
+            </header>
+            <main>{children}</main>
+        </body>
+        </html>
+    );
+}

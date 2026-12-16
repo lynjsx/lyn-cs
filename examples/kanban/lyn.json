@@ -1,0 +1,11 @@
+{
+  "name": "sprintflow",
+  "version": "1.0.0",
+  "description": "SprintFlow — Zero-JS Multi-Page Drag-and-Drop Kanban & Project Management in Lyn C#",
+  "public": "public",
+  "studio": true,
+  "admin": {
+    "enabled": true,
+    "title": "SprintFlow Admin"
+  }
+}

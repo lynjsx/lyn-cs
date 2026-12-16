@@ -1,0 +1,494 @@
+public List<Dict> rosterListShifts() => RosterStore.Shifts();
+
+public List<Dict> rosterClaimShift(string shiftId) {
+    var updated = RosterStore.ClaimOpenShift(shiftId);
+    liveNotify("roster_shifts", dict("action", "claim", "id", shiftId));
+    return updated;
+}
+
+[Permission("roster.manage", Label = "Manage hospital shifts", Group = "Roster")]
+public List<Dict> rosterAddShift(string employeeId, string deptCode, string dayKey, string preset, string notes) {
+    var updated = RosterStore.AddShift(employeeId, deptCode, dayKey, preset, notes);
+    liveNotify("roster_shifts", dict("action", "add", "dept", deptCode));
+    return updated;
+}
+
+[Permission("roster.manage", Label = "Manage hospital shifts", Group = "Roster")]
+public List<Dict> rosterUnassignShift(string shiftId) {
+    var updated = RosterStore.UnassignShift(shiftId);
+    liveNotify("roster_shifts", dict("action", "unassign", "id", shiftId));
+    return updated;
+}
+
+[Permission("roster.manage", Label = "Manage hospital shifts", Group = "Roster")]
+public List<Dict> rosterDeleteShift(string shiftId) {
+    var updated = RosterStore.DeleteShift(shiftId);
+    liveNotify("roster_shifts", dict("action", "delete", "id", shiftId));
+    return updated;
+}
+
+public LynNode WeeklySchedule() {
+    string rawDept = Page.query("dept");
+    string initDept = truthy(rawDept) ? upper(rawDept) : "ALL";
+    string initQ = Page.query("q");
+
+    List<Dict> shifts = live("roster_shifts", rosterListShifts());
+    List<Dict> employees = state(RosterStore.Employees());
+    List<Dict> departments = state(RosterStore.Departments());
+    List<Dict> days = state(RosterStore.Days());
+    string weekLabel = RosterStore.WeekLabel();
+
+    Dict persona = context("persona", RosterStore.ActivePersona());
+    int pendingCount = context("pendingCount", RosterStore.PendingRequestsCount());
+    string toast = context("toast", "");
+
+    string deptFilter = state(initDept);
+    string search = state(initQ);
+
+    bool modalOpen = state(false);
+    int modalZ = state(1301);
+    string formEmpId = state("OPEN");
+    string formDept = state("ER");
+    string formDay = state("wed");
+    string formPreset = state("day");
+    string formNotes = state("");
+    string formErr = state("");
+
+    bool canManage = truthy(get(persona, "canManage"));
+    int assignedCount = count(shifts, sh => !eq(get(sh, "employeeId"), ""));
+    int openCount = count(shifts, sh => eq(get(sh, "employeeId"), ""));
+    int totalHours = toInt(sum(shifts, sh => num(get(sh, "hours"))));
+    int otStaffCount = count(employees, emp =>
+        toInt(sum(filter(shifts, sh => eq(get(sh, "employeeId"), get(emp, "id"))), sh => num(get(sh, "hours")))) > 40);
+
+    var visibleStaff = filter(employees, emp =>
+        (eq(deptFilter, "ALL") || eq(get(emp, "deptCode"), deptFilter))
+        && (!truthy(trim(search)) || contains(
+            lower(str(get(emp, "name")) + " " + str(get(emp, "title")) + " " + str(get(emp, "skills")) + " " + str(get(emp, "deptCode"))),
+            lower(trim(search)))));
+
+    Page.title($"ShiftGrid Weekly Roster ({openCount} Open) — Lyn C#");
+
+    return (
+        <div class="page">
+            <header class="page-head">
+                <div>
+                    <div class="head-eyebrow">Hospital Clinical Operations &middot; {weekLabel}</div>
+                    <h1>Weekly Shift Schedule Grid</h1>
+                    <p class="muted">
+                        Emergency Room, Intensive Care, Pediatrics &amp; Surgery &middot; Live overtime compliance &amp; shift pool
+                    </p>
+                </div>
+
+                <div class="head-actions">
+                    {canManage ? (
+                        <button
+                            type="button"
+                            class="btn btn-primary"
+                            onClick={() => {
+                                modalZ = zIndexNext("modal");
+                                formErr = "";
+                                formEmpId = "OPEN";
+                                formDept = eq(deptFilter, "ALL") ? "ER" : deptFilter;
+                                formDay = "wed";
+                                formPreset = "day";
+                                formNotes = "";
+                                modalOpen = true;
+                            }}
+                        >
+                            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" aria-hidden="true">
+                                <path d="M12 5v14" /><path d="M5 12h14" />
+                            </svg>
+                            <span>Add Shift</span>
+                        </button>
+                    ) : (
+                        <span class="pill pill-info">Staff View · Claim open shifts below</span>
+                    )}
+                </div>
+            </header>
+
+            <section class="kpi-strip">
+                <div class="kpi-card">
+                    <div class="kpi-label">Assigned Shifts</div>
+                    <div class="kpi-val">{assignedCount}</div>
+                    <div class="kpi-sub">Across 4 hospital units</div>
+                </div>
+                <div class="kpi-card">
+                    <div class="kpi-label">Open Pool Shifts</div>
+                    <div class={openCount > 0 ? "kpi-val text-warn" : "kpi-val"}>{openCount}</div>
+                    <div class="kpi-sub">Ready for instant claim</div>
+                </div>
+                <div class="kpi-card">
+                    <div class="kpi-label">Scheduled Hours</div>
+                    <div class="kpi-val">{totalHours}h</div>
+                    <div class={otStaffCount > 0 ? "kpi-sub text-danger" : "kpi-sub"}>
+                        {otStaffCount > 0 ? $"{otStaffCount} clinician(s) over 40h cap" : "All clinicians within 40h cap"}
+                    </div>
+                </div>
+                <div class="kpi-card">
+                    <div class="kpi-label">Pending Approvals</div>
+                    <div class="kpi-val">{pendingCount}</div>
+                    <div class="kpi-sub"><a href="/requests" class="inline-link">Review swaps &amp; leave</a></div>
+                </div>
+            </section>
+
+            <section class="toolbar">
+                <div class="dept-pills">
+                    <button
+                        type="button"
+                        class={eq(deptFilter, "ALL") ? "chip active" : "chip"}
+                        onClick={() => {
+                            deptFilter = "ALL";
+                            navigate("/", dict("shallow", true));
+                        }}
+                    >All Units</button>
+                    {map(departments, dept => (
+                        <button
+                            key={get(dept, "code")}
+                            type="button"
+                            class={eq(deptFilter, get(dept, "code")) ? "chip active" : "chip"}
+                            onClick={() => {
+                                string code = str(get(dept, "code"));
+                                deptFilter = code;
+                                navigate($"/?dept={code}", dict("shallow", true));
+                            }}
+                        >
+                            <span class="dot" style={$"background:{get(dept, "color")}"}></span>
+                            <span>{get(dept, "code")}</span>
+                        </button>
+                    ))}
+                </div>
+
+                <div class="toolbar-right">
+                    <div class="search-box">
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                            <circle cx="11" cy="11" r="8" /><path d="m21 21-4.3-4.3" />
+                        </svg>
+                        <input
+                            type="search"
+                            placeholder="Filter clinician, unit, skill..."
+                            value={search}
+                            onInput={e => { search = e.target.value; }}
+                        />
+                    </div>
+                </div>
+            </section>
+
+            <div class="roster-wrap">
+                <table class="roster-table">
+                    <thead>
+                        <tr>
+                            <th class="col-emp">Clinician ({size(visibleStaff)})</th>
+                            {map(days, day => (
+                                <th key={get(day, "key")} class={truthy(get(day, "isToday")) ? "col-day today" : (truthy(get(day, "isWeekend")) ? "col-day weekend" : "col-day")}>
+                                    <div class="day-head">
+                                        <span class="day-dow">{get(day, "dow")}</span>
+                                        <span class="day-num">{get(day, "dateLabel")}</span>
+                                    </div>
+                                </th>
+                            ))}
+                        </tr>
+                    </thead>
+                    <tbody>
+                        <tr class="open-row">
+                            <td class="emp-cell">
+                                <div class="emp-top">
+                                    <span class="open-badge">OPEN POOL</span>
+                                    <strong>Unassigned Shifts</strong>
+                                </div>
+                                <div class="muted small">Click Claim to pick up as {get(persona, "name")}</div>
+                            </td>
+                            {map(days, day => (
+                                <td key={get(day, "key")} class={truthy(get(day, "isWeekend")) ? "shift-cell weekend" : "shift-cell"}>
+                                    {map(filter(shifts, sh =>
+                                        eq(get(sh, "employeeId"), "")
+                                        && eq(get(sh, "dayKey"), get(day, "key"))
+                                        && (eq(deptFilter, "ALL") || eq(get(sh, "deptCode"), deptFilter))
+                                    ), sh => (
+                                        <div key={get(sh, "id")} class="shift-pill shift-open" style={$"border-left-color:{get(sh, "deptColor")}"}>
+                                            <div class="shift-top">
+                                                <span class="shift-time">{get(sh, "timeRange")}</span>
+                                                <span class="shift-dept">{get(sh, "deptCode")}</span>
+                                            </div>
+                                            <div class="shift-meta">{get(sh, "hours")}h · {truthy(get(sh, "notes")) ? get(sh, "notes") : "Open"}</div>
+                                            <div class="shift-actions">
+                                                <button
+                                                    type="button"
+                                                    class="mini-btn mini-claim"
+                                                    onClick={() => {
+                                                        try {
+                                                            shifts = rosterClaimShift(str(get(sh, "id")));
+                                                            toast = $"Claimed {str(get(sh, "deptCode"))} shift ({str(get(sh, "dayLabel"))}) for {str(get(persona, "name"))}.";
+                                                        } catch (Exception err) {
+                                                            toast = err.Message;
+                                                        }
+                                                    }}
+                                                >Claim</button>
+                                                {canManage ? (
+                                                    <button
+                                                        type="button"
+                                                        class="mini-btn mini-danger"
+                                                        title="Delete open shift"
+                                                        onClick={() => {
+                                                            try {
+                                                                shifts = rosterDeleteShift(str(get(sh, "id")));
+                                                                toast = "Open shift removed.";
+                                                            } catch (Exception err) {
+                                                                toast = err.Message;
+                                                            }
+                                                        }}
+                                                    >Delete</button>
+                                                ) : null}
+                                            </div>
+                                        </div>
+                                    ))}
+                                    {canManage ? (
+                                        <button
+                                            type="button"
+                                            class="cell-add"
+                                            onClick={() => {
+                                                modalZ = zIndexNext("modal");
+                                                formErr = "";
+                                                formEmpId = "OPEN";
+                                                formDept = eq(deptFilter, "ALL") ? "ER" : deptFilter;
+                                                formDay = str(get(day, "key"));
+                                                formPreset = "day";
+                                                formNotes = "";
+                                                modalOpen = true;
+                                            }}
+                                        >+ Open</button>
+                                    ) : null}
+                                </td>
+                            ))}
+                        </tr>
+
+                        {map(visibleStaff, emp => (
+                            <tr key={get(emp, "id")}>
+                                <td class="emp-cell">
+                                    <div class="emp-top">
+                                        <span class="dot" style={$"background:{get(emp, "deptColor")}"}></span>
+                                        <strong>{get(emp, "name")}</strong>
+                                        {toInt(sum(filter(shifts, sh => eq(get(sh, "employeeId"), get(emp, "id"))), sh => num(get(sh, "hours")))) > 40 ? (
+                                            <span class="pill pill-danger">
+                                                OT +{toInt(sum(filter(shifts, sh => eq(get(sh, "employeeId"), get(emp, "id"))), sh => num(get(sh, "hours")))) - 40}h
+                                            </span>
+                                        ) : null}
+                                    </div>
+                                    <div class="muted small">{get(emp, "deptCode")} · {get(emp, "title")}</div>
+                                    <div class="util-row">
+                                        <div class="util-bar">
+                                            <div
+                                                class={toInt(sum(filter(shifts, sh => eq(get(sh, "employeeId"), get(emp, "id"))), sh => num(get(sh, "hours")))) > 40 ? "util-fill over" : "util-fill"}
+                                                style={$"width:{Math.Min(100, toInt((sum(filter(shifts, sh => eq(get(sh, "employeeId"), get(emp, "id"))), sh => num(get(sh, "hours"))) * 100) / 40))}%"}
+                                            ></div>
+                                        </div>
+                                        <span class="small muted">
+                                            {toInt(sum(filter(shifts, sh => eq(get(sh, "employeeId"), get(emp, "id"))), sh => num(get(sh, "hours"))))}/40h
+                                        </span>
+                                    </div>
+                                </td>
+
+                                {map(days, day => (
+                                    <td key={get(day, "key")} class={truthy(get(day, "isToday")) ? "shift-cell today" : (truthy(get(day, "isWeekend")) ? "shift-cell weekend" : "shift-cell")}>
+                                        {map(filter(shifts, sh => eq(get(sh, "employeeId"), get(emp, "id")) && eq(get(sh, "dayKey"), get(day, "key"))), sh => (
+                                            <div key={get(sh, "id")} class={$"shift-pill shift-{get(sh, "shiftType")}"} style={$"border-left-color:{get(sh, "deptColor")}"}>
+                                                <div class="shift-top">
+                                                    <span class="shift-time">{get(sh, "timeRange")}</span>
+                                                    <span class="shift-dept">{get(sh, "deptCode")}</span>
+                                                </div>
+                                                <div class="shift-meta">
+                                                    {get(sh, "hours")}h{truthy(get(sh, "notes")) ? $" · {get(sh, "notes")}" : ""}
+                                                </div>
+                                                {canManage ? (
+                                                    <div class="shift-actions">
+                                                        <button
+                                                            type="button"
+                                                            class="mini-btn"
+                                                            onClick={() => {
+                                                                try {
+                                                                    shifts = rosterUnassignShift(str(get(sh, "id")));
+                                                                    toast = "Shift released to Open Pool.";
+                                                                } catch (Exception err) {
+                                                                    toast = err.Message;
+                                                                }
+                                                            }}
+                                                        >Unassign</button>
+                                                        <button
+                                                            type="button"
+                                                            class="mini-btn mini-danger"
+                                                            onClick={() => {
+                                                                try {
+                                                                    shifts = rosterDeleteShift(str(get(sh, "id")));
+                                                                    toast = "Shift deleted.";
+                                                                } catch (Exception err) {
+                                                                    toast = err.Message;
+                                                                }
+                                                            }}
+                                                        >Delete</button>
+                                                    </div>
+                                                ) : null}
+                                            </div>
+                                        ))}
+
+                                        {canManage ? (
+                                            <button
+                                                type="button"
+                                                class="cell-add"
+                                                aria-label={$"Add shift for {get(emp, "name")}"}
+                                                onClick={() => {
+                                                    modalZ = zIndexNext("modal");
+                                                    formErr = "";
+                                                    formEmpId = str(get(emp, "id"));
+                                                    formDept = str(get(emp, "deptCode"));
+                                                    formDay = str(get(day, "key"));
+                                                    formPreset = "day";
+                                                    formNotes = "";
+                                                    modalOpen = true;
+                                                }}
+                                            >+</button>
+                                        ) : null}
+                                    </td>
+                                ))}
+                            </tr>
+                        ))}
+                    </tbody>
+                    <tfoot>
+                        <tr class="coverage-row">
+                            <td class="emp-cell">
+                                <strong>Daily Staffing Coverage</strong>
+                                <div class="muted small">Assigned shifts per day</div>
+                            </td>
+                            {map(days, day => (
+                                <td key={get(day, "key")} class="cov-cell">
+                                    <span class={count(shifts, sh => !eq(get(sh, "employeeId"), "") && eq(get(sh, "dayKey"), get(day, "key"))) >= 3 ? "pill pill-ok" : "pill pill-warn"}>
+                                        {count(shifts, sh => !eq(get(sh, "employeeId"), "") && eq(get(sh, "dayKey"), get(day, "key")))} assigned
+                                    </span>
+                                    {count(shifts, sh => eq(get(sh, "employeeId"), "") && eq(get(sh, "dayKey"), get(day, "key"))) > 0 ? (
+                                        <div class="small muted">{count(shifts, sh => eq(get(sh, "employeeId"), "") && eq(get(sh, "dayKey"), get(day, "key")))} open</div>
+                                    ) : null}
+                                </td>
+                            ))}
+                        </tr>
+                    </tfoot>
+                </table>
+            </div>
+
+            {modalOpen ? (
+                <div
+                    class="modal-backdrop"
+                    style={$"z-index:{modalZ}"}
+                    onClick={() => {
+                        zIndexRelease("modal", modalZ);
+                        modalOpen = false;
+                    }}
+                >
+                    <div class="modal-card" role="dialog" aria-modal="true" onClick={e => { e.stopPropagation(); }}>
+                        <div class="modal-head">
+                            <h2>Schedule New Shift</h2>
+                            <button
+                                type="button"
+                                class="btn btn-sm btn-ghost"
+                                aria-label="Close modal"
+                                onClick={() => {
+                                    zIndexRelease("modal", modalZ);
+                                    modalOpen = false;
+                                }}
+                            >
+                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M18 6 6 18" /><path d="m6 6 12 12" /></svg>
+                            </button>
+                        </div>
+
+                        <form
+                            class="stack"
+                            onSubmit={e => {
+                                e.preventDefault();
+                                formErr = "";
+                                try {
+                                    shifts = rosterAddShift(formEmpId, formDept, formDay, formPreset, formNotes);
+                                    toast = eq(formEmpId, "OPEN") ? "Open shift posted to pool." : "Shift added to weekly schedule.";
+                                    zIndexRelease("modal", modalZ);
+                                    modalOpen = false;
+                                } catch (Exception err) {
+                                    formErr = err.Message;
+                                }
+                            }}
+                        >
+                            <div class="form-grid">
+                                <label class="field">
+                                    <span>Assigned Clinician</span>
+                                    <select value={formEmpId} onChange={e => { formEmpId = e.target.value; }}>
+                                        <option value="OPEN">Open / Unassigned Pool</option>
+                                        {map(employees, emp => (
+                                            <option key={get(emp, "id")} value={get(emp, "id")}>
+                                                {get(emp, "name")} ({get(emp, "deptCode")})
+                                            </option>
+                                        ))}
+                                    </select>
+                                </label>
+
+                                <label class="field">
+                                    <span>Hospital Department</span>
+                                    <select value={formDept} onChange={e => { formDept = e.target.value; }}>
+                                        {map(departments, dept => (
+                                            <option key={get(dept, "code")} value={get(dept, "code")}>
+                                                {get(dept, "code")} - {get(dept, "name")}
+                                            </option>
+                                        ))}
+                                    </select>
+                                </label>
+
+                                <label class="field">
+                                    <span>Day of Week</span>
+                                    <select value={formDay} onChange={e => { formDay = e.target.value; }}>
+                                        {map(days, day => (
+                                            <option key={get(day, "key")} value={get(day, "key")}>
+                                                {get(day, "dow")} ({get(day, "dateLabel")})
+                                            </option>
+                                        ))}
+                                    </select>
+                                </label>
+
+                                <label class="field">
+                                    <span>Shift Block</span>
+                                    <select value={formPreset} onChange={e => { formPreset = e.target.value; }}>
+                                        <option value="day">Day 07:00-15:00 (8h)</option>
+                                        <option value="evening">Evening 15:00-23:00 (8h)</option>
+                                        <option value="night">Night 23:00-07:00 (8h)</option>
+                                        <option value="long">Extended 07:00-19:00 (12h)</option>
+                                    </select>
+                                </label>
+                            </div>
+
+                            <label class="field">
+                                <span>Clinical Assignment Notes</span>
+                                <input
+                                    type="text"
+                                    value={formNotes}
+                                    placeholder="e.g. Trauma Bay 2, NICU handover, Charge cover..."
+                                    onInput={e => { formNotes = e.target.value; }}
+                                />
+                            </label>
+
+                            {truthy(formErr) ? <div class="alert alert-danger">{formErr}</div> : null}
+
+                            <div class="modal-foot">
+                                <span></span>
+                                <div class="row-gap">
+                                    <button
+                                        type="button"
+                                        class="btn btn-ghost"
+                                        onClick={() => {
+                                            zIndexRelease("modal", modalZ);
+                                            modalOpen = false;
+                                        }}
+                                    >Cancel</button>
+                                    <button type="submit" class="btn btn-primary">Create Shift</button>
+                                </div>
+                            </div>
+                        </form>
+                    </div>
+                </div>
+            ) : null}
+        </div>
+    );
+}

@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+DLL="$ROOT/src/Lyn.Cs.Cli/bin/Release/net11.0/lyncs.dll"
+DEBUG_DLL="$ROOT/src/Lyn.Cs.Cli/bin/Debug/net11.0/lyncs.dll"
+
+if [[ -f "$DLL" ]]; then
+  exec dotnet "$DLL" "$@"
+elif [[ -f "$DEBUG_DLL" ]]; then
+  exec dotnet "$DEBUG_DLL" "$@"
+else
+  exec dotnet run --project "$ROOT/src/Lyn.Cs.Cli/Lyn.Cs.Cli.csproj" -- "$@"
+fi

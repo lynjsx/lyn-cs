@@ -1,0 +1,163 @@
+public List<Dict> siteAddProduct(string sku, int qty) {
+    var items = SiteStore.AddToCart(sku, qty);
+    liveNotify("site_cart", dict("action", "add", "sku", sku, "qty", qty));
+    return items;
+}
+
+public LynNode ProductDetail(string sku) {
+    if (eq(sku, "tea")) {
+        Page.redirect("/products/green-tea", 302);
+        return rawHtml("");
+    }
+    var product = SiteStore.FindProduct(sku);
+    if (product is null) {
+        Page.status(404);
+        Page.title("Product Not Found — Koto Tea & Craft");
+        return (
+            <section class="empty-panel">
+                <span class="eyebrow">404</span>
+                <h1>We could not find that product.</h1>
+                <p class="muted">The requested item "{sku}" is not in our current seasonal catalog.</p>
+                <a href="/products" class="btn btn-primary">Return to Catalog</a>
+            </section>
+        );
+    }
+
+    Page.title($"{str(get(product, "name"))} — Koto Tea & Craft");
+    Page.meta("description", str(get(product, "shortDesc")));
+
+    List<Dict> cartItems = context("cartItems", SiteStore.CartItems());
+    List<Dict> related = SiteStore.RelatedProducts(sku);
+    int unitCents = state(toInt(get(product, "priceCents")));
+    int qty = state(1);
+    string feedback = state("");
+
+    string lineFmt = "$" + str(toInt((unitCents * qty) / 100)) + "." + (((unitCents * qty) % 100) < 10 ? "0" + str((unitCents * qty) % 100) : str((unitCents * qty) % 100));
+    int inCart = toInt(sum(filter(cartItems, it => eq(get(it, "sku"), sku)), it => num(get(it, "qty"))));
+
+    return (
+        <article class="page-stack">
+            <nav class="breadcrumbs" aria-label="Breadcrumb">
+                <a href="/">Home</a>
+                <span aria-hidden="true">/</span>
+                <a href="/products">Catalog</a>
+                <span aria-hidden="true">/</span>
+                <span>{get(product, "name")}</span>
+            </nav>
+
+            <div class="detail-grid">
+                <div class="detail-visual" style={$"--swatch:{get(product, "accentColor")}"}>
+                    <span class="product-badge">{get(product, "badge")}</span>
+                    {eq(get(product, "category"), "tea") ? (
+                        <svg width="96" height="96" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <path d="M11 20A7 7 0 0 1 9.8 6.1C15.5 5 17 4.48 19 2c1 2 2 4.18 2 8 0 5.5-4.78 10-10 10Z" />
+                            <path d="M2 21c0-3 1.85-5.36 5.08-6C9.5 14.52 12 13 13 12" />
+                        </svg>
+                    ) : (
+                        <svg width="96" height="96" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <path d="M17 8h1a4 4 0 1 1 0 8h-1" />
+                            <path d="M3 8h14v9a4 4 0 0 1-4 4H7a4 4 0 0 1-4-4Z" />
+                            <line x1="6" x2="6" y1="2" y2="4" /><line x1="10" x2="10" y1="2" y2="4" /><line x1="14" x2="14" y1="2" y2="4" />
+                        </svg>
+                    )}
+                    <div class="detail-origin">{get(product, "origin")} &middot; {get(product, "weight")}</div>
+                </div>
+
+                <div class="detail-info">
+                    <span class="eyebrow">{get(product, "categoryLabel")}</span>
+                    <h1>{get(product, "name")}</h1>
+                    <div class="detail-price-row">
+                        <span class="detail-price">{get(product, "priceFormatted")}</span>
+                        <span class="stock-pill">{get(product, "stock")} in stock</span>
+                    </div>
+                    <p class="detail-about">{get(product, "about")}</p>
+
+                    <div class="spec-grid">
+                        <div class="spec-box">
+                            <span class="spec-label">Notes &amp; Finish</span>
+                            <span>{get(product, "tastingNotes")}</span>
+                        </div>
+                        <div class="spec-box">
+                            <span class="spec-label">Preparation &amp; Care</span>
+                            <span>{get(product, "brewingGuide")}</span>
+                        </div>
+                    </div>
+
+                    <div class="purchase-box">
+                        <div class="qty-picker">
+                            <span class="spec-label">Quantity</span>
+                            <div class="qty-stepper large">
+                                <button
+                                    type="button"
+                                    class="qty-btn"
+                                    aria-label="Decrease quantity"
+                                    onClick={() => { qty = qty > 1 ? qty - 1 : 1; }}
+                                >
+                                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M5 12h14" /></svg>
+                                </button>
+                                <span class="qty-val">{qty}</span>
+                                <button
+                                    type="button"
+                                    class="qty-btn"
+                                    aria-label="Increase quantity"
+                                    onClick={() => { qty = qty < 20 ? qty + 1 : 20; }}
+                                >
+                                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M12 5v14" /><path d="M5 12h14" /></svg>
+                                </button>
+                            </div>
+                        </div>
+
+                        <button
+                            type="button"
+                            class="btn btn-primary btn-lg"
+                            onClick={() => {
+                                cartItems = siteAddProduct(sku, qty);
+                                feedback = $"Added {qty} to your cart.";
+                            }}
+                        >Add to Cart &middot; {lineFmt}</button>
+                    </div>
+
+                    {truthy(feedback) ? (
+                        <div class="alert alert-ok">
+                            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                <path d="M20 6 9 17l-5-5" />
+                            </svg>
+                            <span>{feedback}</span>
+                        </div>
+                    ) : null}
+
+                    {inCart > 0 ? (
+                        <p class="in-cart-note">Currently <strong>{inCart}</strong> in your cart. Open the Cart drawer above to adjust or checkout.</p>
+                    ) : null}
+                </div>
+            </div>
+
+            <section class="section-block">
+                <div class="section-head">
+                    <h2>Pairs Well With</h2>
+                    <a href="/products" class="link-arrow">All Products</a>
+                </div>
+                <div class="product-grid three-up">
+                    {map(related, r => (
+                        <article key={get(r, "sku")} class="product-card">
+                            <div class="product-body">
+                                <div class="product-meta">
+                                    <span>{get(r, "categoryLabel")}</span>
+                                    <span>{get(r, "origin")}</span>
+                                </div>
+                                <h3 class="product-title">
+                                    <a href={$"/products/{get(r, "sku")}"}>{get(r, "name")}</a>
+                                </h3>
+                                <p class="product-desc">{get(r, "shortDesc")}</p>
+                                <div class="product-foot">
+                                    <span class="price">{get(r, "priceFormatted")}</span>
+                                    <a href={$"/products/{get(r, "sku")}"} class="btn btn-sm">Inspect</a>
+                                </div>
+                            </div>
+                        </article>
+                    ))}
+                </div>
+            </section>
+        </article>
+    );
+}

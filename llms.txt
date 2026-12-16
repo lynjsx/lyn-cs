@@ -1,0 +1,124 @@
+# Lyn C# (.lyncs · v0.1.0)
+
+> Version: v0.1.0 · Canonical: https://lynjsx.com/cs/llms.txt · Pinned: https://lynjsx.com/cs/v0.1.0/llms.txt · Umbrella: https://lynjsx.com/llms.txt
+> Full-stack reactive web framework for C# / .NET with zero external NuGet dependencies and no bundler or Node.js required at runtime. Components are capitalized C# methods returning JSX inside `.lyncs` files, compiled in-process by the local .NET SDK's Roslyn compiler into collectible `AssemblyLoadContext`s. Static components ship 0 bytes of JavaScript; interactive components compile reactive state, derived locals, C# interpolated strings, lambdas, and RPC calls to minimal ES2020 JS backed by tree-shaken `__pe.cs.*` helpers.
+
+## Quickstart
+
+```bash
+dotnet build src/Lyn.Cs.Cli/Lyn.Cs.Cli.csproj -c Release
+./bin/lyncs new my-app           # presets: default, --minimal, --api, --saas
+./bin/lyncs check my-app         # compile all .lyncs files via Roslyn; reports file:line:col
+./bin/lyncs serve --dir my-app   # DevServer + hot reload + Lyn Studio at /_lyn/studio
+```
+
+Standard showcase apps: `examples/site` (Koto Tea & Craft storefront), `examples/coop` (BayaniCoop finance portal), `examples/roster` (ShiftGrid hospital roster), `examples/kanban` (SprintFlow multi-page DnD Kanban), and `examples/taskboard` (compact Kanban + upload progress + RBAC).
+
+Project config (`lyn.json`):
+```json
+{
+  "name": "my-app",
+  "uiDir": "ui",
+  "publicDir": "public",
+  "cacheDir": ".lyn-cache",
+  "navigation": "spa",
+  "dev": true
+}
+```
+
+## Example `.lyncs` Page
+
+```csharp
+// ui/pages/index.lyncs
+public string saveName(string name) {
+    return "Saved " + upper(name);
+}
+
+public LynNode Home() {
+    Page.title("Hello");
+    string name = state("");
+    string status = state("");
+
+    return (
+        <main>
+            <h1>Hello, {eq(name, "") ? "stranger" : name}!</h1>
+            <input value={name} onInput={e => { name = e.target.value; }} />
+            <button onClick={() => { status = saveName(name); }}>Save</button>
+            <p>{status}</p>
+        </main>
+    );
+}
+```
+
+## Core Rules (Read Before Writing `.lyncs` Code)
+
+- **Capitalized method = Component** (`public LynNode Card(...)`), rendered as `<Card prop={val} />`. **Lowercase method = Server function / endpoint** (`public Dict saveTask(string title)`).
+- **No `class` or `namespace` wrapper** in `.lyncs` files — write top-level `using`, fields, attributes, methods, and components directly. The compiler wraps each file in a generated `Lyn.Compiled.* : LynBase` class with `using Dict = Dictionary<string, object?>;` already imported.
+- **Reactive primitives only at component top-level**:
+  - `var x = state(init);` — reactive component state (JSON-serializable scalars, lists, `Dict`).
+  - `var theme = context("theme", "light");` — shared reactive state across islands.
+  - `var items = live(listItems());` or `live("channel", listItems())` — realtime auto-refreshed state.
+  - `var req = call("/api/upload", dict("method", "POST", "lazy", true));` — external/upload call exposing `.data`, `.status`, `.error`, `.loading`, `.progress`, and `.run(...)`.
+- **No `async`/`await` in event handlers**: calling a lowercase server function from `onClick={...}` automatically compiles to `await __lyn.callServer(...)`. Never call `private` server functions from browser handlers (compile error).
+- **Use C# interpolated strings `$"..."`** (NOT JS backtick template literals) inside `.lyncs` files — the compiler emits JS template literals automatically in browser code.
+- **Use `dict(k1, v1, ...)` / `list(a, b, ...)` / `new List<Dict> { ... }`** and `__pe.cs.*` helpers (`get`, `size`, `str`, `toInt`, `eq`, `ne`, `truthy`, `upper`, `lower`, `trim`, `contains`, `map`, `filter`, `sortBy`, `slice`, `concat`, `withKey`, `without`, `ceilDiv`, `range`, `formatNumber`, `zIndex`, `isAllowed`) in reactive expressions and handlers. Server-only classes (`new SqlConnection()`, `new FileStream()`) in browser handlers are compile-time errors.
+- **Security defaults enforced at compile & runtime**:
+  - Lowercase `onclick={expr}` and `srcdoc={expr}` are **compile errors** — always use camelCase `onClick={...}`.
+  - `{text}` is always HTML-escaped. Trusted HTML requires `<div html={trustedHtml} />` (empty element, no children).
+  - URL attributes (`href`, `src`, `action`) automatically block `javascript:` / `data:text/html` (`about:invalid#lyn-blocked`).
+  - Every public server RPC is an HTTP endpoint (`POST /_lyn/rpc`) with CSRF header (`X-Lyn-Rpc: 1`), strict JSON type coercion (`400`), and optional `[Auth]`, `[Permission("key")]`, `[RateLimit(Max = 60, WindowSeconds = 60)]`, `[Middleware(typeof(MyMw))]`.
+  - `app.Admin(...)` is **fail-closed in production** (`Config.Dev == false`) unless `guard`, `ability`, `authenticate`, or `LYN_ADMIN_PASSWORD` / `LYN_ADMIN_PASSWORD_HASH` is configured.
+- **Attributes** (C# syntax):
+  - `[Route("/api/tasks", Methods = new[] { "GET", "POST" })]` (also `[Route("/custom/{id}")]`)
+  - `[Auth]` or `[Auth("admin")]`
+  - `[RateLimit(Max = 60, WindowSeconds = 60)]`
+  - `[Permission("tasks.delete", Label = "Delete tasks", Group = "Tasks")]` (repeatable)
+  - `[Admin(Group = "Tasks", Type = AdminType.Table, Title = "All Tasks", Order = 10)]`
+  - `[AdminField("title", Type = "text", Label = "Title", Required = true)]` (repeatable)
+  - `[Service("billing")]`
+  - `[Middleware(typeof(MyMiddleware))]`
+- **Granular RBAC Permission Objects**:
+  - Declared inline on JSX (`<button permission="tasks.delete">`), on methods (`[Permission("tasks.delete")]`), in code (`isAllowed("tasks.delete")` / `Permissions.Allowed("tasks.delete")`), or via `Permissions.Define(...)`.
+  - Enforced in SSR (elements stripped completely; `permission` attribute is NEVER emitted to HTML) and hydrated to browser JS via `<meta name="lyn-permissions">`.
+  - Managed live in `/_lyn/admin#rbac/*` (Roles, User Groups, Memberships, Wildcards `*`, `prefix.*`, `prefix:*`, OR `a|b`, Effective Access Inspector; persists to 7 `lyn_*` SQL tables + thread-safe in-memory fallback).
+- **Full-Stack Batteries (Zero External NuGet Dependencies)**:
+  - `LynEnv` / `LynConfig` — `.env` loading + dot-path `lyn.json` config.
+  - `LynDb` — SQLite3 + pluggable ADO.NET `DbConnection`, SQL-injection-guarded `Query` builder, `Schema`, `Migrator`, ActiveRecord `Model` (`Fillable`/`Guarded` fail-closed, `Hidden`, `Casts`, `SoftDeletes`, `HasOne`/`HasMany`/`BelongsTo` eager loading).
+  - `LynCache` — `MemoryStore`, `FileStore`, pure-C# TCP RESP2 `RedisStore`.
+  - `LynStorage` — traversal/symlink-safe `LocalDisk` + HMAC `TemporaryUrl`, pure-C# AWS SigV4 `S3Disk` (S3/R2/MinIO), `UploadedFile` magic-byte MIME validation.
+  - `LynMail` — `ArrayDriver`/`Fake()`, `LogDriver`, pure-C# TCP `SmtpDriver` (STARTTLS/Implicit TLS/AUTH), `HttpApiDriver` (Resend/Postmark), `.lyncs` component emails, `Queue`.
+  - `LynAuth` — PBKDF2-HMAC-SHA256 (600k), HMAC sessions with expiry, revocable Bearer tokens + `FileTokenRevocations`, CSRF, Gates delegating to `Permissions`, OAuth 2.0 PKCE `S256` (GitHub/Google/Discord/Microsoft).
+  - `LynQueue` — disk-durable queue, priority, delay, `uniqueKey` dedupe, exponential retries, dead-letter recovery, live `job.Progress()` -> `jobProgress(id)`.
+  - `LynSchedule` — 5-field cron parser + overlap locks.
+  - `LiveHub` — auto-tracked DB tables/rows, allowlists & authorizers, ETag `304`, SSE, `RedisLiveTransport`, `MercureLiveTransport`.
+  - `LynService` & `LynEvents` — `X-Lyn-Service-Sig-V2` signed cross-service RPCs with replay protection + round-robin failover.
+  - `UiKit` (`lyncs ui:add DataTable|VirtualList|Pagination|CrudPanel`) — pre-built zero-JS components + `ui:export` / `ui:install` bundles.
+  - `AspNetCoreAdapter` — zero-NuGet reflection bridge for Minimal APIs / MVC / Razor Pages (`ViewHelper.Render`, `TryHandleHttpContextAsync`).
+  - `LspServer` (`lyncs lsp`), `LynStudio` (`/_lyn/studio`), `LynAppTester`, `BrowserSession`.
+
+## Docs
+
+- [Docs Index](docs/README.md)
+- [Getting Started](docs/getting-started.md)
+- [Common Snippets & Cookbook](docs/snippets.md)
+- [CLI (`lyncs`)](docs/cli.md)
+- [Components, State & Server Functions](docs/components.md)
+- [Pre-Built UI Components](docs/ui-components.md)
+- [C# in the Browser (`__pe.cs.*`)](docs/browser-stdlib.md)
+- [Pages, Layouts & SPA Navigation](docs/pages.md)
+- [Shared Context & Z-Index](docs/context.md)
+- [JSON & Multipart Endpoints](docs/endpoints.md)
+- [Database, Migrations & ORM](docs/database.md)
+- [Cache (Memory, File, Redis)](docs/cache.md)
+- [Uploads & Storage (Local & S3)](docs/uploads-and-storage.md)
+- [Mail & Notifications](docs/mail.md)
+- [Durable Job Queue & Progress](docs/queue.md)
+- [Scheduled Tasks & Cron](docs/schedule.md)
+- [Realtime `live()` Subscriptions](docs/live.md)
+- [Microservices & `--split`](docs/microservices.md)
+- [Auth, OAuth 2.0 PKCE, Validation & Middleware](docs/auth-and-middleware.md)
+- [Admin Console (`/_lyn/admin`) & Granular RBAC](docs/admin.md)
+- [ASP.NET Core & Razor Integration](docs/aspnetcore.md)
+- [Lyn Studio, LSP 3.17 & Testing](docs/studio-lsp-testing.md)
+- [Editor Setup](docs/editors.md)
+- [Limits](docs/limits.md)

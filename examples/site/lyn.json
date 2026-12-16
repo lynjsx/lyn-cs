@@ -1,0 +1,9 @@
+{
+  "title": "Koto Tea & Craft — Lyn C# Storefront",
+  "ui": "ui",
+  "public": "public",
+  "cache": ".lyn-cache",
+  "navigation": "spa",
+  "dev": true,
+  "studio": true
+}

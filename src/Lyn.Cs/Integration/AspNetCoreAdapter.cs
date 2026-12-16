@@ -1,0 +1,128 @@
+using System.Reflection;
+using Lyn.Http;
+using Lyn.Runtime;
+
+namespace Lyn.Integration;
+
+/// <summary>
+/// Zero-NuGet-dependency ASP.NET Core (Minimal APIs, MVC, Razor Pages) bridge using reflection.
+/// Embed .lyncs islands inside Razor views with `@Html.Raw(lyn.Render("TaskBoard"))` + `@Html.Raw(lyn.Scripts())`
+/// and dispatch /_lyn/* or full-stack requests straight into LynApp.
+/// </summary>
+public sealed class AspNetCoreAdapter
+{
+    public LynApp App { get; }
+
+    public AspNetCoreAdapter(LynApp app) => App = app;
+
+    public static AspNetCoreAdapter FromDir(string dir) => new(LynApp.FromDir(dir));
+
+    public ViewHelper NewViewHelper(object? currentUser = null) =>
+        new(App, new ComponentContext(new ContextStore(), App.Project.LiveHub, currentUser));
+
+    /// <summary>
+    /// Reflection-based dispatch of an ASP.NET Core Microsoft.AspNetCore.Http.HttpContext to LynApp.
+    /// Returns true if Lyn handled the request (/_lyn/*, pages, or endpoints); false to fall through to next middleware.
+    /// </summary>
+    public async Task<bool> TryHandleHttpContextAsync(object httpContext, object? currentUser = null, bool handleOnlyLynPrefix = false)
+    {
+        Type ctxType = httpContext.GetType();
+        object request = ctxType.GetProperty("Request")!.GetValue(httpContext)!;
+        object response = ctxType.GetProperty("Response")!.GetValue(httpContext)!;
+        object? connection = ctxType.GetProperty("Connection")?.GetValue(httpContext);
+
+        Type reqType = request.GetType();
+        string method = reqType.GetProperty("Method")?.GetValue(request)?.ToString() ?? "GET";
+        string path = reqType.GetProperty("Path")?.GetValue(request)?.ToString() ?? "/";
+        string rawQs = reqType.GetProperty("QueryString")?.GetValue(request)?.ToString() ?? "";
+        if (rawQs.StartsWith('?')) rawQs = rawQs[1..];
+
+        if (handleOnlyLynPrefix && !path.StartsWith("/_lyn/", StringComparison.Ordinal))
+            return false;
+
+        var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (reqType.GetProperty("Headers")?.GetValue(request) is System.Collections.IEnumerable reqHeaders)
+        {
+            foreach (object kv in reqHeaders)
+            {
+                Type kvType = kv.GetType();
+                string? k = kvType.GetProperty("Key")?.GetValue(kv)?.ToString();
+                string? v = kvType.GetProperty("Value")?.GetValue(kv)?.ToString();
+                if (!string.IsNullOrEmpty(k) && v is not null) headers[k] = v;
+            }
+        }
+
+        byte[] bodyBytes = Array.Empty<byte>();
+        if (reqType.GetProperty("Body")?.GetValue(request) is Stream bodyStream && bodyStream.CanRead)
+        {
+            using var ms = new MemoryStream();
+            await bodyStream.CopyToAsync(ms);
+            bodyBytes = ms.ToArray();
+        }
+
+        string remoteIp = connection?.GetType().GetProperty("RemoteIpAddress")?.GetValue(connection)?.ToString() ?? "127.0.0.1";
+        var lynReq = new LynRequest(method, path, rawQs, headers, bodyBytes, remoteIp, currentUser);
+        var lynRes = App.Handle(lynReq);
+
+        Type resType = response.GetType();
+        resType.GetProperty("StatusCode")?.SetValue(response, lynRes.Status);
+        object? resHeaders = resType.GetProperty("Headers")?.GetValue(response);
+        if (resHeaders is not null)
+        {
+            MethodInfo? appendMethod = resHeaders.GetType().GetMethod("Append", new[] { typeof(string), typeof(string) });
+            PropertyInfo? indexer = resHeaders.GetType().GetProperty("Item", new[] { typeof(string) });
+            foreach (var kv in lynRes.Headers)
+            {
+                if (indexer is not null && indexer.PropertyType == typeof(string))
+                    indexer.SetValue(resHeaders, kv.Value, new object[] { kv.Key });
+                else if (appendMethod is not null)
+                    appendMethod.Invoke(resHeaders, new object[] { kv.Key, kv.Value });
+                else if (resHeaders is System.Collections.IDictionary id)
+                    id[kv.Key] = kv.Value;
+            }
+            foreach (string cookie in lynRes.SetCookies)
+            {
+                if (appendMethod is not null)
+                    appendMethod.Invoke(resHeaders, new object[] { "Set-Cookie", cookie });
+                else if (resHeaders is System.Collections.IDictionary id)
+                    id["Set-Cookie"] = cookie;
+            }
+        }
+
+        if (resType.GetProperty("Body")?.GetValue(response) is Stream outStream)
+        {
+            if (lynRes.StreamHandler is not null)
+                await lynRes.StreamHandler(outStream, CancellationToken.None);
+            else if (lynRes.BodyBytes.Length > 0)
+                await outStream.WriteAsync(lynRes.BodyBytes);
+        }
+        return true;
+    }
+
+    public sealed class ViewHelper
+    {
+        private readonly LynApp _app;
+        private readonly ComponentContext _ctx;
+
+        internal ViewHelper(LynApp app, ComponentContext ctx)
+        {
+            _app = app;
+            _ctx = ctx;
+        }
+
+        public string Render(string componentName, Dictionary<string, object?>? props = null)
+        {
+            if (_app.Config.Dev) _app.Project.ReloadIfChanged();
+            return _app.Project.RenderFragment(componentName, props, _ctx).Html;
+        }
+
+        public string Scripts() => _app.Project.RuntimeScriptsForCtx(_ctx, false, null);
+
+        public string RenderWithScripts(string componentName, Dictionary<string, object?>? props = null)
+        {
+            string html = Render(componentName, props);
+            string js = Scripts();
+            return string.IsNullOrEmpty(js) ? html : html + "\n" + js;
+        }
+    }
+}

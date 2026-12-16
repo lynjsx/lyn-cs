@@ -1,0 +1,100 @@
+using System.Text;
+using Lyn.Json;
+
+namespace Lyn.Runtime;
+
+/// <summary>
+/// Per-request SSR rendering context tracking islands, state scripts, runtime modules, __pe.cs helpers, and user.
+/// </summary>
+public sealed class ComponentContext
+{
+    public sealed class IslandRecord
+    {
+        public string Id { get; }
+        public string Component { get; }
+        public Dictionary<string, object?> State { get; }
+        public Dictionary<string, object?> Props { get; }
+        public Dictionary<string, object?> Live { get; }
+
+        public IslandRecord(
+            string id,
+            string component,
+            Dictionary<string, object?> state,
+            Dictionary<string, object?> props,
+            Dictionary<string, object?> live)
+        {
+            Id = id;
+            Component = component;
+            State = state;
+            Props = props;
+            Live = live;
+        }
+    }
+
+    private static readonly AsyncLocal<ComponentContext?> CurrentLocal = new();
+
+    public static ComponentContext? Current => CurrentLocal.Value;
+
+    public static T WithContext<T>(ComponentContext ctx, Func<T> action)
+    {
+        var prev = CurrentLocal.Value;
+        CurrentLocal.Value = ctx;
+        try
+        {
+            return action();
+        }
+        finally
+        {
+            CurrentLocal.Value = prev;
+        }
+    }
+
+    public ContextStore ContextStore { get; }
+    public LiveHub LiveHub { get; }
+    public object? User { get; }
+    public List<IslandRecord> Islands { get; } = new();
+    public HashSet<string> Modules { get; } = new(StringComparer.Ordinal);
+    public HashSet<string> CsHelpers { get; } = new(StringComparer.Ordinal);
+    public HashSet<string> UsedComponents { get; } = new(StringComparer.Ordinal);
+    private int _islandSeq;
+
+    public ComponentContext(ContextStore? contextStore = null, LiveHub? liveHub = null, object? user = null)
+    {
+        ContextStore = contextStore ?? new ContextStore();
+        LiveHub = liveHub ?? LiveHub.Global;
+        User = user;
+    }
+
+    public string NextIslandId() => "i" + (++_islandSeq);
+
+    public string RegisterIsland(
+        string id,
+        string component,
+        Dictionary<string, object?> state,
+        Dictionary<string, object?> props,
+        Dictionary<string, object?> live,
+        IEnumerable<string> modules,
+        IEnumerable<string> csHelpers)
+    {
+        var isl = new IslandRecord(id, component, state, props, live);
+        Islands.Add(isl);
+        UsedComponents.Add(component);
+        foreach (var m in modules) Modules.Add(m);
+        foreach (var h in csHelpers) CsHelpers.Add(h);
+        return RenderIslandStateScript(isl);
+    }
+
+    public static string RenderIslandStateScript(IslandRecord isl)
+    {
+        var payload = new Dictionary<string, object?>(StringComparer.Ordinal)
+        {
+            ["state"] = isl.State,
+            ["props"] = isl.Props
+        };
+        if (isl.Live.Count > 0) payload["live"] = isl.Live;
+        string json = BrowserRuntime.EscapeInlineScript(LynJson.Stringify(payload));
+        return $"<script type=\"application/json\" data-pe-state=\"{isl.Id}\">{json}</script>";
+    }
+
+    public string RenderStateScripts() => "";
+}

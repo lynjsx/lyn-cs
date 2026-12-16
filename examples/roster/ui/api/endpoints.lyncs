@@ -1,0 +1,34 @@
+/// <summary>Live ShiftGrid clinical staffing summary &amp; KPIs.</summary>
+[Route("/api/roster")]
+[Admin(Group = "Clinical Roster", Type = AdminType.Stats, Title = "Weekly KPIs", Order = 1)]
+public Dict apiRosterSummary() {
+    var st = RosterStore.ApiSummary();
+    return dict(
+        "weekLabel", st["weekLabel"],
+        "assignedShifts", st["assignedShifts"],
+        "openShifts", st["openShifts"],
+        "totalHours", st["totalHours"],
+        "overtimeStaff", st["overtimeStaff"],
+        "pendingRequests", st["pendingRequests"],
+        "persona", st["persona"],
+        "cards", list(
+            dict("label", "Assigned Shifts", "value", st["assignedShifts"]),
+            dict("label", "Open Pool", "value", st["openShifts"], "tone", "warn"),
+            dict("label", "Total Hours", "value", $"{st["totalHours"]}h"),
+            dict("label", "Overtime Staff", "value", st["overtimeStaff"], "tone", "err"),
+            dict("label", "Pending Requests", "value", st["pendingRequests"])
+        )
+    );
+}
+
+/// <summary>All scheduled and open shifts for the active week.</summary>
+[Route("/api/shifts")]
+[Admin(Group = "Clinical Roster", Type = AdminType.Table, Title = "All Shifts", Order = 2,
+       Columns = new[] { "id", "deptCode", "dayLabel", "timeRange", "hours", "employeeName", "notes" })]
+public List<Dict> apiRosterShifts() => RosterStore.Shifts();
+
+/// <summary>Clinician directory and weekly utilization.</summary>
+[Route("/api/staff")]
+[Admin(Group = "Clinical Roster", Type = AdminType.Table, Title = "Staff Directory", Order = 3,
+       Columns = new[] { "name", "deptCode", "title", "role", "weekHours", "maxHours", "skills" })]
+public List<Dict> apiRosterStaff() => RosterStore.Employees();

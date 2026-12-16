@@ -1,0 +1,712 @@
+using System.Diagnostics;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.RegularExpressions;
+using Lyn.Admin;
+using Lyn.Auth;
+using Lyn.Json;
+using Lyn.Runtime;
+using Lyn.Service;
+
+namespace Lyn.Http;
+
+/// <summary>
+/// Full-stack Lyn C# HTTP Application handling pages, RPCs, live() SSE/ETag, Studio, Admin Console, uploads, and middleware.
+/// </summary>
+public sealed class LynApp
+{
+    private const int MaxBatch = 50;
+    private const int MaxLiveChannels = 50;
+
+    private static readonly Dictionary<string, string> MimeTypes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        [".html"] = "text/html; charset=utf-8",
+        [".css"] = "text/css; charset=utf-8",
+        [".js"] = "application/javascript; charset=utf-8",
+        [".mjs"] = "application/javascript; charset=utf-8",
+        [".json"] = "application/json; charset=utf-8",
+        [".svg"] = "image/svg+xml",
+        [".png"] = "image/png",
+        [".jpg"] = "image/jpeg",
+        [".jpeg"] = "image/jpeg",
+        [".gif"] = "image/gif",
+        [".webp"] = "image/webp",
+        [".ico"] = "image/x-icon",
+        [".txt"] = "text/plain; charset=utf-8",
+        [".xml"] = "application/xml; charset=utf-8",
+        [".csv"] = "text/csv; charset=utf-8",
+        [".woff2"] = "font/woff2",
+        [".pdf"] = "application/pdf"
+    };
+
+    private static readonly Regex AssetRe = new(@"^/_lyn/assets/([A-Za-z0-9_-]+)\.js$", RegexOptions.Compiled);
+    private static readonly Regex LoopbackV4Re = new(@"^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$", RegexOptions.Compiled);
+    private static readonly string[] ProxyHeaders = { "forwarded", "x-forwarded-for", "x-forwarded-host", "x-real-ip" };
+
+    public LynConfig Config { get; }
+    public LynProject Project { get; }
+    public LynStudio.RequestProfiler Profiler { get; } = new();
+    public LynStudio Studio { get; }
+    public AdminPanel? AdminPanel { get; private set; }
+
+    private readonly List<LynMiddleware> _middlewares = new();
+
+    public LynApp(LynConfig config) : this(config, new LynProject(config).Load()) { }
+
+    public LynApp(LynConfig config, LynProject project)
+    {
+        Config = config;
+        Project = project;
+        Studio = new LynStudio(project, Profiler, () => _middlewares.Select(m => m.Method.DeclaringType?.Name ?? m.Method.Name).ToList());
+        if (config.Dev && !LynConfig.IsProductionEnv())
+        {
+            AdminPanel = new AdminPanel(project, new AdminPanel.Config
+            {
+                Title = "Lyn Admin",
+                AllowLoopbackDev = true,
+                RpcPath = config.RpcPath,
+                StudioUrl = () => config.StudioEnabled() ? "/_lyn/studio" : null
+            });
+        }
+    }
+
+    public static LynApp FromDir(string dir) => new(LynConfig.Load(dir));
+
+    public LynApp Admin(AdminPanel.Config? cfg = null)
+    {
+        var c = cfg ?? new AdminPanel.Config();
+        bool hasExplicitAuth = c.Guard is not null || !string.IsNullOrWhiteSpace(c.Ability)
+            || c.Authenticate is not null || AdminPanel.HasEnvCredentials();
+        if (!hasExplicitAuth && LynConfig.IsProductionEnv())
+        {
+            throw new InvalidOperationException(
+                "Unguarded Lyn Admin (app.Admin() without Guard, Ability, Authenticate, or LYN_ADMIN_PASSWORD) is refused in production");
+        }
+        if (!hasExplicitAuth) c.AllowLoopbackDev = true;
+        c.RpcPath = Config.RpcPath;
+        c.StudioUrl = () => Config.StudioEnabled() ? "/_lyn/studio" : null;
+        AdminPanel = new AdminPanel(Project, c);
+        return this;
+    }
+
+    public LynApp Admin(string ability, string title = "Lyn Admin") =>
+        Admin(new AdminPanel.Config { Ability = ability, Title = title });
+
+    public LynApp DisableAdmin()
+    {
+        AdminPanel = null;
+        return this;
+    }
+
+    public LynApp Use(LynMiddleware mw)
+    {
+        _middlewares.Add(mw);
+        return this;
+    }
+
+    public LynApp Use(params ILynMiddleware[] mws)
+    {
+        foreach (var mw in mws) _middlewares.Add(mw.Handle);
+        return this;
+    }
+
+    public static LynMiddleware SessionMiddleware(string cookieName = "lyn_session")
+    {
+        return (req, next) =>
+        {
+            string? token = req.Cookie(cookieName);
+            if (!string.IsNullOrEmpty(token))
+            {
+                var data = LynAuth.DecodeSession(token);
+                if (data is not null) req.User = data;
+            }
+            return next(req);
+        };
+    }
+
+    public static LynMiddleware BearerTokenMiddleware()
+    {
+        return (req, next) =>
+        {
+            if (req.User is null)
+            {
+                string? auth = req.Header("authorization");
+                if (!string.IsNullOrEmpty(auth) && auth.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
+                {
+                    var data = LynAuth.VerifyToken(auth[7..].Trim());
+                    if (data is not null) req.User = data;
+                }
+            }
+            return next(req);
+        };
+    }
+
+    public LynResponse Handle(LynRequest req)
+    {
+        var sw = Stopwatch.StartNew();
+        if (Config.Dev) Project.ReloadIfChanged();
+
+        Func<LynRequest, LynResponse> chain = Dispatch;
+        for (int i = _middlewares.Count - 1; i >= 0; i--)
+        {
+            var mw = _middlewares[i];
+            var nextFn = chain;
+            chain = r => mw(r, nextFn);
+        }
+
+        LynResponse res;
+        try
+        {
+            if (Config.MaxBodyBytes > 0 && req.RawBytes.LongLength > Config.MaxBodyBytes)
+            {
+                res = LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = "Request body too large" }, 413);
+            }
+            else
+            {
+                res = chain(req);
+            }
+        }
+        catch (Exception err)
+        {
+            res = HandleError(err, req);
+        }
+
+        res = HardenResponse(res);
+        sw.Stop();
+        if (!req.Path.StartsWith("/_lyn/studio", StringComparison.Ordinal)
+            && !req.Path.StartsWith("/_lyn/admin", StringComparison.Ordinal)
+            && !req.Path.StartsWith("/_lyn/assets", StringComparison.Ordinal)
+            && req.Path != "/_lyn/hmr")
+        {
+            Profiler.RecordRequest(req, res, sw.Elapsed.TotalMilliseconds);
+        }
+        return res;
+    }
+
+    private static LynResponse HardenResponse(LynResponse? res)
+    {
+        res ??= LynResponse.Text("", 204);
+        res.HeaderIfAbsent("X-Content-Type-Options", "nosniff");
+        res.HeaderIfAbsent("X-Frame-Options", "SAMEORIGIN");
+        res.HeaderIfAbsent("Referrer-Policy", "strict-origin-when-cross-origin");
+        return res.SanitizeHeaders();
+    }
+
+    public static bool IsLoopback(string? ip)
+    {
+        if (string.IsNullOrWhiteSpace(ip)) return false;
+        string a = ip.Trim();
+        if (a.StartsWith('[') && a.EndsWith(']')) a = a[1..^1];
+        return a.StartsWith("127.", StringComparison.Ordinal)
+            || a is "::1" or "0:0:0:0:0:0:0:1" or "localhost"
+            || a.StartsWith("::ffff:127.", StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static bool IsLocalHostHeader(string? hostHeader, List<string>? extra = null)
+    {
+        if (hostHeader is null) return true;
+        string h = hostHeader.Trim().ToLowerInvariant();
+        if (h.StartsWith('['))
+        {
+            int end = h.IndexOf(']');
+            h = end > 0 ? h[1..end] : h;
+        }
+        else
+        {
+            int colon = h.LastIndexOf(':');
+            if (colon >= 0 && h.IndexOf(':') == colon) h = h[..colon];
+        }
+        if (h.EndsWith('.')) h = h[..^1];
+        if (h is "localhost" or "::1" or "0:0:0:0:0:0:0:1" || h.EndsWith(".localhost", StringComparison.Ordinal)) return true;
+        if (LoopbackV4Re.IsMatch(h)) return true;
+        return extra is not null && extra.Contains(h);
+    }
+
+    private bool IsCrossSite(LynRequest req)
+    {
+        if (!Config.Csrf) return false;
+        string? site = req.Header("sec-fetch-site");
+        if (site is not null) return site.Trim().Equals("cross-site", StringComparison.OrdinalIgnoreCase);
+        string? origin = req.Header("origin");
+        if (origin is null) return false;
+        origin = origin.Trim();
+        if (origin.Equals("null", StringComparison.OrdinalIgnoreCase)) return true;
+        if (!Uri.TryCreate(origin, UriKind.Absolute, out var u) || string.IsNullOrEmpty(u.Host)) return true;
+        string originHost = u.Host.ToLowerInvariant() + (u.IsDefaultPort ? "" : ":" + u.Port);
+        bool sawHost = false;
+        foreach (string? h in new[] { req.Header("x-forwarded-host"), req.Header("host") })
+        {
+            if (h is null) continue;
+            sawHost = true;
+            string first = h.Split(',')[0].Trim().ToLowerInvariant();
+            if (first == originHost || StripDefaultPort(first) == StripDefaultPort(originHost)) return false;
+        }
+        return sawHost;
+    }
+
+    private static string StripDefaultPort(string hostPort) =>
+        hostPort.EndsWith(":80", StringComparison.Ordinal) || hostPort.EndsWith(":443", StringComparison.Ordinal)
+            ? hostPort[..hostPort.LastIndexOf(':')]
+            : hostPort;
+
+    private static bool IsSafeMethod(string m) => m is "GET" or "HEAD" or "OPTIONS";
+
+    private static LynResponse Forbidden(string msg) =>
+        LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = msg }, 403);
+
+    private bool StudioAllowed(LynRequest req)
+    {
+        if (!Config.StudioEnabled()) return false;
+        if (Config.StudioRemote) return true;
+        if (!IsLoopback(req.RemoteAddr)) return false;
+        foreach (string h in ProxyHeaders) if (req.Header(h) is not null) return false;
+        return IsLocalHostHeader(req.Header("host"), Config.StudioHosts);
+    }
+
+    private LynResponse Dispatch(LynRequest req)
+    {
+        string path = req.Path;
+        string method = req.Method;
+
+        if (path == "/_lyn/health")
+        {
+            var h = new Dictionary<string, object?>(StringComparer.Ordinal)
+            {
+                ["ok"] = true,
+                ["framework"] = "lyn-cs"
+            };
+            if (Config.Dev)
+            {
+                h["version"] = LynConfig.Version;
+                h["dotnet"] = Environment.Version.ToString();
+            }
+            h["hash"] = Project.VersionHash;
+            return LynResponse.Json(h);
+        }
+
+        if (AdminPanel is not null && AdminPanel.Handles(path))
+            return AdminPanel.Handle(req);
+
+        if ((path == "/_lyn/studio" || path.StartsWith("/_lyn/studio/", StringComparison.Ordinal)) && StudioAllowed(req))
+        {
+            if (!IsSafeMethod(method))
+            {
+                if (IsCrossSite(req) || req.Header("x-lyn-studio") != "1")
+                    return Forbidden("Studio actions require the X-Lyn-Studio header from the same site");
+            }
+            return Studio.Handle(req);
+        }
+
+        var am = AssetRe.Match(path);
+        if (method == "GET" && am.Success)
+        {
+            string js = BrowserRuntime.AssetJs(am.Groups[1].Value);
+            if (js.Length == 0) return LynResponse.Text("Not found", 404);
+            return new LynResponse(200, new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["Content-Type"] = "application/javascript; charset=utf-8",
+                ["Cache-Control"] = Config.Dev ? "no-cache" : "public, max-age=31536000, immutable"
+            }, Encoding.UTF8.GetBytes(js));
+        }
+
+        if (path == "/_lyn/hmr")
+        {
+            return LynResponse.Json(
+                new Dictionary<string, object?> { ["version"] = Project.VersionHash },
+                200,
+                new Dictionary<string, string> { ["Cache-Control"] = "no-store" });
+        }
+
+        if (path == Config.RpcPath)
+        {
+            if (method != "POST")
+                return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = "Method not allowed" }, 405);
+            if (Config.Csrf && (IsCrossSite(req) || req.Header("x-lyn-rpc") is null))
+                return Forbidden("RPC requests require the X-Lyn-Rpc header from the same site");
+            var meshDenied = CheckServiceSignature(req);
+            if (meshDenied is not null) return meshDenied;
+            return HandleRpc(req, EffectiveUser(req));
+        }
+
+        if (path == Config.LivePath)
+            return HandleLive(req, EffectiveUser(req));
+
+        var epMatch = Project.MatchEndpoint(method, path);
+        if (epMatch is not null)
+        {
+            if (!IsSafeMethod(method) && IsCrossSite(req)) return Forbidden("Cross-site request refused");
+            req.RouteParams = epMatch.Params;
+            return HandleEndpoint(epMatch.Route, epMatch.Params, req, EffectiveUser(req));
+        }
+
+        if (method is "GET" or "HEAD")
+        {
+            var staticRes = ServeStatic(path);
+            if (staticRes is not null) return staticRes;
+        }
+
+        if (method is "GET" or "HEAD")
+        {
+            var pm = Project.MatchPage(path);
+            if (pm is not null)
+            {
+                object? activeUser = EffectiveUser(req);
+                var denied = CheckPageAuth(pm.Route, req, activeUser);
+                if (denied is not null) return denied;
+                var rendered = Project.RenderPage(pm.Route, pm.Params, path, req.Query(), activeUser);
+                if (rendered.RedirectUrl is not null)
+                    return LynResponse.Redirect(rendered.RedirectUrl, rendered.RedirectStatus);
+                return LynResponse.Html(rendered.Html, rendered.Status, rendered.Headers);
+            }
+        }
+
+        if (Project.NotFoundRoute is not null)
+        {
+            var rendered = Project.RenderPage(
+                Project.NotFoundRoute,
+                new Dictionary<string, string> { ["path"] = path },
+                path, req.Query(), EffectiveUser(req));
+            return LynResponse.Html(rendered.Html, 404, rendered.Headers);
+        }
+
+        return LynResponse.Html($"<h1>404 Not Found</h1><p>No route matches <code>{LynProject.EscHtml(path)}</code></p>", 404);
+    }
+
+    private object? EffectiveUser(LynRequest req)
+    {
+        if (req.User is not null) return req.User;
+        if (AdminPanel is not null)
+        {
+            var adminUser = AdminPanel.ResolveAdminSessionUser(req);
+            if (adminUser is not null) return adminUser;
+        }
+        return LynAuth.User();
+    }
+
+    private LynResponse? CheckPageAuth(LynProject.PageRoute route, LynRequest req, object? activeUser)
+    {
+        if (!Project.Components.TryGetValue(route.Comp, out var ce)) return null;
+        int status = ce.Auth is not null ? Project.ServerRegistry.AuthStatus(ce.Auth, activeUser) : 0;
+        if (status == 0 && ce.Permissions.Count > 0)
+        {
+            foreach (var p in ce.Permissions)
+            {
+                if (!p.Enforce || !string.IsNullOrEmpty(p.Fallback)) continue;
+                if (!Permissions.Allowed(p.Key, activeUser))
+                {
+                    status = activeUser is null ? 401 : 403;
+                    break;
+                }
+            }
+        }
+        if (status == 0) return null;
+        if (status == 401 && !string.IsNullOrEmpty(Config.LoginPath))
+        {
+            string next = req.Path + (req.QueryString.Length == 0 ? "" : "?" + req.QueryString);
+            string sep = Config.LoginPath.Contains('?') ? "&" : "?";
+            return LynResponse.Redirect($"{Config.LoginPath}{sep}next={Uri.EscapeDataString(next)}", 302);
+        }
+        string title = status == 401 ? "401 Authentication required" : "403 Forbidden";
+        return LynResponse.Html($"<!doctype html><title>{title}</title><h1>{title}</h1>", status,
+            new Dictionary<string, string> { ["Cache-Control"] = "no-store" });
+    }
+
+    private LynResponse? CheckServiceSignature(LynRequest req)
+    {
+        bool signed = req.Header("x-lyn-service-sig-v2") is not null || req.Header("x-lyn-service-sig") is not null;
+        if (!signed && !Config.ServiceOnly) return null;
+        string? secret = LynService.ServiceSecret();
+        if (string.IsNullOrEmpty(secret))
+        {
+            return Config.ServiceOnly
+                ? LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = "Service node has no LYN_SERVICE_SECRET" }, 503)
+                : null;
+        }
+        bool ok = (req.Header("x-lyn-service-sig-v2") is not null || Config.ServiceOnly)
+            ? LynService.VerifyRequest(req, secret, 300)
+            : LynService.VerifySignature(req.RawBody(), req.Header("x-lyn-service-sig"), secret);
+        if (!ok)
+            return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = "Invalid or replayed service signature" }, 401);
+        return null;
+    }
+
+    private LynResponse HandleRpc(LynRequest req, object? activeUser)
+    {
+        var payload = req.JsonMap();
+        if (payload.Count == 0 || (!payload.ContainsKey("fn") && payload.GetValueOrDefault("batch") is not List<object?>))
+        {
+            return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = "Expected JSON {\"fn\": ..., \"args\": [...]}" }, 400);
+        }
+
+        if (payload.TryGetValue("batch", out var batchObj) && batchObj is List<object?> batch)
+        {
+            if (batch.Count > MaxBatch)
+                return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = $"Batch limit ({MaxBatch}) exceeded" }, 400);
+
+            var results = new List<Dictionary<string, object?>>();
+            foreach (object? item in batch)
+            {
+                if (item is not Dictionary<string, object?> call)
+                {
+                    results.Add(new Dictionary<string, object?> { ["ok"] = false, ["error"] = "Invalid batch entry" });
+                    continue;
+                }
+                string fn = call.TryGetValue("fn", out var fnv) ? fnv?.ToString() ?? "" : "";
+                var args = call.TryGetValue("args", out var av) && av is List<object?> al ? al : new List<object?>();
+                results.Add(ExecuteSingleRpc(fn, args, activeUser, req));
+            }
+            return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = true, ["results"] = results }, 200,
+                new Dictionary<string, string> { ["Cache-Control"] = "no-store" });
+        }
+
+        string singleFn = payload.TryGetValue("fn", out var sfv) ? sfv?.ToString() ?? "" : "";
+        var singleArgs = payload.TryGetValue("args", out var sav) && sav is List<object?> sal ? sal : new List<object?>();
+        var result = ExecuteSingleRpc(singleFn, singleArgs, activeUser, req);
+        int status = result.TryGetValue("_status", out var st) && st is int si ? si : 200;
+        result.Remove("_status");
+        return LynResponse.Json(result, status, new Dictionary<string, string> { ["Cache-Control"] = "no-store" });
+    }
+
+    private Dictionary<string, object?> ExecuteSingleRpc(string fn, List<object?> args, object? activeUser, LynRequest req)
+    {
+        var ctx = new ComponentContext(new ContextStore(), Project.LiveHub, activeUser);
+        long liveBefore = Project.LiveHub.Cursor;
+        try
+        {
+            object? val = ComponentContext.WithContext(ctx, () =>
+                Project.ServerRegistry.InvokeRpc(fn, args, activeUser, req.RemoteAddr, req));
+            var res = new Dictionary<string, object?>(StringComparer.Ordinal) { ["ok"] = true, ["result"] = val };
+            long liveAfter = Project.LiveHub.Cursor;
+            if (liveAfter > liveBefore) res["liveCursor"] = liveAfter;
+            return res;
+        }
+        catch (LynErrors.ValidationError ve)
+        {
+            return new Dictionary<string, object?>(StringComparer.Ordinal)
+            {
+                ["ok"] = false,
+                ["error"] = ve.Message,
+                ["errors"] = ve.Errors,
+                ["data"] = new Dictionary<string, object?> { ["errors"] = ve.Errors },
+                ["_status"] = 422
+            };
+        }
+        catch (LynErrors.HttpError he)
+        {
+            var err = new Dictionary<string, object?>(StringComparer.Ordinal)
+            {
+                ["ok"] = false,
+                ["error"] = he.Message,
+                ["_status"] = he.Status
+            };
+            if (he.Data is not null) err["data"] = he.Data;
+            return err;
+        }
+        catch (Exception ex)
+        {
+            string refId = LogUnexpected(ex, req);
+            return new Dictionary<string, object?>(StringComparer.Ordinal)
+            {
+                ["ok"] = false,
+                ["error"] = PublicErrorMessage(ex),
+                ["ref"] = refId,
+                ["_status"] = 500
+            };
+        }
+    }
+
+    private LynResponse HandleEndpoint(
+        LynProject.EndpointRoute ep,
+        Dictionary<string, string> routeParams,
+        LynRequest req,
+        object? activeUser)
+    {
+        var merged = new Dictionary<string, object?>(StringComparer.Ordinal);
+        foreach (var kv in req.Query()) merged[kv.Key] = kv.Value;
+        foreach (var kv in req.Form()) merged[kv.Key] = kv.Value;
+        foreach (var kv in req.JsonMap()) merged[kv.Key] = kv.Value;
+        foreach (var kv in routeParams) merged[kv.Key] = kv.Value;
+
+        var ctx = new ComponentContext(new ContextStore(), Project.LiveHub, activeUser);
+        try
+        {
+            object? res = ComponentContext.WithContext(ctx, () =>
+                Project.ServerRegistry.InvokeNamed(
+                    ep.Name, ep.Instance, ep.Method, ep.FnParams,
+                    ep.Auth, ep.Permissions, ep.RateLimit,
+                    merged, activeUser, req.RemoteAddr, req));
+
+            if (res is LynResponse lr) return lr;
+            if (res is LynNode node) return LynResponse.Html(node.Html);
+            return LynResponse.Json(res);
+        }
+        catch (LynErrors.ValidationError ve)
+        {
+            return LynResponse.Json(new Dictionary<string, object?>
+            {
+                ["ok"] = false, ["error"] = ve.Message, ["errors"] = ve.Errors
+            }, 422);
+        }
+        catch (LynErrors.HttpError he)
+        {
+            return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = he.Message }, he.Status);
+        }
+    }
+
+    private LynResponse HandleLive(LynRequest req, object? activeUser)
+    {
+        string rawCh = req.Query("channels") ?? req.Query("channel") ?? "";
+        var channels = rawCh.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
+
+        if (channels.Count > MaxLiveChannels)
+            return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = $"Too many live channels (max {MaxLiveChannels})" }, 400);
+
+        foreach (string ch in channels)
+        {
+            if (!Project.LiveHub.IsAllowed(ch) || !Project.LiveHub.IsAuthorized(ch, activeUser))
+                return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = $"Channel '{ch}' not allowed" }, 403);
+        }
+
+        long afterCursor = long.TryParse(req.Query("since") ?? req.Query("cursor") ?? req.Query("after") ?? "0", out long c) ? c : 0;
+
+        // Native SSE streaming (`/_lyn/live?stream=1&channels=...`)
+        if (req.Query("stream") == "1" || (req.Header("accept") ?? "").Contains("text/event-stream", StringComparison.OrdinalIgnoreCase))
+        {
+            var initialEvents = Project.LiveHub.Since(afterCursor, channels);
+            long cur = Project.LiveHub.Cursor;
+            var ssePayload = new StringBuilder();
+            ssePayload.Append($"id: {cur}\nevent: init\ndata: {LynJson.Stringify(new Dictionary<string, object?> { ["cursor"] = cur, ["events"] = initialEvents })}\n\n");
+
+            if (req.Query("oneshot") == "1")
+            {
+                return new LynResponse(200, new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                {
+                    ["Content-Type"] = "text/event-stream; charset=utf-8",
+                    ["Cache-Control"] = "no-store",
+                    ["X-Accel-Buffering"] = "no"
+                }, Encoding.UTF8.GetBytes(ssePayload.ToString()));
+            }
+
+            return LynResponse.Stream("text/event-stream; charset=utf-8", async (stream, ct) =>
+            {
+                byte[] initBytes = Encoding.UTF8.GetBytes(ssePayload.ToString());
+                await stream.WriteAsync(initBytes, ct);
+                await stream.FlushAsync(ct);
+
+                long lastCur = cur;
+                var deadline = DateTime.UtcNow.AddSeconds(25);
+                while (!ct.IsCancellationRequested && DateTime.UtcNow < deadline)
+                {
+                    await Task.Delay(250, ct);
+                    var evs = Project.LiveHub.Since(lastCur, channels);
+                    if (evs.Count > 0)
+                    {
+                        lastCur = Project.LiveHub.Cursor;
+                        string frame = $"id: {lastCur}\nevent: update\ndata: {LynJson.Stringify(new Dictionary<string, object?> { ["cursor"] = lastCur, ["events"] = evs })}\n\n";
+                        byte[] fb = Encoding.UTF8.GetBytes(frame);
+                        await stream.WriteAsync(fb, ct);
+                        await stream.FlushAsync(ct);
+                    }
+                }
+            }, 200, new Dictionary<string, string>
+            {
+                ["Cache-Control"] = "no-store",
+                ["X-Accel-Buffering"] = "no"
+            });
+        }
+
+        string etag = Project.LiveHub.EtagFor(channels);
+        string? inm = req.Header("if-none-match");
+        if (!string.IsNullOrEmpty(inm) && inm.Trim() == etag)
+        {
+            return new LynResponse(304, new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["ETag"] = etag,
+                ["Cache-Control"] = "no-cache"
+            }, Array.Empty<byte>());
+        }
+
+        var events = Project.LiveHub.Since(afterCursor, channels);
+        return LynResponse.Json(
+            new Dictionary<string, object?> { ["cursor"] = Project.LiveHub.Cursor, ["events"] = events },
+            200,
+            new Dictionary<string, string> { ["ETag"] = etag, ["Cache-Control"] = "no-cache" });
+    }
+
+    private LynResponse? ServeStatic(string path)
+    {
+        if (!Directory.Exists(Config.PublicDir)) return null;
+        string rel = path.TrimStart('/');
+        if (rel.Length == 0 || rel.Contains("..", StringComparison.Ordinal) || rel.Contains('\0')) return null;
+
+        string root = Path.GetFullPath(Config.PublicDir);
+        string full = Path.GetFullPath(Path.Combine(root, rel.Replace('/', Path.DirectorySeparatorChar)));
+        if (!full.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.Ordinal)) return null;
+        if (!File.Exists(full)) return null;
+
+        var info = new FileInfo(full);
+        if (info.LinkTarget is not null) return null; // block symlinks
+
+        string ext = info.Extension;
+        string ct = MimeTypes.TryGetValue(ext, out var found) ? found : "application/octet-stream";
+        var hdrs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["Cache-Control"] = Config.Dev ? "no-cache" : "public, max-age=3600"
+        };
+        if (ext.Equals(".svg", StringComparison.OrdinalIgnoreCase))
+            hdrs["Content-Security-Policy"] = "sandbox";
+
+        return LynResponse.Bytes(File.ReadAllBytes(full), ct, 200, hdrs);
+    }
+
+    private LynResponse HandleError(Exception err, LynRequest req)
+    {
+        if (err is LynErrors.ValidationError ve)
+            return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = ve.Message, ["errors"] = ve.Errors }, 422);
+        if (err is LynErrors.HttpError he)
+        {
+            if (ExpectsJson(req))
+                return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = he.Message }, he.Status);
+            return LynResponse.Html($"<h1>{he.Status}</h1><p>{LynProject.EscHtml(he.Message)}</p>", he.Status);
+        }
+
+        string refId = LogUnexpected(err, req);
+        if (ExpectsJson(req))
+        {
+            return LynResponse.Json(new Dictionary<string, object?>
+            {
+                ["ok"] = false,
+                ["error"] = PublicErrorMessage(err),
+                ["ref"] = refId
+            }, 500);
+        }
+
+        if (Config.Dev)
+            return LynResponse.Html(DevErrorPage.Render(err, req, refId), 500, new Dictionary<string, string> { ["Cache-Control"] = "no-store" });
+
+        return LynResponse.Html($"<h1>500 Internal Server Error</h1><p>Reference: <code>{refId}</code></p>", 500);
+    }
+
+    private static bool ExpectsJson(LynRequest req)
+    {
+        string accept = req.Header("accept") ?? "";
+        return accept.Contains("application/json", StringComparison.OrdinalIgnoreCase)
+            || req.Path.StartsWith("/api/", StringComparison.Ordinal)
+            || req.Path.StartsWith("/_lyn/", StringComparison.Ordinal);
+    }
+
+    private string PublicErrorMessage(Exception err) =>
+        err is LynErrors.HttpError or LynErrors.ValidationError ? err.Message
+            : (Config.Dev ? err.Message : "Internal server error");
+
+    public static string LogUnexpected(Exception err, LynRequest req)
+    {
+        string refId = Convert.ToHexString(RandomNumberGenerator.GetBytes(6)).ToLowerInvariant();
+        string? where = LynSourceMap.Location(err);
+        Console.Error.WriteLine($"[lyn] error ref={refId} {req.Method} {LynResponse.SanitizeHeaderValue(req.Path)}"
+            + (where is not null ? $" at {where}" : "") + "\n" + err);
+        return refId;
+    }
+}

@@ -1,0 +1,137 @@
+public List<Dict> kanbanListProjects() => KanbanStore.ListProjects();
+
+public Dict kanbanSwitchUser(int userId) {
+    var next = KanbanStore.SwitchUser(userId);
+    liveNotify("kanban_user", next);
+    return next;
+}
+
+public LynNode Layout(LynNode children) {
+    Page.head("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />");
+    Page.head("<link rel=\"stylesheet\" href=\"/style.css\" />");
+
+    string theme = context("theme", "light");
+    string toast = context("toast", "");
+    Dict user = context("user", KanbanStore.CurrentUser());
+    List<Dict> accounts = state(KanbanStore.DemoUsers());
+    List<Dict> projects = live("kanban_board", kanbanListProjects());
+    bool switcherOpen = state(false);
+    int toastZ = state(zIndex("toast"));
+    string curPath = Page.path;
+
+    return (
+        <div class={eq(theme, "dark") ? "app-shell theme-dark" : "app-shell"}>
+            <aside class="sidebar">
+                <a href="/" class="brand">
+                    <span class="brand-mark">SF</span>
+                    <div>
+                        <div class="brand-name">SprintFlow</div>
+                        <div class="brand-sub">Zero-JS Lyn C# Kanban</div>
+                    </div>
+                </a>
+
+                <div class="nav-section">Workspace</div>
+                <nav class="nav-list">
+                    <a href="/" class={eq(curPath, "/") ? "nav-item active" : "nav-item"}>
+                        <span class="nav-ic">◫</span>
+                        <span>Kanban Board</span>
+                    </a>
+                    <a href="/sprints" class={eq(curPath, "/sprints") ? "nav-item active" : "nav-item"}>
+                        <span class="nav-ic">⟳</span>
+                        <span>Sprints &amp; Backlog</span>
+                    </a>
+                    <a href="/team" class={eq(curPath, "/team") ? "nav-item active" : "nav-item"}>
+                        <span class="nav-ic">◎</span>
+                        <span>Team &amp; Digest</span>
+                    </a>
+                    <a href="/insights" class={eq(curPath, "/insights") ? "nav-item active" : "nav-item"}>
+                        <span class="nav-ic">◩</span>
+                        <span>Insights &amp; Cron</span>
+                    </a>
+                </nav>
+
+                <div class="nav-section">Projects</div>
+                <div class="proj-list">
+                    {map(projects, p => (
+                        <a
+                            key={get(p, "id")}
+                            href={$"/?project={encodeURIComponent(get(p, "code"))}"}
+                            class="proj-item"
+                        >
+                            <span class="dot" style={$"background:{get(p, "color")}"}></span>
+                            <span class="proj-name">{get(p, "name")}</span>
+                            <span class="proj-badge">{get(p, "openCount")}</span>
+                        </a>
+                    ))}
+                </div>
+
+                <div class="sidebar-spacer"></div>
+
+                <div class="sidebar-tools">
+                    <button
+                        type="button"
+                        class="btn btn-ghost btn-block"
+                        onClick={() => { theme = eq(theme, "dark") ? "light" : "dark"; }}
+                    >
+                        {eq(theme, "dark") ? "☀ Light Theme" : "☾ Dark Theme"}
+                    </button>
+                    <a href="/_lyn/studio" class="btn btn-ghost btn-block" data-reload="true">
+                        ⚙ Lyn Studio
+                    </a>
+                    <a href="/_lyn/admin" class="btn btn-ghost btn-block" data-reload="true">
+                        🛡 Admin Console
+                    </a>
+                </div>
+
+                <div class="persona-box">
+                    <div class="persona-row">
+                        <div class="avatar" style={$"background:{get(user, "avatarColor")}"}>
+                            {get(user, "initials")}
+                        </div>
+                        <div class="persona-meta">
+                            <div class="persona-name">{get(user, "name")}</div>
+                            <div class="persona-role">{upper(get(user, "role"))} · {get(user, "title")}</div>
+                        </div>
+                    </div>
+                    <button
+                        type="button"
+                        class="btn btn-sm btn-ghost btn-block"
+                        onClick={() => { switcherOpen = !switcherOpen; }}
+                    >
+                        {switcherOpen ? "Hide Role Switcher" : "Switch Role"}
+                    </button>
+                    {switcherOpen ? (
+                        <div class="persona-list">
+                            {map(accounts, acc => (
+                                <button
+                                    key={get(acc, "id")}
+                                    type="button"
+                                    class={eq(get(acc, "id"), get(user, "id")) ? "persona-opt current" : "persona-opt"}
+                                    onClick={() => {
+                                        user = kanbanSwitchUser(toInt(get(acc, "id")));
+                                        switcherOpen = false;
+                                        toast = $"Switched role to {str(get(user, "name"))} ({upper(get(user, "role"))})";
+                                    }}
+                                >
+                                    <span>{get(acc, "name")}</span>
+                                    <span class="pill pill-subtle">{get(acc, "role")}</span>
+                                </button>
+                            ))}
+                        </div>
+                    ) : null}
+                </div>
+            </aside>
+
+            <main class="main-area">
+                {children}
+            </main>
+
+            {ne(toast, "") ? (
+                <div class="toast" style={$"z-index:{toastZ}"}>
+                    <span>{toast}</span>
+                    <button type="button" class="toast-close" onClick={() => { toast = ""; }}>×</button>
+                </div>
+            ) : null}
+        </div>
+    );
+}

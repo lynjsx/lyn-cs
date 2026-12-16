@@ -1,0 +1,43 @@
+public LynNode About() {
+    Page.title("About Us — Koto Tea & Craft (0 B JS)");
+    Page.meta("description", "Pure static server-rendered .lyncs page shipping zero bytes of component JavaScript.");
+
+    return (
+        <article class="page-stack about-page">
+            <header class="about-hero">
+                <span class="eyebrow">Static Page &middot; 0 Bytes Component JS</span>
+                <h1>Crafted in small harvests, rendered on .NET.</h1>
+                <p class="hero-lead">
+                    Koto Tea &amp; Craft works directly with family-run tea gardens in Shizuoka, Uji, Assam, and Alishan
+                    alongside independent ceramic kilns in Tokoname and Mino.
+                </p>
+            </header>
+
+            <div class="about-grid">
+                <section class="info-card">
+                    <h2>Why This Page Ships 0 B of Component JS</h2>
+                    <p>
+                        Notice that <code>ui/pages/about.lyncs</code> declares no <code>state()</code>, no <code>context()</code>,
+                        and no event handlers. The Lyn C# compiler detects that it is purely static and emits
+                        <strong> zero bytes of component JavaScript</strong> for it, while our persistent SPA layout keeps
+                        your shopping cart and light/dark theme intact across navigation.
+                    </p>
+                </section>
+
+                <section class="info-card">
+                    <h2>Sourcing &amp; Shipping Standards</h2>
+                    <ul class="clean-list">
+                        <li><strong>Direct Farm Lots</strong> &mdash; Single-harvest spring and autumn picks with full lot provenance.</li>
+                        <li><strong>Kiln-Fired Stoneware</strong> &mdash; Hand-thrown teapots and mugs inspected before double-boxed dispatch.</li>
+                        <li><strong>Shipping Policy</strong> &mdash; Flat $6.00 studio parcel shipping; complimentary on orders of $45.00 or more.</li>
+                    </ul>
+                </section>
+            </div>
+
+            <div class="about-cta">
+                <a href="/products" class="btn btn-primary">Explore the Catalog</a>
+                <a href="/nowhere" class="btn">Preview Custom 404 Page</a>
+            </div>
+        </article>
+    );
+}

@@ -1,0 +1,166 @@
+public List<Dict> siteCatalogAdd(string sku) {
+    var items = SiteStore.AddToCart(sku, 1);
+    liveNotify("site_cart", dict("action", "add", "sku", sku, "qty", 1));
+    return items;
+}
+
+public LynNode Catalog() {
+    string initQ = SiteStore.OrEmpty(Page.query("q"));
+    string initCat = SiteStore.OrEmpty(Page.query("cat"));
+    string initSort = SiteStore.OrEmpty(Page.query("sort"));
+
+    List<Dict> allProducts = state(SiteStore.Products());
+    List<Dict> cartItems = context("cartItems", SiteStore.CartItems());
+
+    string query = state(initQ);
+    string category = state(truthy(initCat) ? initCat : "all");
+    string sortMode = state(truthy(initSort) ? initSort : "featured");
+    string addedSku = state("");
+
+    string needle = lower(trim(query));
+    var filtered = filter(allProducts, prod =>
+        (eq(category, "all") || eq(get(prod, "category"), category))
+        && (!truthy(needle) || contains(lower(str(get(prod, "name")) + " " + str(get(prod, "origin")) + " " + str(get(prod, "shortDesc")) + " " + str(get(prod, "categoryLabel"))), needle)));
+    var visible = eq(sortMode, "price-asc")
+        ? sortBy(filtered, "priceCents", false)
+        : (eq(sortMode, "price-desc")
+            ? sortBy(filtered, "priceCents", true)
+            : (eq(sortMode, "name") ? sortBy(filtered, "name", false) : filtered));
+
+    Page.title(truthy(needle) ? $"Catalog: {trim(query)} — Koto Tea & Craft" : $"Catalog ({size(visible)}) — Koto Tea & Craft");
+
+    return (
+        <section class="page-stack">
+            <div class="catalog-head">
+                <div>
+                    <span class="eyebrow">Small-Batch Collection</span>
+                    <h1>Teas, Ceramics &amp; Tools</h1>
+                    <p class="muted">Showing {size(visible)} of {size(allProducts)} curated pieces</p>
+                </div>
+            </div>
+
+            <div class="catalog-toolbar">
+                <div class="pill-group" role="tablist" aria-label="Filter by category">
+                    {map(list(
+                        dict("id", "all", "label", "All Goods"),
+                        dict("id", "tea", "label", "Loose-Leaf Tea"),
+                        dict("id", "ceramics", "label", "Ceramics"),
+                        dict("id", "tools", "label", "Tea Tools")
+                    ), cat => (
+                        <button
+                            key={get(cat, "id")}
+                            type="button"
+                            class={eq(category, get(cat, "id")) ? "filter-pill active" : "filter-pill"}
+                            onClick={() => {
+                                string cid = str(get(cat, "id"));
+                                category = cid;
+                                navigate(eq(cid, "all") ? "/products" : $"/products?cat={cid}", dict("shallow", true));
+                            }}
+                        >{get(cat, "label")}</button>
+                    ))}
+                </div>
+
+                <div class="toolbar-controls">
+                    <div class="search-field compact">
+                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <circle cx="11" cy="11" r="8" /><path d="m21 21-4.3-4.3" />
+                        </svg>
+                        <input
+                            type="search"
+                            value={query}
+                            placeholder="Filter by tea, kiln, origin..."
+                            onInput={e => { query = e.target.value; }}
+                        />
+                    </div>
+
+                    <select
+                        aria-label="Sort products"
+                        class="sort-select"
+                        value={sortMode}
+                        onChange={e => {
+                            sortMode = e.target.value;
+                            navigate($"/products?sort={sortMode}", dict("shallow", true));
+                        }}
+                    >
+                        <option value="featured">Sort: Curated</option>
+                        <option value="name">Sort: Name (A-Z)</option>
+                        <option value="price-asc">Price: Low to High</option>
+                        <option value="price-desc">Price: High to Low</option>
+                    </select>
+                </div>
+            </div>
+
+            {size(visible) == 0 ? (
+                <div class="empty-panel">
+                    <h3>No items match your current filter.</h3>
+                    <p class="muted">Try clearing your search query or viewing all categories.</p>
+                    <button
+                        type="button"
+                        class="btn btn-primary"
+                        onClick={() => {
+                            query = "";
+                            category = "all";
+                            sortMode = "featured";
+                            navigate("/products", dict("shallow", true));
+                        }}
+                    >Reset Filters</button>
+                </div>
+            ) : (
+                <div class="product-grid">
+                    {map(visible, prod => (
+                        <article key={get(prod, "sku")} class="product-card">
+                            <a href={$"/products/{get(prod, "sku")}"} class="product-visual" style={$"--swatch:{get(prod, "accentColor")}"}>
+                                <span class="product-badge">{get(prod, "badge")}</span>
+                                {eq(get(prod, "category"), "tea") ? (
+                                    <svg width="44" height="44" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                        <path d="M11 20A7 7 0 0 1 9.8 6.1C15.5 5 17 4.48 19 2c1 2 2 4.18 2 8 0 5.5-4.78 10-10 10Z" />
+                                        <path d="M2 21c0-3 1.85-5.36 5.08-6C9.5 14.52 12 13 13 12" />
+                                    </svg>
+                                ) : (eq(get(prod, "category"), "tools") ? (
+                                    <svg width="44" height="44" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                        <path d="M12 2v6" /><path d="M8 8h8l2 12H6L8 8Z" /><path d="M10 8v12" /><path d="M14 8v12" />
+                                    </svg>
+                                ) : (
+                                    <svg width="44" height="44" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                        <path d="M17 8h1a4 4 0 1 1 0 8h-1" />
+                                        <path d="M3 8h14v9a4 4 0 0 1-4 4H7a4 4 0 0 1-4-4Z" />
+                                        <line x1="6" x2="6" y1="2" y2="4" /><line x1="10" x2="10" y1="2" y2="4" /><line x1="14" x2="14" y1="2" y2="4" />
+                                    </svg>
+                                ))}
+                            </a>
+                            <div class="product-body">
+                                <div class="product-meta">
+                                    <span>{get(prod, "categoryLabel")}</span>
+                                    <span>{get(prod, "origin")}</span>
+                                </div>
+                                <h3 class="product-title">
+                                    <a href={$"/products/{get(prod, "sku")}"}>{get(prod, "name")}</a>
+                                </h3>
+                                <p class="product-desc">{get(prod, "shortDesc")}</p>
+                                <div class="product-foot">
+                                    <div>
+                                        <span class="price">{get(prod, "priceFormatted")}</span>
+                                        <span class="muted small"> / {get(prod, "weight")}</span>
+                                    </div>
+                                    <div class="card-btn-row">
+                                        <a href={$"/products/{get(prod, "sku")}"} class="btn btn-sm">Details</a>
+                                        <button
+                                            type="button"
+                                            class={eq(addedSku, get(prod, "sku")) ? "btn btn-sm btn-added" : "btn btn-sm btn-primary"}
+                                            onClick={() => {
+                                                cartItems = siteCatalogAdd(str(get(prod, "sku")));
+                                                addedSku = str(get(prod, "sku"));
+                                            }}
+                                        >
+                                            {eq(addedSku, get(prod, "sku")) ? "Added" : "Add"}
+                                        </button>
+                                    </div>
+                                </div>
+                            </div>
+                        </article>
+                    ))}
+                </div>
+            )}
+        </section>
+    );
+}

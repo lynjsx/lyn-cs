@@ -1,0 +1,33 @@
+/// <summary>Public JSON product catalog.</summary>
+[Route("/api/products")]
+[Admin(Group = "Storefront", Type = AdminType.Table, Title = "Product Catalog", Order = 2,
+       Columns = new[] { "sku", "name", "categoryLabel", "origin", "priceFormatted", "stock" })]
+public List<Dict> apiProducts() => SiteStore.Products();
+
+/// <summary>Active shopping cart items.</summary>
+[Route("/api/cart")]
+public List<Dict> apiCart() => SiteStore.CartItems();
+
+/// <summary>Storefront live KPIs.</summary>
+[Route("/api/stats")]
+[Admin(Group = "Storefront", Type = AdminType.Stats, Title = "Store KPIs", Order = 1)]
+public Dict apiStats() {
+    var st = SiteStore.Stats();
+    return dict(
+        "products", st["products"],
+        "cartCount", st["cartCount"],
+        "cartSubtotal", st["cartSubtotal"],
+        "ordersPlaced", st["ordersPlaced"],
+        "cards", list(
+            dict("label", "Products", "value", st["products"]),
+            dict("label", "In Cart", "value", st["cartCount"]),
+            dict("label", "Cart Subtotal", "value", st["cartSubtotal"]),
+            dict("label", "Orders Placed", "value", st["ordersPlaced"], "tone", "ok")
+        )
+    );
+}
+
+/// <summary>Placed storefront orders.</summary>
+[Admin(Group = "Storefront", Type = AdminType.Table, Title = "Recent Orders", Order = 3,
+       Columns = new[] { "orderId", "customerName", "email", "itemCount", "totalFormatted", "placedAt" })]
+public List<Dict> adminListOrders() => SiteStore.Orders();

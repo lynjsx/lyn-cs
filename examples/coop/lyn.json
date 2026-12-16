@@ -1,0 +1,9 @@
+{
+  "title": "BayaniCoop — Lyn C# Member Portal",
+  "ui": "ui",
+  "public": "public",
+  "cache": ".lyn-cache",
+  "navigation": "spa",
+  "dev": true,
+  "studio": true
+}

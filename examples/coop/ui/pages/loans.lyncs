@@ -1,0 +1,180 @@
+public List<Dict> coopApplyLoan(string loanType, double principal, int termMonths, string coMakerId, string purpose) {
+    var loans = CoopStore.ApplyForLoan(loanType, principal, termMonths, coMakerId, purpose);
+    liveNotify("coop_state", dict("action", "loan_apply", "type", loanType));
+    return loans;
+}
+
+public int coopLoanPendingCount() => CoopStore.PendingApprovalsCount();
+public Dict coopRefreshMemberForLoans() => CoopStore.CurrentMember();
+
+public LynNode LoansPage() {
+    Dict coopMember = context("coopMember", CoopStore.CurrentMember());
+    int coopPending = context("coopPending", CoopStore.PendingApprovalsCount());
+    string coopToast = context("coopToast", "");
+
+    List<Dict> myLoans = state(CoopStore.MemberLoans());
+    List<Dict> coMakers = state(CoopStore.CoMakerOptions());
+
+    string loanType = state("Salary Loan");
+    string principalStr = state("20000");
+    string termStr = state("12");
+    string coMakerId = state(size(coMakers) > 0 ? str(get(get(coMakers, 0), "id")) : "");
+    string purpose = state("");
+    string formErr = state("");
+    string formOk = state("");
+    bool busy = state(false);
+
+    int estMonthly = toInt(((num(principalStr) * (1.0 + (0.01 * Math.Max(1, toInt(termStr))))) / Math.Max(1, toInt(termStr))));
+
+    Page.title("Loans & Co-Makers — BayaniCoop");
+
+    return (
+        <div class="page-stack">
+            <header class="page-head">
+                <div>
+                    <div class="eyebrow">Member Credit Facilities</div>
+                    <h1>Active Loans &amp; New Application</h1>
+                    <p class="muted">Track loan balances or submit a new application backed by a fellow cooperative Co-Maker</p>
+                </div>
+                <a href="/approvals" class="btn">View Approvals Queue ({coopPending})</a>
+            </header>
+
+            <div class="grid grid-2">
+                <section class="card">
+                    <div class="card-header">
+                        <div>
+                            <h2 class="card-title">Apply for a Cooperative Loan</h2>
+                            <div class="card-sub">1.0% monthly cooperative interest · Reviewed in Officer Approvals Queue</div>
+                        </div>
+                    </div>
+
+                    <form
+                        class="stack"
+                        onSubmit={e => {
+                            e.preventDefault();
+                            formErr = "";
+                            formOk = "";
+                            busy = true;
+                            try {
+                                myLoans = coopApplyLoan(loanType, num(principalStr), toInt(termStr), coMakerId, purpose);
+                                coopPending = coopLoanPendingCount();
+                                coopMember = coopRefreshMemberForLoans();
+                                purpose = "";
+                                formOk = "Loan application submitted to the Officer Approvals Queue.";
+                                coopToast = formOk;
+                            } catch (Exception err) {
+                                formErr = err.Message;
+                            }
+                            busy = false;
+                        }}
+                    >
+                        <label class="field">
+                            <span>Loan Facility</span>
+                            <select value={loanType} onChange={e => { loanType = e.target.value; }}>
+                                <option value="Salary Loan">Salary Loan (Multi-Purpose)</option>
+                                <option value="Emergency Loan">Emergency Medical / Relief Loan</option>
+                                <option value="Appliance & Solar Loan">Appliance &amp; Home Solar Loan</option>
+                                <option value="Education Assistance">Education Assistance Loan</option>
+                            </select>
+                        </label>
+
+                        <div class="form-grid">
+                            <label class="field">
+                                <span>Principal Amount (PHP)</span>
+                                <input
+                                    type="number"
+                                    min="1000"
+                                    max="250000"
+                                    step="500"
+                                    value={principalStr}
+                                    onInput={e => { principalStr = e.target.value; }}
+                                    required
+                                />
+                            </label>
+                            <label class="field">
+                                <span>Repayment Term</span>
+                                <select value={termStr} onChange={e => { termStr = e.target.value; }}>
+                                    <option value="6">6 Months</option>
+                                    <option value="12">12 Months</option>
+                                    <option value="18">18 Months</option>
+                                    <option value="24">24 Months</option>
+                                </select>
+                            </label>
+                        </div>
+
+                        <label class="field">
+                            <span>Select Co-Maker (Member Guarantor)</span>
+                            <select value={coMakerId} onChange={e => { coMakerId = e.target.value; }}>
+                                {map(coMakers, cm => (
+                                    <option key={get(cm, "id")} value={get(cm, "id")}>
+                                        {get(cm, "name")} ({get(cm, "roleTitle")} · CBU {get(cm, "shareCapitalFmt")})
+                                    </option>
+                                ))}
+                            </select>
+                        </label>
+
+                        <label class="field">
+                            <span>Loan Purpose</span>
+                            <input
+                                type="text"
+                                value={purpose}
+                                placeholder="e.g. Home solar inverter, tuition, or equipment purchase"
+                                onInput={e => { purpose = e.target.value; }}
+                                required
+                            />
+                        </label>
+
+                        <div class="estimate-box">
+                            <span class="small muted">Estimated Monthly Amortization</span>
+                            <strong class="mono">₱{estMonthly} / mo</strong>
+                        </div>
+
+                        {truthy(formErr) ? <div class="alert alert-danger">{formErr}</div> : null}
+                        {truthy(formOk) ? <div class="alert alert-success">{formOk}</div> : null}
+
+                        <button type="submit" class="btn btn-primary" disabled={busy}>
+                            {busy ? "Submitting Application..." : "Submit Loan Application"}
+                        </button>
+                    </form>
+                </section>
+
+                <section class="card">
+                    <div class="card-header">
+                        <div>
+                            <h2 class="card-title">My Loans &amp; Applications ({size(myLoans)})</h2>
+                            <div class="card-sub">Borrower: {get(coopMember, "name")} ({get(coopMember, "code")})</div>
+                        </div>
+                    </div>
+
+                    {size(myLoans) == 0 ? (
+                        <div class="empty-state">You have no active or pending loans. Use the form on the left to submit an application.</div>
+                    ) : (
+                        <div class="loan-list">
+                            {map(myLoans, ln => (
+                                <article key={get(ln, "id")} class="loan-item">
+                                    <div class="row-between">
+                                        <div>
+                                            <span class="mono small muted">{get(ln, "id")}</span>
+                                            <h3>{get(ln, "loanType")}</h3>
+                                        </div>
+                                        <span class={$"badge badge-{get(ln, "status")}"}>{upper(get(ln, "status"))}</span>
+                                    </div>
+                                    <p class="small muted">{get(ln, "purpose")}</p>
+                                    <div class="loan-metrics">
+                                        <div><span class="small muted">Principal</span><strong class="mono">{get(ln, "principalFmt")}</strong></div>
+                                        <div><span class="small muted">Monthly</span><strong class="mono">{get(ln, "monthlyFmt")}</strong></div>
+                                        <div><span class="small muted">Balance</span><strong class="mono">{get(ln, "balanceFmt")}</strong></div>
+                                    </div>
+                                    <div class="small muted">
+                                        Co-Maker: <strong>{get(ln, "coMakerName")}</strong> · Term: {get(ln, "termMonths")} months
+                                        {truthy(get(ln, "reviewedBy")) ? $" · Reviewed by {get(ln, "reviewedBy")}" : ""}
+                                    </div>
+                                </article>
+                            ))}
+                        </div>
+                    )}
+                </section>
+            </div>
+        </div>
+    );
+}

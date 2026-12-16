@@ -1,0 +1,170 @@
+public Dict kanbanLoadInsights(string projectCode) => KanbanStore.LoadInsights(projectCode);
+public Dict kanbanExportCsv(int projectId) {
+    var res = KanbanStore.ExportProjectCsv(projectId);
+    liveNotify("kanban_board", dict("action", "csv_export", "projectId", projectId));
+    return res;
+}
+public Dict kanbanRunCron() {
+    var res = KanbanStore.RunScheduledTasks();
+    liveNotify("kanban_board", dict("action", "cron_run"));
+    return res;
+}
+
+public LynNode InsightsPage() {
+    string projParam = Page.query("project", "SFL");
+    Dict data = live("kanban_board", kanbanLoadInsights(projParam));
+    Dict user = context("user", KanbanStore.CurrentUser());
+    string toast = context("toast", "");
+
+    Dict proj = (Dict)get(data, "project")!;
+    int projId = toInt(get(proj, "id"));
+    string projCode = str(get(proj, "code"));
+    string projColor = str(get(proj, "color"));
+    List<Dict> projects = (List<Dict>)get(data, "projects")!;
+    List<Dict> priorities = (List<Dict>)get(data, "priorities")!;
+    List<Dict> scheduled = (List<Dict>)get(data, "scheduledTasks")!;
+    List<Dict> activities = (List<Dict>)get(data, "activities")!;
+    List<Dict> recentJobs = (List<Dict>)get(data, "recentJobs")!;
+    bool isLead = eq(get(user, "role"), "admin") || eq(get(user, "role"), "lead");
+
+    string exportUrl = state("");
+    int exportJobId = state(0);
+
+    Page.title($"Insights & Cron · {projCode} — SprintFlow");
+
+    return (
+        <div class="page">
+            <header class="page-head">
+                <div>
+                    <div class="row-gap">
+                        <span class="proj-key-badge" style={$"background:{projColor}"}>{projCode}</span>
+                        <h1>Insights, Queue Exports &amp; Cron</h1>
+                    </div>
+                    <p class="muted">Live task distribution, durable CSV exports, scheduled cron tasks &amp; audit stream</p>
+                </div>
+                <div class="head-actions">
+                    {map(projects, p => (
+                        <a
+                            key={get(p, "id")}
+                            href={$"/insights?project={encodeURIComponent(get(p, "code"))}"}
+                            class={eq(get(p, "code"), projCode) ? "chip active" : "chip"}
+                        >
+                            {get(p, "code")}
+                        </a>
+                    ))}
+                    <button
+                        type="button"
+                        class="btn btn-primary"
+                        onClick={() => {
+                            var exp = kanbanExportCsv(projId);
+                            exportJobId = toInt(get(exp, "jobId"));
+                            exportUrl = str(get(exp, "downloadUrl"));
+                            data = kanbanLoadInsights(projCode);
+                            toast = $"CSV export job #{exportJobId} ready to download.";
+                        }}
+                    >
+                        ⤓ Export Project CSV (Queue)
+                    </button>
+                </div>
+            </header>
+
+            {ne(exportUrl, "") ? (
+                <div class="alert alert-ok row-between">
+                    <span>CSV export job <strong>#{exportJobId}</strong> completed!</span>
+                    <a href={exportUrl} class="btn btn-sm btn-primary" data-reload="true">Download CSV</a>
+                </div>
+            ) : null}
+
+            <div class="two-col">
+                <section class="panel">
+                    <h2>Priority Breakdown ({get(data, "totalTasks")} tasks)</h2>
+                    <div class="bar-list">
+                        {map(priorities, pr => (
+                            <div key={get(pr, "key")} class="bar-row">
+                                <div class="row-between small">
+                                    <strong>{get(pr, "label")}</strong>
+                                    <span>{get(pr, "count")} ({get(pr, "pct")}%)</span>
+                                </div>
+                                <div class="progress-track">
+                                    <div
+                                        class={$"progress-fill prio-bg-{get(pr, "key")}"}
+                                        style={$"width:{get(pr, "pct")}%"}
+                                    ></div>
+                                </div>
+                            </div>
+                        ))}
+                    </div>
+                </section>
+
+                <section class="panel">
+                    <div class="row-between">
+                        <h2>Scheduled Cron Tasks</h2>
+                        {isLead ? (
+                            <button
+                                type="button"
+                                class="btn btn-sm btn-ghost"
+                                onClick={() => {
+                                    var r = kanbanRunCron();
+                                    data = kanbanLoadInsights(projCode);
+                                    toast = $"Ran scheduled tasks: {str(get(r, "summary"))}";
+                                }}
+                            >
+                                ▶ Run Now
+                            </button>
+                        ) : null}
+                    </div>
+                    <p class="small muted">Registered via <code>LynSchedule</code> (<code>lyncs schedule:list</code> / <code>lyncs schedule:run</code>)</p>
+                    <div class="cron-list">
+                        {map(scheduled, c => (
+                            <div key={get(c, "name")} class="cron-row">
+                                <div class="row-between">
+                                    <strong>{get(c, "name")}</strong>
+                                    <code class="cron-expr">{get(c, "expression")}</code>
+                                </div>
+                                <div class="small muted">{get(c, "description")} · Next: {get(c, "nextRun")}</div>
+                            </div>
+                        ))}
+                    </div>
+                </section>
+            </div>
+
+            <div class="two-col">
+                <section class="panel">
+                    <h2>Live Activity Stream</h2>
+                    <div class="activity-list">
+                        {map(activities, a => (
+                            <div key={get(a, "id")} class="activity-row">
+                                <div>
+                                    <strong>{get(a, "actor")}</strong> · {get(a, "summary")}
+                                </div>
+                                <span class="small muted">{get(a, "at")}</span>
+                            </div>
+                        ))}
+                    </div>
+                </section>
+
+                <section class="panel">
+                    <h2>Recent Background Jobs</h2>
+                    {len(recentJobs) == 0 ? (
+                        <p class="small muted">No background jobs dispatched yet. Click "Export Project CSV" above or "Auto-Balance" on Sprints.</p>
+                    ) : (
+                        <div class="activity-list">
+                            {map(recentJobs, j => (
+                                <div key={get(j, "jobId")} class="activity-row">
+                                    <div>
+                                        <strong>#{get(j, "jobId")}</strong> · {get(j, "step")} ({get(j, "progress")}%)
+                                    </div>
+                                    {truthy(get(j, "hasCsv")) ? (
+                                        <a href={$"/api/exports/{get(j, "jobId")}/download"} class="btn btn-sm btn-ghost" data-reload="true">Download</a>
+                                    ) : (
+                                        <span class="pill pill-completed">DONE</span>
+                                    )}
+                                </div>
+                            ))}
+                        </div>
+                    )}
+                </section>
+            </div>
+        </div>
+    );
+}

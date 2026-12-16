@@ -1,0 +1,150 @@
+public LynNode StaffDirectory() {
+    string rawDept = Page.query("dept");
+    string initDept = truthy(rawDept) ? upper(rawDept) : "ALL";
+
+    List<Dict> employees = state(RosterStore.Employees());
+    List<Dict> departments = state(RosterStore.Departments());
+    string weekLabel = RosterStore.WeekLabel();
+
+    string deptFilter = state(initDept);
+    string search = state("");
+    bool onlyOvertime = state(false);
+
+    int otCount = count(employees, emp => truthy(get(emp, "isOvertime")));
+    var visible = filter(employees, emp =>
+        (eq(deptFilter, "ALL") || eq(get(emp, "deptCode"), deptFilter))
+        && (!onlyOvertime || truthy(get(emp, "isOvertime")))
+        && (!truthy(trim(search)) || contains(
+            lower(str(get(emp, "name")) + " " + str(get(emp, "title")) + " " + str(get(emp, "skills")) + " " + str(get(emp, "deptName"))),
+            lower(trim(search)))));
+
+    Page.title($"Staff Directory ({size(visible)}) — ShiftGrid");
+
+    return (
+        <div class="page">
+            <header class="page-head">
+                <div>
+                    <div class="head-eyebrow">Clinical Roster &middot; {weekLabel}</div>
+                    <h1>Staff Directory &amp; Overtime Compliance</h1>
+                    <p class="muted">
+                        {size(employees)} clinicians across 4 departments &middot; {otCount} clinician(s) exceeding 40h weekly compliance cap
+                    </p>
+                </div>
+            </header>
+
+            <section class="dept-cards">
+                {map(departments, dept => (
+                    <button
+                        key={get(dept, "code")}
+                        type="button"
+                        class={eq(deptFilter, get(dept, "code")) ? "dept-card active" : "dept-card"}
+                        onClick={() => {
+                            string code = str(get(dept, "code"));
+                            deptFilter = eq(deptFilter, code) ? "ALL" : code;
+                            navigate(eq(deptFilter, "ALL") ? "/staff" : $"/staff?dept={deptFilter}", dict("shallow", true));
+                        }}
+                    >
+                        <div class="row-between">
+                            <strong class="row-gap">
+                                <span class="dot" style={$"background:{get(dept, "color")}"}></span>
+                                <span>{get(dept, "name")}</span>
+                            </strong>
+                            <span class="pill pill-subtle">{get(dept, "code")}</span>
+                        </div>
+                        <div class="small muted">
+                            {count(employees, emp => eq(get(emp, "deptCode"), get(dept, "code")))} clinicians · Min {get(dept, "minDaily")}/day target
+                        </div>
+                    </button>
+                ))}
+            </section>
+
+            <section class="toolbar">
+                <div class="search-box">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                        <circle cx="11" cy="11" r="8" /><path d="m21 21-4.3-4.3" />
+                    </svg>
+                    <input
+                        type="search"
+                        placeholder="Search by name, role, or certification (e.g. ACLS, PALS, ECMO)..."
+                        value={search}
+                        onInput={e => { search = e.target.value; }}
+                    />
+                </div>
+
+                <div class="toolbar-right">
+                    <button
+                        type="button"
+                        class={onlyOvertime ? "chip chip-danger active" : "chip"}
+                        onClick={() => { onlyOvertime = !onlyOvertime; }}
+                    >Overtime &gt;40h Only ({otCount})</button>
+                    {!eq(deptFilter, "ALL") ? (
+                        <button
+                            type="button"
+                            class="btn btn-sm btn-ghost"
+                            onClick={() => {
+                                deptFilter = "ALL";
+                                navigate("/staff", dict("shallow", true));
+                            }}
+                        >Clear {deptFilter}</button>
+                    ) : null}
+                </div>
+            </section>
+
+            <div class="staff-grid">
+                {map(visible, emp => (
+                    <article key={get(emp, "id")} class={truthy(get(emp, "isOvertime")) ? "staff-card staff-overtime" : "staff-card"}>
+                        <div class="row-between">
+                            <div class="row-gap">
+                                <div class="avatar" style={$"background:{get(emp, "deptColor")}"}>{get(emp, "initials")}</div>
+                                <div>
+                                    <strong>{get(emp, "name")}</strong>
+                                    <div class="small muted">{get(emp, "title")} · {get(emp, "deptName")}</div>
+                                </div>
+                            </div>
+                            <span class="pill pill-subtle">{upper(get(emp, "role"))}</span>
+                        </div>
+
+                        <div class="compliance-row">
+                            {truthy(get(emp, "isOvertime")) ? (
+                                <span class="pill pill-danger">
+                                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true">
+                                        <path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z" />
+                                        <line x1="12" y1="9" x2="12" y2="13" /><line x1="12" y1="17" x2="12.01" y2="17" />
+                                    </svg>
+                                    <span>OVERTIME +{get(emp, "overtimeHours")}h (&gt;40h cap)</span>
+                                </span>
+                            ) : (
+                                <span class="pill pill-ok">
+                                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true">
+                                        <path d="M20 6 9 17l-5-5" />
+                                    </svg>
+                                    <span>COMPLIANT (≤40h)</span>
+                                </span>
+                            )}
+                            <span class="small muted">{get(emp, "shiftCount")} shift(s)</span>
+                        </div>
+
+                        <div class="staff-stats">
+                            <div><span class="muted small">Department</span><strong>{get(emp, "deptCode")}</strong></div>
+                            <div><span class="muted small">Rate</span><strong>${get(emp, "hourlyRate")}/hr</strong></div>
+                            <div><span class="muted small">Weekly Hours</span><strong>{get(emp, "weekHours")} / {get(emp, "maxHours")}h</strong></div>
+                        </div>
+
+                        <div class="progress-track">
+                            <div
+                                class={truthy(get(emp, "isOvertime")) ? "progress-fill fill-danger" : "progress-fill"}
+                                style={$"width:{Math.Min(100, toInt(get(emp, "utilPct")))}%"}
+                            ></div>
+                        </div>
+
+                        <div class="skill-row">
+                            {map(split(str(get(emp, "skills")), ","), sk => (
+                                <span key={sk} class="pill pill-subtle">{sk}</span>
+                            ))}
+                        </div>
+                    </article>
+                ))}
+            </div>
+        </div>
+    );
+}

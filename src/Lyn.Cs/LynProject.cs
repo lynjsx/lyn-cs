@@ -1,0 +1,774 @@
+using System.Reflection;
+using System.Text;
+using System.Text.RegularExpressions;
+using Lyn.Compiler;
+using Lyn.Json;
+using Lyn.Runtime;
+
+namespace Lyn;
+
+/// <summary>
+/// Discovers, compiles (in-process via .NET SDK Roslyn into collectible AssemblyLoadContext),
+/// loads, hot-reloads, and routes all .lyncs files in a project.
+/// </summary>
+public sealed class LynProject : IDisposable
+{
+    private static readonly AsyncLocal<LynProject?> ActiveLocal = new();
+    private static int _buildSeq;
+
+    public sealed record CompEntry(
+        string Name, object Instance, MethodInfo Method, string Js, JsEmitter.CompMeta? Meta,
+        string File, int Line, Analyzer.RouteAnn? Route, Analyzer.AuthAnn? Auth,
+        List<Analyzer.PermissionAnn> Permissions, List<Analyzer.Param> Params);
+
+    public sealed record PageRoute(
+        string Pattern, Regex Regex, List<string> ParamNames, string Comp,
+        List<string> Layouts, string File, bool Explicit);
+
+    public sealed record EndpointRoute(
+        string Pattern, Regex Regex, List<string> ParamNames, List<string> Methods,
+        string Name, object Instance, MethodInfo Method, List<Analyzer.Param> FnParams,
+        Analyzer.AuthAnn? Auth, Analyzer.RateLimitAnn? RateLimit, List<Analyzer.PermissionAnn> Permissions,
+        AdminMeta? Admin, string DocSummary, string File, int Line);
+
+    public sealed record AdminFnEntry(
+        string Name, object Instance, MethodInfo Method, List<Analyzer.Param> Params,
+        Analyzer.AuthAnn? Auth, Analyzer.RateLimitAnn? RateLimit, List<Analyzer.PermissionAnn> Permissions,
+        AdminMeta? Admin, string DocSummary, string File, int Line);
+
+    public sealed record RenderResult(
+        string Html, int Status, Dictionary<string, string> Headers,
+        string? RedirectUrl, int RedirectStatus, ComponentContext Context);
+
+    public sealed record CheckResult(int Files, List<Dictionary<string, object?>> Diagnostics, bool Ok);
+    public sealed record RouteMatch<T>(T Route, Dictionary<string, string> Params);
+    public sealed record FragmentResult(string Html, ComponentContext Context);
+
+    private sealed record CompiledPattern(Regex Regex, List<string> Names);
+
+    private readonly object _sync = new();
+    private readonly Dictionary<string, long> _fileMtimes = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, FileCompiler.CompiledFile> _compiledFiles = new(StringComparer.Ordinal);
+    private readonly List<string> _sourceMapped = new();
+    private readonly Dictionary<string, CompEntry> _components = new(StringComparer.Ordinal);
+    private readonly List<PageRoute> _pageRoutes = new();
+    private readonly List<EndpointRoute> _endpoints = new();
+    private readonly List<AdminFnEntry> _adminOnlyFunctions = new();
+    private RoslynCompiler.CollectibleContext? _currentLoadContext;
+
+    public LynConfig Config { get; }
+    public LiveHub LiveHub { get; } = LiveHub.Global;
+    public ServerRegistry ServerRegistry { get; private set; } = new();
+    public PageRoute? NotFoundRoute { get; private set; }
+    public string VersionHash { get; private set; } = "";
+
+    public IReadOnlyDictionary<string, CompEntry> Components => _components;
+    public IReadOnlyList<PageRoute> PageRoutes => _pageRoutes;
+    public IReadOnlyList<EndpointRoute> Endpoints => _endpoints;
+    public IReadOnlyList<AdminFnEntry> AdminOnlyFunctions => _adminOnlyFunctions;
+    public IReadOnlyDictionary<string, FileCompiler.CompiledFile> CompiledFiles => _compiledFiles;
+
+    public LynProject(LynConfig config)
+    {
+        Config = config;
+    }
+
+    public static LynProject FromDir(string dir) => new LynProject(LynConfig.Load(dir)).Load();
+
+    public void Dispose()
+    {
+        lock (_sync)
+        {
+            UnloadContext();
+            foreach (string fqcn in _sourceMapped) LynSourceMap.Unregister(fqcn);
+            _sourceMapped.Clear();
+        }
+    }
+
+    private void UnloadContext()
+    {
+        var prev = _currentLoadContext;
+        _currentLoadContext = null;
+        if (prev is not null)
+        {
+            try { prev.Unload(); } catch { /* ignore */ }
+        }
+    }
+
+    public LynProject Load()
+    {
+        Rebuild();
+        return this;
+    }
+
+    public bool ReloadIfChanged()
+    {
+        if (!Config.Dev) return false;
+        lock (_sync)
+        {
+            var found = DiscoverFiles();
+            bool changed = found.Count != _fileMtimes.Count;
+            if (!changed)
+            {
+                foreach (string p in found)
+                {
+                    long mt = Mtime(p);
+                    if (!_fileMtimes.TryGetValue(p, out long old) || old != mt)
+                    {
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+            if (changed) Rebuild();
+            return changed;
+        }
+    }
+
+    private List<string> DiscoverFiles()
+    {
+        if (!Directory.Exists(Config.UiDir)) return new List<string>();
+        return Directory.EnumerateFiles(Config.UiDir, "*.lyncs", SearchOption.AllDirectories)
+            .Select(Path.GetFullPath)
+            .OrderBy(p => p, StringComparer.Ordinal)
+            .ToList();
+    }
+
+    private static long Mtime(string p)
+    {
+        try { return File.GetLastWriteTimeUtc(p).Ticks; }
+        catch { return 0L; }
+    }
+
+    public void Rebuild()
+    {
+        lock (_sync)
+        {
+            var paths = DiscoverFiles();
+            foreach (string fqcn in _sourceMapped) LynSourceMap.Unregister(fqcn);
+            _sourceMapped.Clear();
+            _fileMtimes.Clear();
+            _compiledFiles.Clear();
+            _components.Clear();
+            _pageRoutes.Clear();
+            _endpoints.Clear();
+            _adminOnlyFunctions.Clear();
+            NotFoundRoute = null;
+            ServerRegistry = new ServerRegistry();
+
+            if (paths.Count == 0)
+            {
+                VersionHash = BrowserRuntime.Version();
+                return;
+            }
+
+            int buildId = Interlocked.Increment(ref _buildSeq);
+            var hashes = new List<string>();
+            var sources = new List<(string FileName, string SourceCode)>();
+            var byClass = new Dictionary<string, FileCompiler.CompiledFile>(StringComparer.Ordinal);
+            int seq = 0;
+
+            foreach (string p in paths)
+            {
+                _fileMtimes[p] = Mtime(p);
+                string cls = $"F_{buildId}_{++seq}_{FileCompiler.Sha1Hex(p)[..8]}";
+                var cf = FileCompiler.CompileFile(p, cls);
+                _compiledFiles[p] = cf;
+                hashes.Add(cf.Hash);
+                sources.Add((cls + ".cs", cf.CSharpCode));
+                byClass[cls] = cf;
+                LynSourceMap.Register(cf.FullClassName, cf.File, DisplayPath(p), cf.LineMap);
+                _sourceMapped.Add(cf.FullClassName);
+            }
+
+            CheckComponentReferences();
+
+            // Include optional user helper C# files under `<project>/src/**/*.cs`
+            string projSrc = Path.Combine(Config.Root, "src");
+            if (Directory.Exists(projSrc))
+            {
+                foreach (string csFile in Directory.EnumerateFiles(projSrc, "*.cs", SearchOption.AllDirectories))
+                {
+                    string abs = Path.GetFullPath(csFile);
+                    sources.Add((abs, File.ReadAllText(abs, Encoding.UTF8)));
+                }
+            }
+
+            var compiled = RoslynCompiler.Compile($"LynCompiled_{buildId}", sources, byClass);
+            UnloadContext();
+            _currentLoadContext = compiled.LoadContext;
+
+            var layoutsByDir = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (var kv in _compiledFiles)
+            {
+                string path = kv.Key;
+                var cf = kv.Value;
+                string stem = Path.GetFileNameWithoutExtension(path);
+                if (stem.Equals("layout", StringComparison.OrdinalIgnoreCase) && cf.Analysis.Components.Count > 0)
+                {
+                    string dir = Path.GetFullPath(Path.GetDirectoryName(path)!);
+                    layoutsByDir[dir] = cf.Analysis.Components[0].Name;
+                }
+            }
+
+            foreach (var kv in _compiledFiles)
+            {
+                string path = kv.Key;
+                var cf = kv.Value;
+                Type type = compiled.Assembly.GetType(cf.FullClassName, true)!;
+                object instance = Activator.CreateInstance(type)!;
+
+                foreach (var cd in cf.Analysis.Components)
+                {
+                    MethodInfo method = type.GetMethod(cd.Name, new[] { typeof(Dictionary<string, object?>) })!;
+                    cf.JsComponents.TryGetValue(cd.Name, out string? js);
+                    cf.Meta.TryGetValue(cd.Name, out var meta);
+                    _components[cd.Name] = new CompEntry(
+                        cd.Name, instance, method, js ?? "", meta, path, cd.Line,
+                        cd.Route, cd.Auth, cd.Permissions, cd.Params);
+
+                    if (cd.Route is not null)
+                    {
+                        var pat = CompilePattern(cd.Route.Path);
+                        _pageRoutes.Add(new PageRoute(
+                            cd.Route.Path, pat.Regex, pat.Names, cd.Name, LayoutsForFile(path, layoutsByDir), path, true));
+                    }
+                }
+
+                // File-based page routing under `ui/pages/`
+                string pagesDir = Path.GetFullPath(Path.Combine(Config.UiDir, "pages"));
+                if (path.StartsWith(pagesDir + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)
+                    && cf.Analysis.Components.Count > 0)
+                {
+                    var mainComp = cf.Analysis.Components[^1];
+                    string stem = Path.GetFileNameWithoutExtension(path);
+                    if (stem.Equals("not_found", StringComparison.OrdinalIgnoreCase) || stem.Equals("NotFound", StringComparison.Ordinal))
+                    {
+                        var pat = CompilePattern("/*path");
+                        NotFoundRoute = new PageRoute("/*path", pat.Regex, pat.Names, mainComp.Name, LayoutsForFile(path, layoutsByDir), path, false);
+                    }
+                    else if (!stem.Equals("layout", StringComparison.OrdinalIgnoreCase) && mainComp.Route is null)
+                    {
+                        string routePath = FilePathToRoute(pagesDir, path);
+                        var pat = CompilePattern(routePath);
+                        _pageRoutes.Add(new PageRoute(
+                            routePath, pat.Regex, pat.Names, mainComp.Name, LayoutsForFile(path, layoutsByDir), path, false));
+                    }
+                }
+
+                foreach (var fn in cf.Analysis.Functions)
+                {
+                    MethodInfo? m = FindMethod(type, fn.Name, fn.Params.Count);
+                    if (m is null) continue;
+
+                    if (fn.Route is not null)
+                    {
+                        var pat = CompilePattern(fn.Route.Path);
+                        _endpoints.Add(new EndpointRoute(
+                            fn.Route.Path, pat.Regex, pat.Names, fn.Route.Methods, fn.Name,
+                            instance, m, fn.Params, fn.Auth, fn.RateLimit, fn.Permissions,
+                            fn.Admin, fn.DocSummary, path, fn.Line));
+                    }
+                    else if (!fn.IsPrivate)
+                    {
+                        if (fn.Admin is not null && !fn.CalledFromHandlers)
+                        {
+                            _adminOnlyFunctions.Add(new AdminFnEntry(
+                                fn.Name, instance, m, fn.Params, fn.Auth, fn.RateLimit,
+                                fn.Permissions, fn.Admin, fn.DocSummary, path, fn.Line));
+                        }
+                        else
+                        {
+                            ServerRegistry.Register(new ServerRegistry.Entry(
+                                fn.Name, instance, m, fn.Params, fn.Auth, fn.RateLimit, fn.Service,
+                                fn.Permissions, fn.Admin, fn.DocSummary, path, fn.Line));
+                        }
+                    }
+                }
+            }
+
+            // Sort routes: explicit first, static segments before params, catch-all last
+            _pageRoutes.Sort(ComparePageRoutes);
+            VersionHash = FileCompiler.Sha1Hex(string.Join("|", hashes) + "|" + BrowserRuntime.Version())[..12];
+        }
+    }
+
+    private void CheckComponentReferences()
+    {
+        var defined = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var cf in _compiledFiles.Values)
+            foreach (var c in cf.Analysis.Components) defined.Add(c.Name);
+
+        foreach (var cf in _compiledFiles.Values)
+        {
+            foreach (var node in cf.Analysis.JsxNodes)
+                CheckJsxComponents(node, defined, cf.File);
+        }
+    }
+
+    private static void CheckJsxComponents(JsxNode node, HashSet<string> defined, string file)
+    {
+        switch (node)
+        {
+            case JsxComponent cp:
+                if (!defined.Contains(cp.Name))
+                    throw new LynErrors.CompileError($"Unknown component <{cp.Name}> (not defined in any .lyncs file under ui/)", file, cp.Line, 1);
+                foreach (var c in cp.Children) CheckJsxComponents(c, defined, file);
+                break;
+            case JsxElement el:
+                foreach (var c in el.Children) CheckJsxComponents(c, defined, file);
+                break;
+            case JsxFragment fr:
+                foreach (var c in fr.Children) CheckJsxComponents(c, defined, file);
+                break;
+        }
+    }
+
+    private static MethodInfo? FindMethod(Type type, string name, int paramCount) =>
+        type.GetMethods(BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly)
+            .FirstOrDefault(m => m.Name == name && m.GetParameters().Length == paramCount)
+        ?? type.GetMethods(BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly)
+            .FirstOrDefault(m => m.Name == name);
+
+    public CheckResult CheckAll()
+    {
+        var paths = DiscoverFiles();
+        var diagnostics = new List<Dictionary<string, object?>>();
+        var compiled = new List<FileCompiler.CompiledFile>();
+        var byClass = new Dictionary<string, FileCompiler.CompiledFile>(StringComparer.Ordinal);
+        var sources = new List<(string FileName, string SourceCode)>();
+
+        int seq = 0;
+        foreach (string p in paths)
+        {
+            try
+            {
+                string cls = $"Chk_{++seq}_{FileCompiler.Sha1Hex(p)[..8]}";
+                var cf = FileCompiler.CompileFile(p, cls);
+                compiled.Add(cf);
+                byClass[cls] = cf;
+                sources.Add((cls + ".cs", cf.CSharpCode));
+            }
+            catch (LynErrors.CompileError ce)
+            {
+                diagnostics.Add(new Dictionary<string, object?>
+                {
+                    ["file"] = DisplayPath(ce.File),
+                    ["line"] = ce.Line,
+                    ["col"] = ce.Column,
+                    ["message"] = ce.Message
+                });
+            }
+        }
+
+        if (diagnostics.Count == 0 && compiled.Count > 0)
+        {
+            // Verify unknown components & full Roslyn type-check!
+            var defined = new HashSet<string>(compiled.SelectMany(c => c.Analysis.Components).Select(c => c.Name), StringComparer.Ordinal);
+            foreach (var cf in compiled)
+            {
+                try
+                {
+                    foreach (var node in cf.Analysis.JsxNodes) CheckJsxComponents(node, defined, cf.File);
+                }
+                catch (LynErrors.CompileError ce)
+                {
+                    diagnostics.Add(new Dictionary<string, object?>
+                    {
+                        ["file"] = DisplayPath(ce.File),
+                        ["line"] = ce.Line,
+                        ["col"] = ce.Column,
+                        ["message"] = ce.Message
+                    });
+                }
+            }
+        }
+
+        if (diagnostics.Count == 0 && sources.Count > 0)
+        {
+            string projSrc = Path.Combine(Config.Root, "src");
+            if (Directory.Exists(projSrc))
+            {
+                foreach (string csFile in Directory.EnumerateFiles(projSrc, "*.cs", SearchOption.AllDirectories))
+                {
+                    string abs = Path.GetFullPath(csFile);
+                    sources.Add((abs, File.ReadAllText(abs, Encoding.UTF8)));
+                }
+            }
+            try
+            {
+                var res = RoslynCompiler.Compile("LynCheck_" + Guid.NewGuid().ToString("N")[..8], sources, byClass);
+                res.LoadContext.Unload();
+                Rebuild();
+            }
+            catch (LynErrors.CompileError ce)
+            {
+                diagnostics.Add(new Dictionary<string, object?>
+                {
+                    ["file"] = DisplayPath(ce.File),
+                    ["line"] = ce.Line,
+                    ["col"] = ce.Column,
+                    ["message"] = ce.Message
+                });
+            }
+        }
+
+        return new CheckResult(paths.Count, diagnostics, diagnostics.Count == 0);
+    }
+
+    public static LynNode RenderActiveComponent(string name, Dictionary<string, object?>? props)
+    {
+        var proj = ActiveLocal.Value ?? throw new InvalidOperationException($"No active LynProject while rendering <{name}>");
+        if (!proj._components.TryGetValue(name, out var entry))
+            throw new LynErrors.HttpError($"Unknown component <{name}>", 500);
+
+        if (entry.Permissions.Count > 0)
+        {
+            foreach (var p in entry.Permissions)
+            {
+                if (p.Enforce && !Permissions.Allowed(p.Key))
+                {
+                    if (!string.IsNullOrEmpty(p.Fallback) && proj._components.ContainsKey(p.Fallback) && p.Fallback != name)
+                        return RenderActiveComponent(p.Fallback, props);
+                    return new LynNode(p.Fallback);
+                }
+            }
+        }
+
+        try
+        {
+            return (LynNode)entry.Method.Invoke(entry.Instance, new object?[] { props ?? new Dictionary<string, object?>(StringComparer.Ordinal) })!;
+        }
+        catch (TargetInvocationException tie) when (tie.InnerException is not null)
+        {
+            throw tie.InnerException;
+        }
+    }
+
+    public FragmentResult RenderFragment(string componentName, Dictionary<string, object?>? props = null, ComponentContext? ctx = null)
+    {
+        var activeCtx = ctx ?? new ComponentContext(new ContextStore(), LiveHub, null);
+        var prevProj = ActiveLocal.Value;
+        ActiveLocal.Value = this;
+        try
+        {
+            string html = ComponentContext.WithContext(activeCtx, () =>
+                RenderActiveComponent(componentName, props).Html);
+            return new FragmentResult(html, activeCtx);
+        }
+        finally
+        {
+            ActiveLocal.Value = prevProj;
+        }
+    }
+
+    public RenderResult RenderPage(
+        PageRoute route,
+        Dictionary<string, string> routeParams,
+        string path,
+        Dictionary<string, string> query,
+        object? user)
+    {
+        var ctx = new ComponentContext(new ContextStore(), LiveHub, user);
+        var props = new Dictionary<string, object?>(StringComparer.Ordinal);
+        foreach (var kv in query) props[kv.Key] = kv.Value;
+        foreach (var kv in routeParams) props[kv.Key] = kv.Value;
+
+        var prevProj = ActiveLocal.Value;
+        ActiveLocal.Value = this;
+        try
+        {
+            return Page.WithPage(path, query, pageState =>
+            {
+                string bodyHtml = ComponentContext.WithContext(ctx, () =>
+                {
+                    string inner = RenderActiveComponent(route.Comp, props).Html;
+                    if (pageState.IsNotFound && NotFoundRoute is not null && !ReferenceEquals(route, NotFoundRoute))
+                    {
+                        inner = RenderActiveComponent(NotFoundRoute.Comp, new Dictionary<string, object?>(StringComparer.Ordinal)).Html;
+                    }
+                    if (route.Layouts.Count == 0) return inner;
+
+                    string current = $"<lyn-slot data-pe-slot=\"{EscHtml(route.Layouts[^1])}\">{inner}</lyn-slot>";
+                    for (int i = route.Layouts.Count - 1; i >= 0; i--)
+                    {
+                        string layName = route.Layouts[i];
+                        var layProps = new Dictionary<string, object?>(StringComparer.Ordinal)
+                        {
+                            ["children"] = new LynNode(current)
+                        };
+                        string wrapped = RenderActiveComponent(layName, layProps).Html;
+                        current = i > 0
+                            ? $"<lyn-slot data-pe-slot=\"{EscHtml(route.Layouts[i - 1])}\">{wrapped}</lyn-slot>"
+                            : wrapped;
+                    }
+                    return current;
+                });
+
+                if (pageState.RedirectUrl is not null)
+                {
+                    return new RenderResult("", pageState.RedirectStatus, pageState.Headers, pageState.RedirectUrl, pageState.RedirectStatus, ctx);
+                }
+
+                string title = pageState.Title ?? Config.Title;
+                string scripts = RuntimeScriptsForCtx(ctx, Config.Navigation == "spa", route.Layouts);
+                string permsMeta = BuildPermissionsMeta(user);
+                string metaBlock = BuildMetaHead(title, route.Layouts, pageState.HeadTags, permsMeta);
+
+                string fullHtml;
+                if (bodyHtml.Contains("<html", StringComparison.OrdinalIgnoreCase))
+                {
+                    fullHtml = InjectIntoDocument(bodyHtml, metaBlock, scripts);
+                }
+                else
+                {
+                    fullHtml = $"<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\" />\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />\n{metaBlock}</head>\n<body>\n<lyn-slot data-pe-slot=\"\">{bodyHtml}</lyn-slot>\n{scripts}</body>\n</html>\n";
+                }
+
+                return new RenderResult(fullHtml, pageState.Status, pageState.Headers, null, 302, ctx);
+            });
+        }
+        finally
+        {
+            ActiveLocal.Value = prevProj;
+        }
+    }
+
+    public string RuntimeScriptsForCtx(ComponentContext ctx, bool spa, List<string>? layouts)
+    {
+        var compJs = new StringBuilder();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var queue = new Queue<string>(ctx.UsedComponents);
+        while (queue.Count > 0)
+        {
+            string name = queue.Dequeue();
+            if (!seen.Add(name)) continue;
+            if (_components.TryGetValue(name, out var entry) && !string.IsNullOrEmpty(entry.Js))
+            {
+                compJs.Append(entry.Js);
+                if (entry.Meta is not null)
+                {
+                    foreach (var m in entry.Meta.Modules) ctx.Modules.Add(m);
+                    foreach (var h in entry.Meta.CsHelpers) ctx.CsHelpers.Add(h);
+                }
+            }
+        }
+
+        // Also include any child components referenced inside browser blocks (`__pe.comp("Child", ...)`)
+        foreach (var entry in _components.Values)
+        {
+            if (seen.Contains(entry.Name) || string.IsNullOrEmpty(entry.Js)) continue;
+            if (compJs.ToString().Contains($"__pe.comp({LynJson.Quote(entry.Name)}", StringComparison.Ordinal))
+            {
+                seen.Add(entry.Name);
+                compJs.Append(entry.Js);
+                if (entry.Meta is not null)
+                {
+                    foreach (var m in entry.Meta.Modules) ctx.Modules.Add(m);
+                    foreach (var h in entry.Meta.CsHelpers) ctx.CsHelpers.Add(h);
+                }
+            }
+        }
+
+        var ctxSnap = ctx.ContextStore.ClientSnapshot(ctx.User);
+        string stateHtml = ctx.RenderStateScripts();
+        if (ctxSnap.Count > 0)
+        {
+            ctx.Modules.Add("context");
+            stateHtml = $"<script type=\"application/json\" data-pe-context>{BrowserRuntime.EscapeInlineScript(LynJson.Stringify(ctxSnap))}</script>\n" + stateHtml;
+        }
+
+        return BrowserRuntime.RuntimeTags(
+            ctx.Modules, ctx.CsHelpers, compJs.ToString(),
+            Config.AssetBase, Config.Dev, spa, ctx.Islands.Count > 0, stateHtml);
+    }
+
+    private string BuildPermissionsMeta(object? user)
+    {
+        if (!Permissions.IsActive()) return "";
+        var effective = Permissions.EffectivePermissions(user);
+        return $"<meta name=\"lyn-permissions\" content='{EscHtml(LynJson.Stringify(effective))}' />\n";
+    }
+
+    private string BuildMetaHead(string title, List<string> layouts, List<string> headTags, string permsMeta)
+    {
+        var sb = new StringBuilder();
+        sb.Append($"<title>{EscHtml(title)}</title>\n");
+        sb.Append($"<meta name=\"lyn-navigation\" content=\"{EscHtml(Config.Navigation)}\" />\n");
+        sb.Append($"<meta name=\"lyn-version\" content=\"{EscHtml(VersionHash)}\" />\n");
+        sb.Append($"<meta name=\"lyn-rpc\" content=\"{EscHtml(Config.RpcPath)}\" />\n");
+        if (layouts.Count > 0)
+        {
+            sb.Append($"<meta name=\"lyn-layouts\" content=\"{EscHtml(string.Join(",", layouts))}\" />\n");
+            sb.Append("<style>lyn-slot{display:contents}</style>\n");
+        }
+        sb.Append(permsMeta);
+        foreach (string tag in headTags) sb.Append(tag).Append('\n');
+        return sb.ToString();
+    }
+
+    private static string InjectIntoDocument(string html, string metaBlock, string scripts)
+    {
+        string result = html;
+        if (!result.TrimStart().StartsWith("<!doctype", StringComparison.OrdinalIgnoreCase))
+            result = "<!doctype html>\n" + result;
+        int headClose = result.IndexOf("</head>", StringComparison.OrdinalIgnoreCase);
+        if (headClose >= 0)
+        {
+            // Remove existing <title> if layout emitted one and we have a dynamic title
+            result = result.Insert(headClose, "\n" + metaBlock);
+        }
+        int bodyClose = result.LastIndexOf("</body>", StringComparison.OrdinalIgnoreCase);
+        if (bodyClose >= 0)
+        {
+            result = result.Insert(bodyClose, "\n" + scripts);
+        }
+        else
+        {
+            result += "\n" + scripts;
+        }
+        return result;
+    }
+
+    public RouteMatch<PageRoute>? MatchPage(string path)
+    {
+        string clean = NormalizePath(path);
+        foreach (var r in _pageRoutes)
+        {
+            var m = r.Regex.Match(clean);
+            if (!m.Success) continue;
+            var p = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (string name in r.ParamNames)
+                p[name] = Uri.UnescapeDataString(m.Groups[name].Value);
+            return new RouteMatch<PageRoute>(r, p);
+        }
+        return null;
+    }
+
+    public RouteMatch<EndpointRoute>? MatchEndpoint(string method, string path)
+    {
+        string clean = NormalizePath(path);
+        string upper = method.ToUpperInvariant();
+        foreach (var ep in _endpoints)
+        {
+            if (!ep.Methods.Contains(upper) && !ep.Methods.Contains("*")) continue;
+            var m = ep.Regex.Match(clean);
+            if (!m.Success) continue;
+            var p = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (string name in ep.ParamNames)
+                p[name] = Uri.UnescapeDataString(m.Groups[name].Value);
+            return new RouteMatch<EndpointRoute>(ep, p);
+        }
+        return null;
+    }
+
+    private List<string> LayoutsForFile(string filePath, Dictionary<string, string> layoutsByDir)
+    {
+        var outList = new List<string>();
+        string pagesRoot = Path.GetFullPath(Path.Combine(Config.UiDir, "pages"));
+        string? dir = Path.GetFullPath(Path.GetDirectoryName(filePath)!);
+        var chain = new List<string>();
+        while (!string.IsNullOrEmpty(dir))
+        {
+            if (layoutsByDir.TryGetValue(dir, out string? lay)) chain.Add(lay);
+            if (dir.Equals(pagesRoot, StringComparison.OrdinalIgnoreCase)) break;
+            if (!dir.StartsWith(pagesRoot, StringComparison.OrdinalIgnoreCase)) break;
+            dir = Directory.GetParent(dir)?.FullName;
+        }
+        chain.Reverse();
+        outList.AddRange(chain);
+        return outList;
+    }
+
+    private static string FilePathToRoute(string pagesDir, string filePath)
+    {
+        string rel = Path.GetRelativePath(pagesDir, filePath).Replace('\\', '/');
+        if (rel.EndsWith(".lyncs", StringComparison.OrdinalIgnoreCase)) rel = rel[..^6];
+        var segs = rel.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        var parts = new List<string>();
+        for (int i = 0; i < segs.Length; i++)
+        {
+            string s = segs[i];
+            if (i == segs.Length - 1 && s.Equals("index", StringComparison.OrdinalIgnoreCase)) continue;
+            if (s.StartsWith("[...", StringComparison.Ordinal) && s.EndsWith(']'))
+                parts.Add("*" + s[4..^1]);
+            else if (s.StartsWith('[') && s.EndsWith(']'))
+                parts.Add(":" + s[1..^1]);
+            else
+                parts.Add(s.ToLowerInvariant());
+        }
+        return "/" + string.Join("/", parts);
+    }
+
+    private static CompiledPattern CompilePattern(string pattern)
+    {
+        string clean = NormalizePath(pattern);
+        if (clean == "/") return new CompiledPattern(new Regex(@"^/$", RegexOptions.Compiled), new List<string>());
+        var names = new List<string>();
+        var sb = new StringBuilder("^");
+        foreach (string seg in clean.Trim('/').Split('/'))
+        {
+            sb.Append('/');
+            if (seg.StartsWith('*'))
+            {
+                string name = seg[1..];
+                names.Add(name);
+                sb.Append($"(?<{name}>.*)");
+            }
+            else if (seg.StartsWith(':'))
+            {
+                string name = seg[1..];
+                names.Add(name);
+                sb.Append($"(?<{name}>[^/]+)");
+            }
+            else if (seg.StartsWith('{') && seg.EndsWith('}'))
+            {
+                string name = seg[1..^1];
+                names.Add(name);
+                sb.Append($"(?<{name}>[^/]+)");
+            }
+            else
+            {
+                sb.Append(Regex.Escape(seg));
+            }
+        }
+        sb.Append('$');
+        return new CompiledPattern(new Regex(sb.ToString(), RegexOptions.Compiled), names);
+    }
+
+    private static int ComparePageRoutes(PageRoute a, PageRoute b)
+    {
+        int exp = b.Explicit.CompareTo(a.Explicit);
+        if (exp != 0) return exp;
+        bool aWild = a.Pattern.Contains('*');
+        bool bWild = b.Pattern.Contains('*');
+        if (aWild != bWild) return aWild ? 1 : -1;
+        int paramCmp = a.ParamNames.Count.CompareTo(b.ParamNames.Count);
+        if (paramCmp != 0) return paramCmp;
+        return string.Compare(a.Pattern, b.Pattern, StringComparison.Ordinal);
+    }
+
+    private static string NormalizePath(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return "/";
+        string p = path.Trim();
+        if (!p.StartsWith('/')) p = "/" + p;
+        if (p.Length > 1 && p.EndsWith('/')) p = p.TrimEnd('/');
+        return p;
+    }
+
+    public string DisplayPath(string absPath)
+    {
+        try
+        {
+            string full = Path.GetFullPath(absPath);
+            if (full.StartsWith(Config.Root, StringComparison.OrdinalIgnoreCase))
+                return Path.GetRelativePath(Config.Root, full).Replace('\\', '/');
+            return absPath;
+        }
+        catch { return absPath; }
+    }
+
+    public static string EscHtml(string? s) =>
+        (s ?? "").Replace("&", "&amp;").Replace("<", "&lt;").Replace(">", "&gt;").Replace("\"", "&quot;").Replace("'", "&#39;");
+}

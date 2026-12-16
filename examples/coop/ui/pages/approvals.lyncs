@@ -1,0 +1,287 @@
+[Permission("coop.approve", Label = "Approve loans & CBU requests", Group = "Cooperative")]
+public List<Dict> coopReviewLoan(string loanId, string decision, string remarks) {
+    var remaining = CoopStore.ReviewLoan(loanId, decision, remarks);
+    liveNotify("coop_state", dict("action", "review_loan", "id", loanId, "decision", decision));
+    return remaining;
+}
+
+[Permission("coop.approve", Label = "Approve loans & CBU requests", Group = "Cooperative")]
+public List<Dict> coopReviewRequest(string reqId, string decision, string remarks) {
+    var remaining = CoopStore.ReviewRequest(reqId, decision, remarks);
+    liveNotify("coop_state", dict("action", "review_request", "id", reqId, "decision", decision));
+    return remaining;
+}
+
+public List<Dict> coopGetHistory() => CoopStore.ReviewedHistory();
+public Dict coopApprovalsSwitch(string memberId) => CoopStore.SwitchPersona(memberId);
+public Dict coopApprovalsRefreshMember() => CoopStore.CurrentMember();
+
+public LynNode ApprovalsPage() {
+    Dict coopMember = context("coopMember", CoopStore.CurrentMember());
+    int coopPending = context("coopPending", CoopStore.PendingApprovalsCount());
+    string coopToast = context("coopToast", "");
+
+    List<Dict> pendingLoans = state(CoopStore.PendingLoans());
+    List<Dict> pendingReqs = state(CoopStore.PendingRequests());
+    List<Dict> history = state(CoopStore.ReviewedHistory());
+
+    string remarks = state("");
+    string feedback = state("");
+    string feedbackTone = state("info");
+
+    bool isOfficer = truthy(get(coopMember, "isOfficer"));
+    int totalPending = size(pendingLoans) + size(pendingReqs);
+
+    Page.title($"Officer Approvals Queue ({totalPending}) — BayaniCoop");
+
+    return (
+        <div class="page-stack">
+            <header class="page-head">
+                <div>
+                    <div class="eyebrow">Cooperative Credit &amp; Governance</div>
+                    <h1>Officer Approvals Queue</h1>
+                    <p class="muted">{totalPending} pending item(s) requiring officer sign-off · Approved loans disburse directly into member savings</p>
+                </div>
+            </header>
+
+            {!isOfficer ? (
+                <div class="alert alert-warning row-between">
+                    <span>
+                        Signed in as Regular Member ({get(coopMember, "name")}). Switch to an Officer to approve or decline queue items:
+                    </span>
+                    <div class="row-actions">
+                        <button
+                            type="button"
+                            class="btn btn-sm btn-primary"
+                            onClick={() => {
+                                coopMember = coopApprovalsSwitch("elena");
+                                coopToast = "Switched to Elena Cruz (Board Chair).";
+                            }}
+                        >Switch to Elena (Chair)</button>
+                        <button
+                            type="button"
+                            class="btn btn-sm"
+                            onClick={() => {
+                                coopMember = coopApprovalsSwitch("marco");
+                                coopToast = "Switched to Marco Villanueva (Loan Officer).";
+                            }}
+                        >Switch to Marco (Loan Officer)</button>
+                    </div>
+                </div>
+            ) : null}
+
+            {truthy(feedback) ? <div class={$"alert alert-{feedbackTone}"}>{feedback}</div> : null}
+
+            <section class="card">
+                <label class="field" style="max-width:520px">
+                    <span>Officer Reviewer Remarks (Applied to Next Approval or Decline)</span>
+                    <input
+                        type="text"
+                        value={remarks}
+                        placeholder="e.g. CBU ratio verified, co-maker confirmed, cleared for disbursement"
+                        onInput={e => { remarks = e.target.value; }}
+                    />
+                </label>
+            </section>
+
+            <section class="card">
+                <div class="card-header">
+                    <div>
+                        <h2 class="card-title">1. Pending Loan Applications ({size(pendingLoans)})</h2>
+                        <div class="card-sub">Approving activates the loan and credits principal to the borrower's Regular Savings ledger</div>
+                    </div>
+                </div>
+
+                {size(pendingLoans) == 0 ? (
+                    <div class="empty-state">All loan applications have been reviewed.</div>
+                ) : (
+                    <div class="table-wrap">
+                        <table>
+                            <thead>
+                                <tr>
+                                    <th>Loan #</th>
+                                    <th>Borrower &amp; Facility</th>
+                                    <th>Co-Maker</th>
+                                    <th class="num">Principal</th>
+                                    <th>Action</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                {map(pendingLoans, ln => (
+                                    <tr key={get(ln, "id")}>
+                                        <td class="mono small">{get(ln, "id")}</td>
+                                        <td>
+                                            <div><strong>{get(ln, "borrowerName")}</strong> · {get(ln, "loanType")}</div>
+                                            <div class="small muted">{get(ln, "purpose")} ({get(ln, "termMonths")} mos · {get(ln, "monthlyFmt")}/mo)</div>
+                                        </td>
+                                        <td>{get(ln, "coMakerName")}</td>
+                                        <td class="num mono"><strong>{get(ln, "principalFmt")}</strong></td>
+                                        <td>
+                                            {isOfficer ? (
+                                                <div class="row-actions">
+                                                    <button
+                                                        type="button"
+                                                        class="btn btn-sm btn-primary"
+                                                        onClick={() => {
+                                                            try {
+                                                                pendingLoans = coopReviewLoan(str(get(ln, "id")), "approved", remarks);
+                                                                history = coopGetHistory();
+                                                                coopMember = coopApprovalsRefreshMember();
+                                                                coopPending = size(pendingLoans) + size(pendingReqs);
+                                                                feedbackTone = "success";
+                                                                feedback = $"Approved and disbursed {str(get(ln, "id"))} ({str(get(ln, "principalFmt"))}).";
+                                                                coopToast = feedback;
+                                                                remarks = "";
+                                                            } catch (Exception err) {
+                                                                feedbackTone = "danger";
+                                                                feedback = err.Message;
+                                                            }
+                                                        }}
+                                                    >Approve</button>
+                                                    <button
+                                                        type="button"
+                                                        class="btn btn-sm btn-danger"
+                                                        onClick={() => {
+                                                            try {
+                                                                pendingLoans = coopReviewLoan(str(get(ln, "id")), "declined", remarks);
+                                                                history = coopGetHistory();
+                                                                coopPending = size(pendingLoans) + size(pendingReqs);
+                                                                feedbackTone = "info";
+                                                                feedback = $"Declined loan application {str(get(ln, "id"))}.";
+                                                                coopToast = feedback;
+                                                                remarks = "";
+                                                            } catch (Exception err) {
+                                                                feedbackTone = "danger";
+                                                                feedback = err.Message;
+                                                            }
+                                                        }}
+                                                    >Decline</button>
+                                                </div>
+                                            ) : (
+                                                <span class="badge badge-pending">Officer Only</span>
+                                            )}
+                                        </td>
+                                    </tr>
+                                ))}
+                            </tbody>
+                        </table>
+                    </div>
+                )}
+            </section>
+
+            <section class="card">
+                <div class="card-header">
+                    <div>
+                        <h2 class="card-title">2. Membership &amp; Share Capital Requests ({size(pendingReqs)})</h2>
+                        <div class="card-sub">New member onboarding pledges and CBU share subscription approvals</div>
+                    </div>
+                </div>
+
+                {size(pendingReqs) == 0 ? (
+                    <div class="empty-state">No pending membership or CBU requests.</div>
+                ) : (
+                    <div class="table-wrap">
+                        <table>
+                            <thead>
+                                <tr>
+                                    <th>Ref #</th>
+                                    <th>Applicant &amp; Category</th>
+                                    <th class="num">Amount</th>
+                                    <th>Action</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                {map(pendingReqs, req => (
+                                    <tr key={get(req, "id")}>
+                                        <td class="mono small">{get(req, "id")}</td>
+                                        <td>
+                                            <div><strong>{get(req, "applicantName")}</strong> · {get(req, "category")}</div>
+                                            <div class="small muted">{get(req, "detail")}</div>
+                                        </td>
+                                        <td class="num mono"><strong>{get(req, "amountFmt")}</strong></td>
+                                        <td>
+                                            {isOfficer ? (
+                                                <div class="row-actions">
+                                                    <button
+                                                        type="button"
+                                                        class="btn btn-sm btn-primary"
+                                                        onClick={() => {
+                                                            try {
+                                                                pendingReqs = coopReviewRequest(str(get(req, "id")), "approved", remarks);
+                                                                history = coopGetHistory();
+                                                                coopMember = coopApprovalsRefreshMember();
+                                                                coopPending = size(pendingLoans) + size(pendingReqs);
+                                                                feedbackTone = "success";
+                                                                feedback = $"Approved {str(get(req, "id"))} ({str(get(req, "applicantName"))}).";
+                                                                coopToast = feedback;
+                                                                remarks = "";
+                                                            } catch (Exception err) {
+                                                                feedbackTone = "danger";
+                                                                feedback = err.Message;
+                                                            }
+                                                        }}
+                                                    >Approve</button>
+                                                    <button
+                                                        type="button"
+                                                        class="btn btn-sm btn-danger"
+                                                        onClick={() => {
+                                                            try {
+                                                                pendingReqs = coopReviewRequest(str(get(req, "id")), "declined", remarks);
+                                                                history = coopGetHistory();
+                                                                coopPending = size(pendingLoans) + size(pendingReqs);
+                                                                feedbackTone = "info";
+                                                                feedback = $"Declined {str(get(req, "id"))}.";
+                                                                coopToast = feedback;
+                                                                remarks = "";
+                                                            } catch (Exception err) {
+                                                                feedbackTone = "danger";
+                                                                feedback = err.Message;
+                                                            }
+                                                        }}
+                                                    >Decline</button>
+                                                </div>
+                                            ) : (
+                                                <span class="badge badge-pending">Officer Only</span>
+                                            )}
+                                        </td>
+                                    </tr>
+                                ))}
+                            </tbody>
+                        </table>
+                    </div>
+                )}
+            </section>
+
+            <section class="card">
+                <div class="card-header">
+                    <div>
+                        <h2 class="card-title">Recent Officer Decisions ({size(history)})</h2>
+                        <div class="card-sub">Immutable audit trail of approved and declined items</div>
+                    </div>
+                </div>
+                <div class="table-wrap">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>Ref</th>
+                                <th>Item</th>
+                                <th>Decision</th>
+                                <th>Reviewer &amp; Remarks</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            {map(history, item => (
+                                <tr key={get(item, "id")}>
+                                    <td class="mono small">{get(item, "itemRef")}</td>
+                                    <td><strong>{get(item, "title")}</strong></td>
+                                    <td><span class={$"badge badge-{get(item, "decision")}"}>{upper(get(item, "decision"))}</span></td>
+                                    <td class="small muted"><strong>{get(item, "reviewer")}</strong> · {get(item, "remarks")}</td>
+                                </tr>
+                            ))}
+                        </tbody>
+                    </table>
+                </div>
+            </section>
+        </div>
+    );
+}

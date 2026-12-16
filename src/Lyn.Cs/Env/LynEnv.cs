@@ -1,0 +1,88 @@
+using System.Collections.Concurrent;
+
+namespace Lyn.Env;
+
+/// <summary>
+/// Zero-dependency .env file loader and typed environment getter.
+/// </summary>
+public static class LynEnv
+{
+    private static readonly ConcurrentDictionary<string, string> Loaded = new(StringComparer.Ordinal);
+
+    public static void Load(string path, bool overrideExisting = false)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) return;
+        foreach (string rawLine in File.ReadAllLines(path))
+        {
+            string line = rawLine.Trim();
+            if (line.Length == 0 || line.StartsWith('#')) continue;
+            if (line.StartsWith("export ", StringComparison.Ordinal))
+                line = line[7..].Trim();
+            int eq = line.IndexOf('=');
+            if (eq <= 0) continue;
+            string key = line[..eq].Trim();
+            string val = line[(eq + 1)..].Trim();
+            if (val.Length >= 2 && ((val[0] == '"' && val[^1] == '"') || (val[0] == '\'' && val[^1] == '\'')))
+            {
+                char q = val[0];
+                val = val[1..^1];
+                if (q == '"')
+                {
+                    val = val.Replace("\\n", "\n")
+                             .Replace("\\r", "\r")
+                             .Replace("\\t", "\t")
+                             .Replace("\\\"", "\"")
+                             .Replace("\\\\", "\\");
+                }
+            }
+            else
+            {
+                int commentIdx = val.IndexOf(" #", StringComparison.Ordinal);
+                if (commentIdx >= 0) val = val[..commentIdx].Trim();
+            }
+
+            if (overrideExisting || (!Loaded.ContainsKey(key) && string.IsNullOrEmpty(Environment.GetEnvironmentVariable(key))))
+            {
+                Loaded[key] = val;
+            }
+        }
+    }
+
+    public static void Set(string key, string value) => Loaded[key] = value;
+
+    public static string? Get(string key, string? fallback = null)
+    {
+        string? env = Environment.GetEnvironmentVariable(key);
+        if (!string.IsNullOrEmpty(env)) return env;
+        if (Loaded.TryGetValue(key, out string? v) && !string.IsNullOrEmpty(v)) return v;
+        return fallback;
+    }
+
+    public static int GetInt(string key, int fallback = 0)
+    {
+        string? raw = Get(key);
+        return int.TryParse(raw, out int parsed) ? parsed : fallback;
+    }
+
+    public static bool GetBool(string key, bool fallback = false)
+    {
+        string? raw = Get(key);
+        if (string.IsNullOrWhiteSpace(raw)) return fallback;
+        string low = raw.Trim().ToLowerInvariant();
+        if (low is "1" or "true" or "yes" or "on") return true;
+        if (low is "0" or "false" or "no" or "off") return false;
+        return fallback;
+    }
+
+    public static string Require(string key)
+    {
+        string? v = Get(key);
+        if (string.IsNullOrEmpty(v))
+            throw new InvalidOperationException($"Missing required environment variable '{key}'");
+        return v;
+    }
+
+    public static Dictionary<string, string> AllLoaded() => new(Loaded, StringComparer.Ordinal);
+
+    public static void Reset() => Loaded.Clear();
+}

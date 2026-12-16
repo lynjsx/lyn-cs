@@ -1,0 +1,15 @@
+public LynNode NotFound() {
+    Page.title("Not Found — SprintFlow");
+    return (
+        <div class="page">
+            <div class="panel">
+                <h1>404 — Board Page Not Found</h1>
+                <p class="muted">The SprintFlow route you requested does not exist.</p>
+                <div class="row-gap">
+                    <a href="/" class="btn btn-primary">Back to Kanban Board</a>
+                    <a href="/sprints" class="btn btn-ghost">Sprints &amp; Backlog</a>
+                </div>
+            </div>
+        </div>
+    );
+}

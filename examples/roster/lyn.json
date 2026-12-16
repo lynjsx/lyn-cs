@@ -1,0 +1,9 @@
+{
+  "title": "ShiftGrid — Lyn C# Hospital Roster",
+  "ui": "ui",
+  "public": "public",
+  "cache": ".lyn-cache",
+  "navigation": "spa",
+  "dev": true,
+  "studio": true
+}

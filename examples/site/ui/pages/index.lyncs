@@ -1,0 +1,165 @@
+public List<Dict> siteQuickAdd(string sku) {
+    var items = SiteStore.AddToCart(sku, 1);
+    liveNotify("site_cart", dict("action", "add", "sku", sku, "qty", 1));
+    return items;
+}
+
+public LynNode Home() {
+    Page.title("Koto Tea & Craft — Artisanal Teas & Japanese Ceramics");
+    Page.meta("description", "Single-origin teas, hand-thrown stoneware, and tea ceremony tools crafted in Lyn C#.");
+
+    List<Dict> featured = state(SiteStore.FeaturedProducts());
+    List<Dict> cartItems = context("cartItems", SiteStore.CartItems());
+    string query = state("");
+    string addedSku = state("");
+
+    return (
+        <div class="page-stack">
+            <section class="hero">
+                <div class="hero-copy">
+                    <span class="eyebrow">Spring 2026 Harvest &amp; Kiln Release</span>
+                    <h1>Quiet teas and honest vessels for daily ritual.</h1>
+                    <p class="hero-lead">
+                        Direct-trade first-flush leaves from Shizuoka and Uji paired with wheel-thrown Tokoname clay
+                        and Mino stoneware. Built as a multi-page SPA in pure C# (.lyncs) with zero hand-written JavaScript.
+                    </p>
+                    <form
+                        class="hero-search"
+                        onSubmit={e => {
+                            e.preventDefault();
+                            string q = trim(query);
+                            navigate(truthy(q) ? $"/products?q={encodeURIComponent(q)}" : "/products");
+                        }}
+                    >
+                        <div class="search-field">
+                            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                <circle cx="11" cy="11" r="8" /><path d="m21 21-4.3-4.3" />
+                            </svg>
+                            <input
+                                type="search"
+                                value={query}
+                                placeholder="Search sencha, matcha, kyusu teapot, stoneware..."
+                                onInput={e => { query = e.target.value; }}
+                            />
+                        </div>
+                        <button type="submit" class="btn btn-primary">Search Catalog</button>
+                    </form>
+                    <div class="hero-shortcuts">
+                        <span class="muted small">Popular:</span>
+                        <a href="/products?cat=tea" class="chip-link">Loose-Leaf Tea</a>
+                        <a href="/products?cat=ceramics" class="chip-link">Ceramics</a>
+                        <a href="/products?sort=price-asc" class="chip-link">Under $25</a>
+                    </div>
+                </div>
+                <div class="hero-art" aria-hidden="true">
+                    <svg viewBox="0 0 260 220" fill="none" class="hero-svg">
+                        <circle cx="132" cy="112" r="86" fill="currentColor" opacity="0.08" />
+                        <path d="M72 126c0-32 25-56 58-56s58 24 58 56c0 24-15 44-36 52H108c-21-8-36-28-36-52Z" stroke="currentColor" stroke-width="2.4" />
+                        <path d="M188 118h28c7 0 12 5 12 11s-5 11-12 11h-28" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" />
+                        <path d="M72 112c-16-4-26-10-32-18" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" />
+                        <ellipse cx="130" cy="70" rx="34" ry="8" stroke="currentColor" stroke-width="2.2" />
+                        <circle cx="130" cy="58" r="6" stroke="currentColor" stroke-width="2.2" />
+                        <path d="M112 40c0-8 7-11 7-18" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" opacity="0.55" />
+                        <path d="M132 36c0-9 7-12 7-20" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" opacity="0.55" />
+                        <path d="M150 42c0-7 6-10 6-16" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" opacity="0.55" />
+                    </svg>
+                </div>
+            </section>
+
+            <section class="section-block">
+                <div class="section-head">
+                    <div>
+                        <h2>Featured Teas &amp; Ceramics</h2>
+                        <p class="muted">Seasonal picks ready to ship from our Kyoto &amp; Portland tea rooms</p>
+                    </div>
+                    <a href="/products" class="link-arrow">
+                        <span>View full catalog</span>
+                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <path d="M5 12h14" /><path d="m12 5 7 7-7 7" />
+                        </svg>
+                    </a>
+                </div>
+
+                <div class="product-grid">
+                    {map(featured, prod => (
+                        <article key={get(prod, "sku")} class="product-card">
+                            <a href={$"/products/{get(prod, "sku")}"} class="product-visual" style={$"--swatch:{get(prod, "accentColor")}"}>
+                                <span class="product-badge">{get(prod, "badge")}</span>
+                                {eq(get(prod, "category"), "tea") ? (
+                                    <svg width="46" height="46" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                        <path d="M11 20A7 7 0 0 1 9.8 6.1C15.5 5 17 4.48 19 2c1 2 2 4.18 2 8 0 5.5-4.78 10-10 10Z" />
+                                        <path d="M2 21c0-3 1.85-5.36 5.08-6C9.5 14.52 12 13 13 12" />
+                                    </svg>
+                                ) : (
+                                    <svg width="46" height="46" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                        <path d="M17 8h1a4 4 0 1 1 0 8h-1" />
+                                        <path d="M3 8h14v9a4 4 0 0 1-4 4H7a4 4 0 0 1-4-4Z" />
+                                        <line x1="6" x2="6" y1="2" y2="4" /><line x1="10" x2="10" y1="2" y2="4" /><line x1="14" x2="14" y1="2" y2="4" />
+                                    </svg>
+                                )}
+                            </a>
+                            <div class="product-body">
+                                <div class="product-meta">
+                                    <span>{get(prod, "categoryLabel")}</span>
+                                    <span>{get(prod, "origin")}</span>
+                                </div>
+                                <h3 class="product-title">
+                                    <a href={$"/products/{get(prod, "sku")}"}>{get(prod, "name")}</a>
+                                </h3>
+                                <p class="product-desc">{get(prod, "shortDesc")}</p>
+                                <div class="product-foot">
+                                    <div>
+                                        <span class="price">{get(prod, "priceFormatted")}</span>
+                                        <span class="muted small"> / {get(prod, "weight")}</span>
+                                    </div>
+                                    <button
+                                        type="button"
+                                        class={eq(addedSku, get(prod, "sku")) ? "btn btn-sm btn-added" : "btn btn-sm btn-primary"}
+                                        onClick={() => {
+                                            cartItems = siteQuickAdd(str(get(prod, "sku")));
+                                            addedSku = str(get(prod, "sku"));
+                                        }}
+                                    >
+                                        {eq(addedSku, get(prod, "sku")) ? "Added" : "Add to Cart"}
+                                    </button>
+                                </div>
+                            </div>
+                        </article>
+                    ))}
+                </div>
+            </section>
+
+            <section class="pillars-grid">
+                <div class="pillar-card">
+                    <span class="pillar-icon" aria-hidden="true">
+                        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10" />
+                            <path d="m9 12 2 2 4-4" />
+                        </svg>
+                    </span>
+                    <h3>Single-Origin Lots</h3>
+                    <p class="muted">Every harvest is traceable to its family farm, elevation, and spring picking date.</p>
+                </div>
+                <div class="pillar-card">
+                    <span class="pillar-icon" aria-hidden="true">
+                        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                            <circle cx="12" cy="12" r="10" /><path d="M12 6v6l4 2" />
+                        </svg>
+                    </span>
+                    <h3>Nitrogen-Sealed Freshness</h3>
+                    <p class="muted">Packed within 48 hours of finishing to lock in aromatics for months in your pantry.</p>
+                </div>
+                <div class="pillar-card">
+                    <span class="pillar-icon" aria-hidden="true">
+                        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                            <path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z" />
+                            <path d="m3.3 7 8.7 5 8.7-5" /><path d="M12 22V12" />
+                        </svg>
+                    </span>
+                    <h3>Free Studio Shipping $45+</h3>
+                    <p class="muted">Double-boxed ceramics and plastic-free packaging shipped carbon-neutral.</p>
+                </div>
+            </section>
+        </div>
+    );
+}

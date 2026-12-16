@@ -1,0 +1,329 @@
+public Dict kanbanLoadSprints(string projectCode) => KanbanStore.LoadSprintsOverview(projectCode);
+public Dict kanbanAssignSprint(int taskId, int targetSprintId) {
+    var res = KanbanStore.AssignTaskSprint(taskId, targetSprintId);
+    liveNotify("kanban_board", dict("action", "sprint_assign", "taskId", taskId));
+    return res;
+}
+public Dict kanbanTransitionSprint(int sprintId, string status) {
+    var res = KanbanStore.TransitionSprint(sprintId, status);
+    liveNotify("kanban_board", dict("action", "sprint_transition", "sprintId", sprintId));
+    return res;
+}
+public Dict kanbanCreateSprint(int projectId, string name, string goal, string startDate, string endDate) {
+    var res = KanbanStore.CreateSprint(projectId, name, goal, startDate, endDate);
+    liveNotify("kanban_board", dict("action", "sprint_create", "projectId", projectId));
+    return res;
+}
+public Dict kanbanAutoBalance(int projectId) {
+    var res = KanbanStore.AutoBalanceProject(projectId);
+    liveNotify("kanban_board", dict("action", "auto_balance", "projectId", projectId));
+    return res;
+}
+
+public LynNode SprintsPage() {
+    string projParam = Page.query("project", "SFL");
+    Dict data = live("kanban_board", kanbanLoadSprints(projParam));
+    Dict user = context("user", KanbanStore.CurrentUser());
+    string toast = context("toast", "");
+
+    Dict proj = (Dict)get(data, "project")!;
+    int projId = toInt(get(proj, "id"));
+    string projCode = str(get(proj, "code"));
+    string projColor = str(get(proj, "color"));
+    int activeSprintId = toInt(get(data, "activeSprintId"));
+    List<Dict> projects = (List<Dict>)get(data, "projects")!;
+    List<Dict> sprints = (List<Dict>)get(data, "sprints")!;
+    List<Dict> backlog = (List<Dict>)get(data, "backlog")!;
+    bool isLead = eq(get(user, "role"), "admin") || eq(get(user, "role"), "lead");
+
+    Page.title($"Sprints & Backlog · {projCode} — SprintFlow");
+
+    int dragTaskId = state(0);
+    int dropSprintId = state(-1);
+    string balanceBanner = state("");
+
+    bool modalOpen = state(false);
+    int modalZ = state(zIndex("modal"));
+    string sName = state("");
+    string sGoal = state("");
+    string sStart = state(DateTime.UtcNow.ToString("yyyy-MM-dd"));
+    string sEnd = state(DateTime.UtcNow.AddDays(14).ToString("yyyy-MM-dd"));
+
+    return (
+        <div class="page">
+            <header class="page-head">
+                <div>
+                    <div class="row-gap">
+                        <span class="proj-key-badge" style={$"background:{projColor}"}>{projCode}</span>
+                        <h1>Sprints &amp; Backlog</h1>
+                    </div>
+                    <p class="muted">Drag tasks between sprints and backlog, start/complete cycles, or auto-balance capacity</p>
+                </div>
+
+                <div class="head-actions">
+                    {map(projects, p => (
+                        <a
+                            key={get(p, "id")}
+                            href={$"/sprints?project={encodeURIComponent(get(p, "code"))}"}
+                            class={eq(get(p, "code"), projCode) ? "chip active" : "chip"}
+                        >
+                            {get(p, "code")}
+                        </a>
+                    ))}
+                    {isLead ? (
+                        <button
+                            type="button"
+                            class="btn btn-ghost"
+                            onClick={() => {
+                                var res = kanbanAutoBalance(projId);
+                                data = kanbanLoadSprints(projCode);
+                                balanceBanner = $"Auto-balance job #{str(get(res, "jobId"))} completed: {str(get(res, "summary"))}.";
+                                toast = balanceBanner;
+                            }}
+                        >
+                            ⚡ Auto-Balance Unassigned
+                        </button>
+                    ) : null}
+                    {isLead ? (
+                        <button
+                            type="button"
+                            class="btn btn-primary"
+                            onClick={() => {
+                                sName = "";
+                                sGoal = "";
+                                modalZ = zIndexNext("modal");
+                                modalOpen = true;
+                            }}
+                        >
+                            + New Sprint
+                        </button>
+                    ) : null}
+                </div>
+            </header>
+
+            {ne(balanceBanner, "") ? (
+                <div class="alert alert-ok row-between">
+                    <span>{balanceBanner}</span>
+                    <button type="button" class="btn btn-sm btn-ghost" onClick={() => { balanceBanner = ""; }}>Dismiss</button>
+                </div>
+            ) : null}
+
+            <div class="sprint-stack">
+                {map(sprints, s => (
+                    <section
+                        key={get(s, "id")}
+                        class={dropSprintId == toInt(get(s, "id")) && dragTaskId > 0 ? "panel drop-target" : "panel"}
+                        onDragOver={e => {
+                            e.preventDefault();
+                            if (dropSprintId != toInt(get(s, "id"))) dropSprintId = toInt(get(s, "id"));
+                        }}
+                        onDrop={e => {
+                            e.preventDefault();
+                            var tid = dragTaskId > 0 ? dragTaskId : toInt(e.dataTransfer ? e.dataTransfer.getData("text/plain") : 0);
+                            dragTaskId = 0;
+                            dropSprintId = -1;
+                            if (tid > 0) {
+                                kanbanAssignSprint(tid, toInt(get(s, "id")));
+                                data = kanbanLoadSprints(projCode);
+                                toast = $"Moved task into {str(get(s, "name"))}.";
+                            }
+                        }}
+                    >
+                        <div class="row-between">
+                            <div>
+                                <div class="row-gap">
+                                    <h2>{get(s, "name")}</h2>
+                                    <span class={$"pill pill-{get(s, "status")}"}>{upper(get(s, "status"))}</span>
+                                </div>
+                                <p class="small muted">{get(s, "startDate")} → {get(s, "endDate")} · {get(s, "goal")}</p>
+                            </div>
+                            <div class="row-gap">
+                                <span class="small"><strong>{get(s, "donePts")}/{get(s, "totalPts")} pts</strong> ({get(s, "pct")}%)</span>
+                                {isLead && eq(get(s, "status"), "planned") ? (
+                                    <button
+                                        type="button"
+                                        class="btn btn-sm btn-primary"
+                                        onClick={() => {
+                                            kanbanTransitionSprint(toInt(get(s, "id")), "active");
+                                            data = kanbanLoadSprints(projCode);
+                                            toast = $"Started {str(get(s, "name"))}.";
+                                        }}
+                                    >
+                                        Start Sprint
+                                    </button>
+                                ) : null}
+                                {isLead && eq(get(s, "status"), "active") ? (
+                                    <button
+                                        type="button"
+                                        class="btn btn-sm btn-ghost"
+                                        onClick={() => {
+                                            var r = kanbanTransitionSprint(toInt(get(s, "id")), "completed");
+                                            data = kanbanLoadSprints(projCode);
+                                            toast = toInt(get(r, "rolledOver")) > 0
+                                                ? $"Sprint completed — {str(get(r, "rolledOver"))} unfinished task(s) rolled over."
+                                                : "Sprint marked completed.";
+                                        }}
+                                    >
+                                        Complete Sprint
+                                    </button>
+                                ) : null}
+                            </div>
+                        </div>
+
+                        <div class="progress-track">
+                            <div class="progress-fill" style={$"width:{get(s, "pct")}%"}></div>
+                        </div>
+
+                        <div class="sprint-rows">
+                            {len(get(s, "tasks")) == 0 ? <div class="small muted">Drop tasks here to schedule into this sprint.</div> : null}
+                            {map((List<Dict>)get(s, "tasks")!, t => (
+                                <div
+                                    key={get(t, "id")}
+                                    draggable="true"
+                                    class={truthy(get(t, "isDone")) ? "sprint-row row-done" : "sprint-row"}
+                                    onDragStart={e => {
+                                        dragTaskId = toInt(get(t, "id"));
+                                        if (e.dataTransfer) e.dataTransfer.setData("text/plain", str(get(t, "id")));
+                                    }}
+                                    onDragEnd={() => { dragTaskId = 0; dropSprintId = -1; }}
+                                >
+                                    <div class="row-gap">
+                                        <span class={$"prio-dot prio-{get(t, "priority")}"}></span>
+                                        <span class="task-code">{get(t, "code")}</span>
+                                        <span>{get(t, "title")}</span>
+                                    </div>
+                                    <div class="row-gap">
+                                        <span class="pts-pill">{get(t, "storyPoints")}pt</span>
+                                        <span class="small muted">{get(t, "assigneeName")}</span>
+                                        <button
+                                            type="button"
+                                            class="btn btn-sm btn-ghost"
+                                            onClick={() => {
+                                                kanbanAssignSprint(toInt(get(t, "id")), 0);
+                                                data = kanbanLoadSprints(projCode);
+                                                toast = $"Returned {str(get(t, "code"))} to backlog.";
+                                            }}
+                                        >
+                                            → Backlog
+                                        </button>
+                                    </div>
+                                </div>
+                            ))}
+                        </div>
+                    </section>
+                ))}
+
+                <section
+                    class={dropSprintId == 0 && dragTaskId > 0 ? "panel drop-target" : "panel"}
+                    onDragOver={e => {
+                        e.preventDefault();
+                        if (dropSprintId != 0) dropSprintId = 0;
+                    }}
+                    onDrop={e => {
+                        e.preventDefault();
+                        var tid = dragTaskId > 0 ? dragTaskId : toInt(e.dataTransfer ? e.dataTransfer.getData("text/plain") : 0);
+                        dragTaskId = 0;
+                        dropSprintId = -1;
+                        if (tid > 0) {
+                            kanbanAssignSprint(tid, 0);
+                            data = kanbanLoadSprints(projCode);
+                            toast = "Task returned to Product Backlog.";
+                        }
+                    }}
+                >
+                    <div class="row-between">
+                        <h2>Product Backlog ({len(backlog)})</h2>
+                        <span class="small muted">Drag into any sprint above or click + Active Sprint</span>
+                    </div>
+                    <div class="sprint-rows">
+                        {len(backlog) == 0 ? <div class="small muted">Backlog is empty!</div> : null}
+                        {map(backlog, t => (
+                            <div
+                                key={get(t, "id")}
+                                draggable="true"
+                                class="sprint-row"
+                                onDragStart={e => {
+                                    dragTaskId = toInt(get(t, "id"));
+                                    if (e.dataTransfer) e.dataTransfer.setData("text/plain", str(get(t, "id")));
+                                }}
+                                onDragEnd={() => { dragTaskId = 0; dropSprintId = -1; }}
+                            >
+                                <div class="row-gap">
+                                    <span class={$"prio-dot prio-{get(t, "priority")}"}></span>
+                                    <span class="task-code">{get(t, "code")}</span>
+                                    <span>{get(t, "title")}</span>
+                                </div>
+                                <div class="row-gap">
+                                    <span class="pts-pill">{get(t, "storyPoints")}pt</span>
+                                    <span class="small muted">{get(t, "assigneeName")}</span>
+                                    {activeSprintId > 0 ? (
+                                        <button
+                                            type="button"
+                                            class="btn btn-sm btn-primary"
+                                            onClick={() => {
+                                                kanbanAssignSprint(toInt(get(t, "id")), activeSprintId);
+                                                data = kanbanLoadSprints(projCode);
+                                                toast = $"Scheduled {str(get(t, "code"))} into active sprint.";
+                                            }}
+                                        >
+                                            + Active Sprint
+                                        </button>
+                                    ) : null}
+                                </div>
+                            </div>
+                        ))}
+                    </div>
+                </section>
+            </div>
+
+            {modalOpen ? (
+                <div
+                    class="modal-backdrop"
+                    style={$"z-index:{modalZ}"}
+                    onClick={() => { zIndexRelease("modal", modalZ); modalOpen = false; }}
+                >
+                    <div class="modal-card" role="dialog" aria-modal="true" onClick={e => { e.stopPropagation(); }}>
+                        <div class="modal-head">
+                            <h2>Plan New Sprint</h2>
+                            <button type="button" class="icon-btn" onClick={() => { zIndexRelease("modal", modalZ); modalOpen = false; }}>×</button>
+                        </div>
+                        <form
+                            class="stack"
+                            onSubmit={e => {
+                                e.preventDefault();
+                                kanbanCreateSprint(projId, sName, sGoal, sStart, sEnd);
+                                data = kanbanLoadSprints(projCode);
+                                toast = $"Planned sprint '{sName}'.";
+                                zIndexRelease("modal", modalZ);
+                                modalOpen = false;
+                            }}
+                        >
+                            <label class="field">
+                                <span>Sprint Name</span>
+                                <input type="text" value={sName} onInput={e => { sName = str(e.target.value); }} placeholder="Sprint 16 · Mobile Push" required="required" />
+                            </label>
+                            <label class="field">
+                                <span>Sprint Goal</span>
+                                <input type="text" value={sGoal} onInput={e => { sGoal = str(e.target.value); }} placeholder="Ship key milestone..." />
+                            </label>
+                            <div class="form-grid-2">
+                                <label class="field">
+                                    <span>Start Date</span>
+                                    <input type="date" value={sStart} onInput={e => { sStart = str(e.target.value); }} required="required" />
+                                </label>
+                                <label class="field">
+                                    <span>End Date</span>
+                                    <input type="date" value={sEnd} onInput={e => { sEnd = str(e.target.value); }} required="required" />
+                                </label>
+                            </div>
+                            <div class="row-between">
+                                <button type="button" class="btn btn-ghost" onClick={() => { zIndexRelease("modal", modalZ); modalOpen = false; }}>Cancel</button>
+                                <button type="submit" class="btn btn-primary">Create Sprint</button>
+                            </div>
+                        </form>
+                    </div>
+                </div>
+            ) : null}
+        </div>
+    );
+}

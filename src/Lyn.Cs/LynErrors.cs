@@ -1,0 +1,53 @@
+namespace Lyn;
+
+public static class LynErrors
+{
+    public sealed class CompileError : Exception
+    {
+        public string File { get; }
+        public int Line { get; }
+        public int Column { get; }
+
+        public CompileError(string message, string? file = null, int line = 1, int column = 1)
+            : base(message)
+        {
+            File = string.IsNullOrEmpty(file) ? "<eval>" : file;
+            Line = Math.Max(1, line);
+            Column = Math.Max(1, column);
+        }
+
+        public override string ToString() => $"{File}:{Line}:{Column}: {Message}";
+    }
+
+    public sealed class HttpError : Exception
+    {
+        public int Status { get; }
+        public new Dictionary<string, object?>? Data { get; }
+
+        public HttpError(string message, int status = 400, Dictionary<string, object?>? data = null)
+            : base(message)
+        {
+            Status = status;
+            Data = data;
+        }
+    }
+
+    public sealed class ValidationError : Exception
+    {
+        public int Status => 422;
+        public Dictionary<string, string> Errors { get; }
+
+        public ValidationError(Dictionary<string, string> errors, string? message = null)
+            : base(message ?? FirstMessage(errors))
+        {
+            Errors = new Dictionary<string, string>(errors, StringComparer.Ordinal);
+        }
+
+        private static string FirstMessage(Dictionary<string, string> errors)
+        {
+            foreach (var kv in errors)
+                return kv.Value;
+            return "Validation failed";
+        }
+    }
+}

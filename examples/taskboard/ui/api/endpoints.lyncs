@@ -1,0 +1,17 @@
+[Route("/api/upload", "POST")]
+public Dict uploadAttachment(UploadedFile? file) {
+    if (file is null) throw new LynErrors.HttpError("No file uploaded", 400);
+    file.Validate(5 * 1024 * 1024, "image/*", "application/pdf", "text/plain", "text/csv");
+    return dict("ok", true, "name", file.SafeName(), "type", file.DetectedType(), "size", file.Size);
+}
+
+/// <summary>Bulk import tasks from a CSV file via Admin Console.</summary>
+[Route("/api/admin/tasks/import", "POST")]
+[Admin(Group = "Tasks", Type = AdminType.Import, Title = "Import Tasks CSV", Columns = new[] { "title", "col" }, Order = 30)]
+[AdminField("dryRun", Type = "checkbox", Label = "Dry run (validate only)", DefaultValue = "false")]
+public Dict importTasksCsv(UploadedFile? file, bool dryRun = false) {
+    if (file is null) throw new LynErrors.HttpError("CSV file is required", 400);
+    string[] lines = file.TextContent().Split('\n', StringSplitOptions.RemoveEmptyEntries);
+    int rows = Math.Max(0, lines.Length - 1);
+    return dict("ok", true, "dryRun", dryRun, "imported", dryRun ? 0 : rows, "previewRows", rows);
+}

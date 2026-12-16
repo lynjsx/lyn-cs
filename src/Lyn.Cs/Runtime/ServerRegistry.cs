@@ -1,0 +1,338 @@
+using System.Collections.Concurrent;
+using System.Globalization;
+using System.Reflection;
+using Lyn.Auth;
+using Lyn.Compiler;
+using Lyn.Http;
+using Lyn.Service;
+
+namespace Lyn.Runtime;
+
+/// <summary>
+/// Registry and typed dispatcher for callable server RPC functions, enforcing [Auth], [Permission],
+/// [RateLimit], [Service], strict parameter coercion, and global guard hooks.
+/// </summary>
+public sealed class ServerRegistry
+{
+    public sealed class Entry
+    {
+        public string Name { get; }
+        public object Target { get; }
+        public MethodInfo Method { get; }
+        public List<Analyzer.Param> Params { get; }
+        public Analyzer.AuthAnn? Auth { get; }
+        public Analyzer.RateLimitAnn? RateLimit { get; }
+        public Analyzer.ServiceAnn? Service { get; }
+        public List<Analyzer.PermissionAnn> Permissions { get; }
+        public AdminMeta? Admin { get; }
+        public string DocSummary { get; }
+        public string File { get; }
+        public int Line { get; }
+
+        public Entry(
+            string name, object target, MethodInfo method, List<Analyzer.Param> parameters,
+            Analyzer.AuthAnn? auth, Analyzer.RateLimitAnn? rateLimit, Analyzer.ServiceAnn? service,
+            List<Analyzer.PermissionAnn> permissions, AdminMeta? admin, string docSummary,
+            string file, int line)
+        {
+            Name = name;
+            Target = target;
+            Method = method;
+            Params = parameters;
+            Auth = auth;
+            RateLimit = rateLimit;
+            Service = service;
+            Permissions = permissions;
+            Admin = admin;
+            DocSummary = docSummary ?? "";
+            File = file;
+            Line = line;
+        }
+    }
+
+    private static volatile Func<string, object?, bool>? _globalGuard;
+    private static readonly ConcurrentDictionary<string, Queue<long>> RateBuckets = new(StringComparer.Ordinal);
+
+    private readonly Dictionary<string, Entry> _entries = new(StringComparer.Ordinal);
+
+    public static void Configure(Func<string, object?, bool>? guard = null) => _globalGuard = guard;
+    public static void ClearRateLimits() => RateBuckets.Clear();
+
+    public void Register(Entry entry) => _entries[entry.Name] = entry;
+
+    public Entry? Get(string name) => _entries.TryGetValue(name, out var e) ? e : null;
+
+    public IReadOnlyCollection<Entry> All() => _entries.Values;
+
+    public int AuthStatus(Analyzer.AuthAnn? auth, object? user)
+    {
+        if (auth is null) return 0;
+        if (user is null) return 401;
+        if (!string.IsNullOrWhiteSpace(auth.Ability))
+        {
+            if (!LynAuth.Can(auth.Ability, user)) return 403;
+        }
+        return 0;
+    }
+
+    public object? InvokeRpc(string fnName, List<object?>? args, object? user, string remoteAddr, LynRequest? req)
+    {
+        if (!_entries.TryGetValue(fnName, out var entry))
+            throw new LynErrors.HttpError($"Unknown server function '{fnName}'", 404);
+
+        if (_globalGuard is not null && !_globalGuard(fnName, user))
+            throw new LynErrors.HttpError("Forbidden", 403);
+
+        // If annotated with [Service("billing")] and service mesh target registered, forward over signed RPC!
+        if (entry.Service is not null && LynService.HasService(entry.Service.Name) && !LynService.IsLocalService(entry.Service.Name))
+        {
+            return LynService.Call(entry.Service.Name, fnName, args ?? new List<object?>());
+        }
+
+        return InvokeMethod(entry.Name, entry.Target, entry.Method, entry.Params,
+            entry.Auth, entry.Permissions, entry.RateLimit,
+            args ?? new List<object?>(), null, user, remoteAddr, req);
+    }
+
+    public object? InvokeNamed(
+        string fnName, object target, MethodInfo method, List<Analyzer.Param> declared,
+        Analyzer.AuthAnn? auth, List<Analyzer.PermissionAnn>? permissions, Analyzer.RateLimitAnn? rateLimit,
+        Dictionary<string, object?>? namedArgs, object? user, string remoteAddr, LynRequest? req)
+    {
+        return InvokeMethod(fnName, target, method, declared, auth, permissions, rateLimit,
+            null, namedArgs ?? new Dictionary<string, object?>(StringComparer.Ordinal), user, remoteAddr, req);
+    }
+
+    private object? InvokeMethod(
+        string fnName, object target, MethodInfo method, List<Analyzer.Param> declared,
+        Analyzer.AuthAnn? auth, List<Analyzer.PermissionAnn>? permissions, Analyzer.RateLimitAnn? rateLimit,
+        List<object?>? positionalArgs, Dictionary<string, object?>? namedArgs,
+        object? user, string remoteAddr, LynRequest? req)
+    {
+        int authSt = AuthStatus(auth, user);
+        if (authSt == 401) throw new LynErrors.HttpError("Authentication required", 401);
+        if (authSt == 403) throw new LynErrors.HttpError("Forbidden", 403);
+
+        if (permissions is { Count: > 0 })
+        {
+            foreach (var p in permissions)
+            {
+                if (!p.Enforce) continue;
+                if (!Permissions.Allowed(p.Key, user))
+                    throw new LynErrors.HttpError(user is null ? "Authentication required" : $"Missing permission '{p.Key}'", user is null ? 401 : 403);
+            }
+        }
+
+        if (rateLimit is not null)
+        {
+            CheckRateLimit(fnName, remoteAddr, rateLimit.Max, rateLimit.PerSeconds);
+        }
+
+        var paramInfos = method.GetParameters();
+        var bound = new object?[paramInfos.Length];
+        int posIdx = 0;
+
+        for (int i = 0; i < paramInfos.Length; i++)
+        {
+            var pi = paramInfos[i];
+            string pName = i < declared.Count ? declared[i].Name : (pi.Name ?? $"arg{i}");
+            Type pt = pi.ParameterType;
+
+            if (pt == typeof(LynRequest))
+            {
+                bound[i] = req;
+                continue;
+            }
+            if (pt == typeof(UploadedFile))
+            {
+                UploadedFile? uf = req?.File(pName);
+                if (uf is null && req is not null && req.Files.Count > 0)
+                    uf = req.Files.Values.FirstOrDefault();
+                if (uf is null && namedArgs is not null && namedArgs.TryGetValue(pName, out var nu) && nu is UploadedFile nuf)
+                    uf = nuf;
+                bound[i] = uf;
+                continue;
+            }
+
+            bool hasVal = false;
+            object? raw = null;
+
+            if (namedArgs is not null)
+            {
+                if (namedArgs.TryGetValue(pName, out raw)) hasVal = true;
+            }
+            else if (positionalArgs is not null && posIdx < positionalArgs.Count)
+            {
+                raw = positionalArgs[posIdx++];
+                hasVal = true;
+            }
+
+            if (!hasVal)
+            {
+                if (pi.HasDefaultValue)
+                {
+                    bound[i] = pi.DefaultValue;
+                    continue;
+                }
+                if (i < declared.Count && declared[i].DefaultExpr is not null)
+                {
+                    bound[i] = Coerce(ParseDefaultLiteral(declared[i].DefaultExpr!), pt, pName);
+                    continue;
+                }
+                if (!pt.IsValueType || Nullable.GetUnderlyingType(pt) is not null)
+                {
+                    bound[i] = null;
+                    continue;
+                }
+                throw new LynErrors.HttpError($"Missing required parameter '{pName}'", 400);
+            }
+
+            bound[i] = Coerce(raw, pt, pName);
+        }
+
+        try
+        {
+            object? res = method.Invoke(target, bound);
+            if (res is Task task)
+            {
+                task.GetAwaiter().GetResult();
+                var tType = task.GetType();
+                if (tType.IsGenericType)
+                    return tType.GetProperty("Result")?.GetValue(task);
+                return null;
+            }
+            return res;
+        }
+        catch (TargetInvocationException tie) when (tie.InnerException is not null)
+        {
+            throw tie.InnerException;
+        }
+    }
+
+    public static void CheckRateLimit(string key, string remoteAddr, int max, int perSeconds)
+    {
+        string bucketKey = $"{key}:{remoteAddr}";
+        long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        long windowMs = Math.Max(1, perSeconds) * 1000L;
+        var q = RateBuckets.GetOrAdd(bucketKey, _ => new Queue<long>());
+        lock (q)
+        {
+            while (q.Count > 0 && now - q.Peek() >= windowMs) q.Dequeue();
+            if (q.Count >= max)
+                throw new LynErrors.HttpError("Too many requests", 429);
+            q.Enqueue(now);
+        }
+    }
+
+    public static object? Coerce(object? raw, Type targetType, string paramName)
+    {
+        Type? underlying = Nullable.GetUnderlyingType(targetType);
+        Type effective = underlying ?? targetType;
+
+        if (raw is null)
+        {
+            if (!targetType.IsValueType || underlying is not null) return null;
+            throw new LynErrors.HttpError($"Invalid parameter '{paramName}': expected {effective.Name}", 400);
+        }
+
+        if (effective.IsInstanceOfType(raw)) return raw;
+        if (effective == typeof(object)) return raw;
+
+        if (effective == typeof(string))
+        {
+            if (raw is string or bool or int or long or double or float or decimal)
+                return Convert.ToString(raw, CultureInfo.InvariantCulture);
+            throw new LynErrors.HttpError($"Invalid parameter '{paramName}': expected string", 400);
+        }
+
+        if (effective == typeof(int))
+        {
+            if (raw is int i) return i;
+            if (raw is long l && l >= int.MinValue && l <= int.MaxValue) return (int)l;
+            if (raw is double d && d == Math.Truncate(d) && d >= int.MinValue && d <= int.MaxValue) return (int)d;
+            if (raw is string s && int.TryParse(s.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int pi)) return pi;
+            throw new LynErrors.HttpError($"Invalid parameter '{paramName}': expected int", 400);
+        }
+
+        if (effective == typeof(long))
+        {
+            if (raw is int i) return (long)i;
+            if (raw is long l) return l;
+            if (raw is double d && d == Math.Truncate(d)) return (long)d;
+            if (raw is string s && long.TryParse(s.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out long pl)) return pl;
+            throw new LynErrors.HttpError($"Invalid parameter '{paramName}': expected long", 400);
+        }
+
+        if (effective == typeof(double))
+        {
+            if (raw is int or long or float or double or decimal) return Convert.ToDouble(raw, CultureInfo.InvariantCulture);
+            if (raw is string s && double.TryParse(s.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out double pd)) return pd;
+            throw new LynErrors.HttpError($"Invalid parameter '{paramName}': expected double", 400);
+        }
+
+        if (effective == typeof(decimal))
+        {
+            if (raw is int or long or float or double or decimal) return Convert.ToDecimal(raw, CultureInfo.InvariantCulture);
+            if (raw is string s && decimal.TryParse(s.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out decimal pm)) return pm;
+            throw new LynErrors.HttpError($"Invalid parameter '{paramName}': expected decimal", 400);
+        }
+
+        if (effective == typeof(bool))
+        {
+            if (raw is bool b) return b;
+            if (raw is int i) return i != 0;
+            if (raw is long l) return l != 0;
+            if (raw is string s)
+            {
+                string low = s.Trim().ToLowerInvariant();
+                if (low is "true" or "1" or "yes" or "on") return true;
+                if (low is "false" or "0" or "no" or "off") return false;
+            }
+            throw new LynErrors.HttpError($"Invalid parameter '{paramName}': expected bool", 400);
+        }
+
+        if (effective == typeof(Dictionary<string, object?>))
+        {
+            if (raw is Dictionary<string, object?> d) return d;
+            if (raw is string s && s.TrimStart().StartsWith('{')) return Json.LynJson.ParseObject(s);
+            throw new LynErrors.HttpError($"Invalid parameter '{paramName}': expected object", 400);
+        }
+
+        if (effective == typeof(List<object?>))
+        {
+            if (raw is List<object?> list) return list;
+            if (raw is System.Collections.IEnumerable en && raw is not string)
+                return en.Cast<object?>().ToList();
+            if (raw is string s && s.TrimStart().StartsWith('[')) return Json.LynJson.ParseArray(s);
+            throw new LynErrors.HttpError($"Invalid parameter '{paramName}': expected list", 400);
+        }
+
+        if (effective.IsGenericType && effective.GetGenericTypeDefinition() == typeof(List<>))
+        {
+            Type elemType = effective.GetGenericArguments()[0];
+            if (raw is System.Collections.IEnumerable en && raw is not string)
+            {
+                var typedList = (System.Collections.IList)Activator.CreateInstance(effective)!;
+                foreach (object? item in en)
+                    typedList.Add(Coerce(item, elemType, paramName));
+                return typedList;
+            }
+        }
+
+        throw new LynErrors.HttpError($"Invalid parameter '{paramName}': cannot convert to {effective.Name}", 400);
+    }
+
+    public static object? ParseDefaultLiteral(string expr)
+    {
+        string t = expr.Trim();
+        if (t == "null") return null;
+        if (t == "true") return true;
+        if (t == "false") return false;
+        if (t.Length >= 2 && ((t[0] == '"' && t[^1] == '"') || (t[0] == '\'' && t[^1] == '\'')))
+            return t[1..^1];
+        if (int.TryParse(t, NumberStyles.Integer, CultureInfo.InvariantCulture, out int i)) return i;
+        if (long.TryParse(t.TrimEnd('L', 'l'), NumberStyles.Integer, CultureInfo.InvariantCulture, out long l)) return l;
+        if (double.TryParse(t.TrimEnd('d', 'D', 'f', 'F', 'm', 'M'), NumberStyles.Float, CultureInfo.InvariantCulture, out double d)) return d;
+        return null;
+    }
+}

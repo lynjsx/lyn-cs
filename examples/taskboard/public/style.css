@@ -1,0 +1,13 @@
+body { font-family: ui-sans-serif, system-ui, sans-serif; margin: 0; background: #f8fafc; color: #0f172a; }
+header.top { background: #512bd4; color: #fff; padding: 14px 24px; display: flex; justify-content: space-between; align-items: center; }
+header.top a { color: #e9d5ff; text-decoration: none; margin-left: 14px; font-size: 13px; font-weight: 600; }
+main { max-width: 1120px; margin: 28px auto; padding: 0 20px; }
+.board { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; margin-top: 20px; }
+.col { background: #fff; border: 1px solid #e2e8f0; border-radius: 10px; padding: 14px; min-height: 260px; }
+.col h3 { margin: 0 0 12px; font-size: 14px; text-transform: uppercase; letter-spacing: .04em; color: #475569; }
+.card { background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 8px; padding: 10px 12px; margin-bottom: 10px; cursor: grab; display: flex; justify-content: space-between; align-items: center; }
+.bar { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+input { padding: 8px 12px; border: 1px solid #cbd5e1; border-radius: 8px; font-size: 14px; min-width: 240px; }
+button { padding: 8px 14px; border: none; border-radius: 8px; background: #512bd4; color: #fff; font-weight: 600; cursor: pointer; }
+button.danger { background: #dc2626; font-size: 12px; padding: 4px 8px; }
+.err { color: #b91c1c; font-size: 13px; margin-top: 6px; }

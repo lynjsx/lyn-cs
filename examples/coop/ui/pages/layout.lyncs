@@ -1,0 +1,150 @@
+public LynNode Layout(LynNode children) {
+    Page.head("<link rel=\"stylesheet\" href=\"/style.css\" />");
+
+    string theme = context("theme", "light");
+    Dict coopMember = context("coopMember", CoopStore.CurrentMember());
+    int coopPending = context("coopPending", CoopStore.PendingApprovalsCount());
+    string coopToast = context("coopToast", "");
+    int toastZ = state(zIndex("toast"));
+
+    return (
+        <div class={eq(theme, "dark") ? "coop-shell theme-dark" : "coop-shell"}>
+            <aside class="sidebar">
+                <a href="/" class="brand">
+                    <span class="brand-mark" aria-hidden="true">
+                        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                            <path d="M3 21h18" />
+                            <path d="M5 21V9l7-5 7 5v12" />
+                            <path d="M9 21v-6h6v6" />
+                        </svg>
+                    </span>
+                    <div>
+                        <div class="brand-title">BayaniCoop</div>
+                        <div class="brand-sub">Member Portal · Lyn C#</div>
+                    </div>
+                </a>
+
+                <div>
+                    <div class="nav-section-label">Member Services</div>
+                    <nav class="nav-list" aria-label="Member navigation">
+                        <a href="/" class="nav-link">
+                            <span class="nav-label">
+                                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                    <rect x="3" y="3" width="7" height="9" rx="1" /><rect x="14" y="3" width="7" height="5" rx="1" />
+                                    <rect x="14" y="12" width="7" height="9" rx="1" /><rect x="3" y="16" width="7" height="5" rx="1" />
+                                </svg>
+                                <span>Dashboard</span>
+                            </span>
+                        </a>
+                        <a href="/savings" class="nav-link">
+                            <span class="nav-label">
+                                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                    <path d="M19 5c-1.5 0-2.8 1.4-3 2-3.5-1.5-11-.3-11 5 0 1.8 0 3 2 4.5V20h4v-2h3v2h4v-4c1-.5 1.7-1 2-2h2v-4h-2c0-1-.5-1.5-1-2V5Z" />
+                                    <path d="M2 9v1c0 1.1.9 2 2 2h1" />
+                                </svg>
+                                <span>Savings &amp; CBU</span>
+                            </span>
+                        </a>
+                        <a href="/loans" class="nav-link">
+                            <span class="nav-label">
+                                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                    <rect x="2" y="5" width="20" height="14" rx="2" />
+                                    <line x1="2" y1="10" x2="22" y2="10" />
+                                </svg>
+                                <span>Loans &amp; Co-Makers</span>
+                            </span>
+                        </a>
+                    </nav>
+                </div>
+
+                <div>
+                    <div class="nav-section-label">Governance &amp; Access</div>
+                    <nav class="nav-list" aria-label="Operations navigation">
+                        <a href="/approvals" class="nav-link">
+                            <span class="nav-label">
+                                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                    <path d="M9 11l3 3L22 4" />
+                                    <path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11" />
+                                </svg>
+                                <span>Approvals Queue</span>
+                            </span>
+                            {coopPending > 0 ? <span class="nav-pill">{coopPending}</span> : null}
+                        </a>
+                        <a href="/login" class="nav-link">
+                            <span class="nav-label">
+                                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                    <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />
+                                    <circle cx="9" cy="7" r="4" />
+                                    <path d="M22 21v-2a4 4 0 0 0-3-3.87" /><path d="M16 3.13a4 4 0 0 1 0 7.75" />
+                                </svg>
+                                <span>Switch Persona</span>
+                            </span>
+                        </a>
+                        <a href="/_lyn/studio" class="nav-link"><span class="nav-label"><span>Lyn Studio ↗</span></span></a>
+                        <a href="/_lyn/admin" class="nav-link"><span class="nav-label"><span>Admin Console ↗</span></span></a>
+                    </nav>
+                </div>
+
+                <div class="sidebar-footer">
+                    <button
+                        type="button"
+                        class="sidebar-btn"
+                        onClick={() => { theme = eq(theme, "dark") ? "light" : "dark"; }}
+                    >
+                        {eq(theme, "dark") ? (
+                            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                <circle cx="12" cy="12" r="4" />
+                                <path d="M12 2v2" /><path d="M12 20v2" />
+                                <path d="m4.93 4.93 1.41 1.41" /><path d="m17.66 17.66 1.41 1.41" />
+                                <path d="M2 12h2" /><path d="M20 12h2" />
+                                <path d="m6.34 17.66-1.41 1.41" /><path d="m19.07 4.93-1.41 1.41" />
+                            </svg>
+                        ) : (
+                            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
+                            </svg>
+                        )}
+                        <span>{eq(theme, "dark") ? "Light Surface" : "Dark Surface"}</span>
+                    </button>
+
+                    <div class="user-chip">
+                        <div class="user-chip-top">
+                            <span class="user-avatar">{get(coopMember, "initials")}</span>
+                            <div>
+                                <div class="user-chip-name">{get(coopMember, "name")}</div>
+                                <div class="user-chip-role">{get(coopMember, "code")} · {get(coopMember, "roleTitle")}</div>
+                            </div>
+                        </div>
+                        <a href="/login" class="sidebar-btn" style="margin-top:8px">Switch Demo Member</a>
+                    </div>
+                </div>
+            </aside>
+
+            <div class="main-col">
+                <header class="topbar">
+                    <div class="topbar-id">
+                        <span class="topbar-greet">Active Member: <strong>{get(coopMember, "name")}</strong></span>
+                        <span class={truthy(get(coopMember, "isOfficer")) ? "badge badge-primary" : "badge"}>
+                            {get(coopMember, "roleTitle")}
+                        </span>
+                    </div>
+                    <div class="topbar-actions">
+                        <span class="badge badge-primary">CBU: {get(coopMember, "shareCapitalFmt")}</span>
+                        <span class="badge badge-success">Savings: {get(coopMember, "savingsFmt")}</span>
+                        <span class="badge">Loans: {get(coopMember, "activeLoanBalanceFmt")}</span>
+                    </div>
+                </header>
+                <main class="content">{children}</main>
+            </div>
+
+            {truthy(coopToast) ? (
+                <div class="toast" style={$"z-index:{toastZ}"}>
+                    <span>{coopToast}</span>
+                    <button type="button" class="toast-close" aria-label="Dismiss" onClick={() => { coopToast = ""; }}>
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M18 6 6 18" /><path d="m6 6 12 12" /></svg>
+                    </button>
+                </div>
+            ) : null}
+        </div>
+    );
+}

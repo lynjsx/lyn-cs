@@ -1,0 +1,32 @@
+/// <summary>Cooperative member dashboard snapshot.</summary>
+[Route("/api/dashboard")]
+public Dict apiCoopDashboard() => CoopStore.ApiDashboard();
+
+/// <summary>Pending loan and CBU approval queue.</summary>
+[Route("/api/approvals")]
+[Admin(Group = "Treasury", Type = AdminType.Stats, Title = "Treasury KPIs", Order = 1)]
+public Dict apiCoopApprovals() {
+    var members = CoopStore.Personas();
+    int pending = CoopStore.PendingApprovalsCount();
+    return dict(
+        "pendingCount", pending,
+        "pendingLoans", CoopStore.PendingLoans(),
+        "pendingRequests", CoopStore.PendingRequests(),
+        "cards", list(
+            dict("label", "Members", "value", members.Count),
+            dict("label", "Pending Approvals", "value", pending, "tone", pending > 0 ? "warn" : "ok"),
+            dict("label", "Active Member", "value", CoopStore.CurrentMember()["name"])
+        )
+    );
+}
+
+/// <summary>All cooperative member accounts &amp; balances.</summary>
+[Route("/api/personas")]
+[Admin(Group = "Treasury", Type = AdminType.Table, Title = "Member Accounts", Order = 2,
+       Columns = new[] { "code", "name", "roleTitle", "shareCapitalFmt", "savingsFmt", "activeLoanBalanceFmt" })]
+public List<Dict> apiCoopPersonas() => CoopStore.Personas();
+
+/// <summary>Officer decision audit trail.</summary>
+[Admin(Group = "Treasury", Type = AdminType.Table, Title = "Audit History", Order = 3,
+       Columns = new[] { "itemRef", "title", "decision", "reviewer", "remarks" })]
+public List<Dict> adminCoopHistory() => CoopStore.ReviewedHistory();

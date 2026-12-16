@@ -1,0 +1,271 @@
+using System.Text;
+using Lyn.Json;
+
+namespace Lyn.Http;
+
+/// <summary>
+/// Framework-agnostic HTTP request supporting query params, headers, cookies, JSON, URL-encoded forms, and RFC 7578 multipart uploads.
+/// </summary>
+public sealed class LynRequest
+{
+    public string Method { get; }
+    public string Path { get; }
+    public string QueryString { get; }
+    public Dictionary<string, string> Headers { get; }
+    public byte[] RawBytes { get; }
+    public string RemoteAddr { get; set; }
+    public Dictionary<string, string> RouteParams { get; set; } = new(StringComparer.Ordinal);
+    public object? User { get; set; }
+    public bool? ServiceVerified { get; set; }
+
+    private Dictionary<string, string>? _query;
+    private Dictionary<string, string>? _cookies;
+    private Dictionary<string, object?>? _jsonMap;
+    private Dictionary<string, string>? _formFields;
+    private Dictionary<string, UploadedFile>? _files;
+    private bool _multipartParsed;
+
+    public LynRequest(
+        string method,
+        string path,
+        string? queryString = null,
+        Dictionary<string, string>? headers = null,
+        byte[]? rawBytes = null,
+        string remoteAddr = "127.0.0.1",
+        object? user = null)
+    {
+        Method = (method ?? "GET").Trim().ToUpperInvariant();
+        string rawPath = path ?? "/";
+        int qIdx = rawPath.IndexOf('?');
+        if (qIdx >= 0)
+        {
+            Path = rawPath[..qIdx];
+            QueryString = queryString ?? rawPath[(qIdx + 1)..];
+        }
+        else
+        {
+            Path = rawPath;
+            QueryString = queryString ?? "";
+        }
+        if (Path.Length == 0) Path = "/";
+
+        Headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (headers is not null)
+        {
+            foreach (var kv in headers) Headers[kv.Key] = kv.Value;
+        }
+        RawBytes = rawBytes ?? Array.Empty<byte>();
+        RemoteAddr = string.IsNullOrWhiteSpace(remoteAddr) ? "127.0.0.1" : remoteAddr;
+        User = user;
+    }
+
+    public string RawBody() => Encoding.UTF8.GetString(RawBytes);
+
+    public string? Header(string name) => Headers.TryGetValue(name, out string? v) ? v : null;
+
+    public Dictionary<string, string> Query()
+    {
+        if (_query is not null) return _query;
+        _query = ParseUrlEncoded(QueryString);
+        return _query;
+    }
+
+    public string? Query(string name) => Query().TryGetValue(name, out string? v) ? v : null;
+
+    public Dictionary<string, string> Cookies()
+    {
+        if (_cookies is not null) return _cookies;
+        _cookies = new Dictionary<string, string>(StringComparer.Ordinal);
+        string? hdr = Header("cookie");
+        if (!string.IsNullOrEmpty(hdr))
+        {
+            foreach (string part in hdr.Split(';'))
+            {
+                int eq = part.IndexOf('=');
+                if (eq > 0)
+                    _cookies[part[..eq].Trim()] = part[(eq + 1)..].Trim();
+            }
+        }
+        return _cookies;
+    }
+
+    public string? Cookie(string name) => Cookies().TryGetValue(name, out string? v) ? v : null;
+
+    public Dictionary<string, object?> JsonMap()
+    {
+        if (_jsonMap is not null) return _jsonMap;
+        string body = RawBody().Trim();
+        if (body.Length == 0 || !body.StartsWith('{'))
+        {
+            _jsonMap = new Dictionary<string, object?>(StringComparer.Ordinal);
+            return _jsonMap;
+        }
+        try { _jsonMap = LynJson.ParseObject(body); }
+        catch { _jsonMap = new Dictionary<string, object?>(StringComparer.Ordinal); }
+        return _jsonMap;
+    }
+
+    public Dictionary<string, string> Form()
+    {
+        EnsureFormAndMultipart();
+        return _formFields!;
+    }
+
+    public Dictionary<string, UploadedFile> Files
+    {
+        get
+        {
+            EnsureFormAndMultipart();
+            return _files!;
+        }
+    }
+
+    public UploadedFile? File(string name) => Files.TryGetValue(name, out var f) ? f : null;
+
+    private void EnsureFormAndMultipart()
+    {
+        if (_multipartParsed) return;
+        _multipartParsed = true;
+        _formFields = new Dictionary<string, string>(StringComparer.Ordinal);
+        _files = new Dictionary<string, UploadedFile>(StringComparer.Ordinal);
+
+        string ct = Header("content-type") ?? "";
+        if (ct.Contains("application/x-www-form-urlencoded", StringComparison.OrdinalIgnoreCase))
+        {
+            _formFields = ParseUrlEncoded(RawBody());
+            return;
+        }
+
+        if (ct.Contains("multipart/form-data", StringComparison.OrdinalIgnoreCase))
+        {
+            string? boundary = ExtractBoundary(ct);
+            if (!string.IsNullOrEmpty(boundary))
+                ParseMultipart(RawBytes, boundary, _formFields, _files);
+        }
+    }
+
+    private static Dictionary<string, string> ParseUrlEncoded(string raw)
+    {
+        var map = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (string.IsNullOrEmpty(raw)) return map;
+        foreach (string pair in raw.Split('&', StringSplitOptions.RemoveEmptyEntries))
+        {
+            int eq = pair.IndexOf('=');
+            if (eq >= 0)
+            {
+                string k = Uri.UnescapeDataString(pair[..eq].Replace('+', ' '));
+                string v = Uri.UnescapeDataString(pair[(eq + 1)..].Replace('+', ' '));
+                map[k] = v;
+            }
+            else
+            {
+                map[Uri.UnescapeDataString(pair.Replace('+', ' '))] = "";
+            }
+        }
+        return map;
+    }
+
+    private static string? ExtractBoundary(string contentType)
+    {
+        foreach (string part in contentType.Split(';'))
+        {
+            string t = part.Trim();
+            if (t.StartsWith("boundary=", StringComparison.OrdinalIgnoreCase))
+                return t[9..].Trim().Trim('"');
+        }
+        return null;
+    }
+
+    private static void ParseMultipart(
+        byte[] body, string boundary,
+        Dictionary<string, string> fields,
+        Dictionary<string, UploadedFile> files)
+    {
+        byte[] sep = Encoding.ASCII.GetBytes("--" + boundary);
+        byte[] crlfCrlf = { 13, 10, 13, 10 };
+        int pos = IndexOfBytes(body, sep, 0);
+        if (pos < 0) return;
+
+        while (pos >= 0)
+        {
+            pos += sep.Length;
+            if (pos + 2 <= body.Length && body[pos] == '-' && body[pos + 1] == '-') break;
+            if (pos + 2 <= body.Length && body[pos] == 13 && body[pos + 1] == 10) pos += 2;
+            else if (pos < body.Length && body[pos] == 10) pos += 1;
+
+            int next = IndexOfBytes(body, sep, pos);
+            if (next < 0) break;
+
+            int partEnd = next;
+            if (partEnd >= 2 && body[partEnd - 2] == 13 && body[partEnd - 1] == 10) partEnd -= 2;
+            else if (partEnd >= 1 && body[partEnd - 1] == 10) partEnd -= 1;
+
+            int hdrEnd = IndexOfBytes(body, crlfCrlf, pos);
+            if (hdrEnd >= 0 && hdrEnd < partEnd)
+            {
+                string hdrText = Encoding.UTF8.GetString(body, pos, hdrEnd - pos);
+                int dataStart = hdrEnd + 4;
+                int dataLen = Math.Max(0, partEnd - dataStart);
+
+                string? fieldName = null;
+                string? fileName = null;
+                string partCt = "application/octet-stream";
+
+                foreach (string line in hdrText.Split("\r\n"))
+                {
+                    int colon = line.IndexOf(':');
+                    if (colon <= 0) continue;
+                    string hName = line[..colon].Trim();
+                    string hVal = line[(colon + 1)..].Trim();
+                    if (hName.Equals("Content-Disposition", StringComparison.OrdinalIgnoreCase))
+                    {
+                        fieldName = ExtractDispParam(hVal, "name");
+                        fileName = ExtractDispParam(hVal, "filename");
+                    }
+                    else if (hName.Equals("Content-Type", StringComparison.OrdinalIgnoreCase))
+                    {
+                        partCt = hVal;
+                    }
+                }
+
+                if (!string.IsNullOrEmpty(fieldName))
+                {
+                    byte[] data = new byte[dataLen];
+                    Buffer.BlockCopy(body, dataStart, data, 0, dataLen);
+                    if (fileName is not null)
+                        files[fieldName] = new UploadedFile(fieldName, fileName, partCt, data);
+                    else
+                        fields[fieldName] = Encoding.UTF8.GetString(data);
+                }
+            }
+            pos = next;
+        }
+    }
+
+    private static string? ExtractDispParam(string headerVal, string paramName)
+    {
+        string needle = paramName + "=";
+        foreach (string seg in headerVal.Split(';'))
+        {
+            string t = seg.Trim();
+            if (t.StartsWith(needle, StringComparison.OrdinalIgnoreCase))
+                return t[needle.Length..].Trim().Trim('"');
+        }
+        return null;
+    }
+
+    private static int IndexOfBytes(byte[] haystack, byte[] needle, int start)
+    {
+        int limit = haystack.Length - needle.Length;
+        for (int i = start; i <= limit; i++)
+        {
+            bool ok = true;
+            for (int j = 0; j < needle.Length; j++)
+            {
+                if (haystack[i + j] != needle[j]) { ok = false; break; }
+            }
+            if (ok) return i;
+        }
+        return -1;
+    }
+}

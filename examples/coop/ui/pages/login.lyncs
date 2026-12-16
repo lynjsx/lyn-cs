@@ -1,0 +1,71 @@
+public Dict coopLoginPersona(string memberId) {
+    var next = CoopStore.SwitchPersona(memberId);
+    liveNotify("coop_state", dict("action", "login", "memberId", memberId));
+    return next;
+}
+
+public LynNode LoginPage() {
+    Dict coopMember = context("coopMember", CoopStore.CurrentMember());
+    string coopToast = context("coopToast", "");
+    List<Dict> personas = state(CoopStore.Personas());
+    bool busy = state(false);
+
+    Page.title("Switch Persona — BayaniCoop");
+
+    return (
+        <div class="page-stack">
+            <header class="page-head">
+                <div>
+                    <div class="eyebrow">One-Click Demo Access</div>
+                    <h1>Switch BayaniCoop Persona</h1>
+                    <p class="muted">
+                        BayaniCoop starts active as Elena Cruz (Board Chair). Choose any persona below to enter the dashboard immediately with that member's accounts and permissions.
+                    </p>
+                </div>
+                <a href="/" class="btn">Back to Dashboard</a>
+            </header>
+
+            <div class="persona-grid">
+                {map(personas, mem => (
+                    <article key={get(mem, "id")} class={eq(get(mem, "id"), get(coopMember, "id")) ? "persona-card current" : "persona-card"}>
+                        <div class="row-between">
+                            <div class="row-gap">
+                                <span class="persona-avatar-lg">{get(mem, "initials")}</span>
+                                <div>
+                                    <h2>{get(mem, "name")}</h2>
+                                    <div class="small muted">{get(mem, "code")} · {get(mem, "email")}</div>
+                                </div>
+                            </div>
+                            <span class={truthy(get(mem, "isOfficer")) ? "badge badge-primary" : "badge"}>
+                                {get(mem, "roleTitle")}
+                            </span>
+                        </div>
+
+                        <p class="small muted">{get(mem, "bio")}</p>
+
+                        <div class="persona-balances">
+                            <div><span class="small muted">Share Capital (CBU)</span><strong class="mono">{get(mem, "shareCapitalFmt")}</strong></div>
+                            <div><span class="small muted">Savings Balance</span><strong class="mono">{get(mem, "savingsFmt")}</strong></div>
+                            <div><span class="small muted">Active Loans</span><strong class="mono">{get(mem, "activeLoanBalanceFmt")}</strong></div>
+                        </div>
+
+                        <button
+                            type="button"
+                            class={eq(get(mem, "id"), get(coopMember, "id")) ? "btn btn-block" : "btn btn-primary btn-block"}
+                            disabled={busy}
+                            onClick={() => {
+                                busy = true;
+                                coopMember = coopLoginPersona(str(get(mem, "id")));
+                                coopToast = $"Signed in as {str(get(mem, "name"))} ({str(get(mem, "roleTitle"))}).";
+                                busy = false;
+                                navigate("/");
+                            }}
+                        >
+                            {eq(get(mem, "id"), get(coopMember, "id")) ? $"Continue as {get(mem, "name")}" : $"Sign In as {get(mem, "name")}"}
+                        </button>
+                    </article>
+                ))}
+            </div>
+        </div>
+    );
+}

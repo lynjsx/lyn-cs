@@ -1,0 +1,134 @@
+private static readonly List<Dict> _tasks = new() {
+    new Dict { ["id"] = 1, ["title"] = "Design .lyncs compiler", ["col"] = "done" },
+    new Dict { ["id"] = 2, ["title"] = "Wire live() realtime updates", ["col"] = "doing" },
+    new Dict { ["id"] = 3, ["title"] = "Ship Admin Console & RBAC", ["col"] = "todo" }
+};
+private static int _nextId = 4;
+
+public List<Dict> listTasks() {
+    lock (_tasks) {
+        return _tasks.Select(t => new Dict(t)).ToList();
+    }
+}
+
+public Dict createTask(string title) {
+    validate(dict("title", title), stringMap("title", "required|min:2|max:120"));
+    Dict item;
+    lock (_tasks) {
+        item = dict("id", _nextId++, "title", trim(title), "col", "todo");
+        _tasks.Add(item);
+    }
+    liveNotify("tasks", dict("action", "create", "id", get(item, "id")));
+    return item;
+}
+
+public List<Dict> moveTask(int id, string col) {
+    validate(dict("col", col), stringMap("col", "required|in:todo,doing,done"));
+    lock (_tasks) {
+        foreach (var t in _tasks) {
+            if (eq(get(t, "id"), id)) t["col"] = col;
+        }
+    }
+    liveNotify("tasks", dict("action", "move", "id", id, "col", col));
+    return listTasks();
+}
+
+[Permission("tasks.delete", Label = "Delete Tasks", Group = "Tasks")]
+public List<Dict> deleteTask(int id) {
+    lock (_tasks) {
+        _tasks.RemoveAll(t => eq(get(t, "id"), id));
+    }
+    liveNotify("tasks", dict("action", "delete", "id", id));
+    return listTasks();
+}
+
+/// <summary>Overview statistics for the TaskBoard Admin Console.</summary>
+[Admin(Group = "Tasks", Type = AdminType.Stats, Title = "Board KPIs", Order = 10)]
+public Dict adminTaskStats() {
+    var all = listTasks();
+    return dict(
+        "Total Tasks", size(all),
+        "To Do", count(all, t => eq(get(t, "col"), "todo")),
+        "In Progress", count(all, t => eq(get(t, "col"), "doing")),
+        "Done", count(all, t => eq(get(t, "col"), "done"))
+    );
+}
+
+/// <summary>Browse all tasks in the Admin Console table.</summary>
+[Admin(Group = "Tasks", Type = AdminType.Table, Title = "All Tasks", Columns = new[] { "id", "title", "col" }, Order = 20)]
+public List<Dict> adminListTasks() => listTasks();
+
+public LynNode TaskBoard() {
+    var tasks = live("tasks", listTasks());
+    string draft = state("");
+    string errorMsg = state("");
+    string draggingId = state("");
+    var upload = call("/api/upload", dict("method", "POST", "lazy", true));
+    int total = size(tasks);
+    Page.title($"TaskBoard ({total})");
+
+    return (
+        <section>
+            <h1>Sprint TaskBoard ({total} tasks)</h1>
+            <div class="bar">
+                <input
+                    value={draft}
+                    placeholder="New task title..."
+                    onInput={e => { draft = e.target.value; errorMsg = ""; }}
+                />
+                <button onClick={() => {
+                    try {
+                        createTask(draft);
+                        draft = "";
+                        tasks = listTasks();
+                    } catch (Exception err) {
+                        var fe = fieldErrors(err);
+                        errorMsg = truthy(get(fe, "title")) ? str(get(fe, "title")) : err.Message;
+                    }
+                }}>Add Task</button>
+                <span style="font-size:12px;color:#64748b">Upload progress: {upload.progress}%</span>
+            </div>
+            {truthy(errorMsg) ? <p class="err">{errorMsg}</p> : null}
+
+            <div class="board">
+                {map(list("todo", "doing", "done"), col => (
+                    <div
+                        key={col}
+                        class="col"
+                        data-col={col}
+                        onDragOver={e => { e.preventDefault(); }}
+                        onDrop={e => {
+                            e.preventDefault();
+                            var droppedId = e.dataTransfer ? e.dataTransfer.getData("text/plain") : draggingId;
+                            if (truthy(droppedId)) {
+                                tasks = moveTask(toInt(droppedId), str(col));
+                                draggingId = "";
+                            }
+                        }}
+                    >
+                        <h3>{upper(col)} ({count(tasks, t => eq(get(t, "col"), col))})</h3>
+                        {map(filter(tasks, t => eq(get(t, "col"), col)), task => (
+                            <div
+                                key={get(task, "id")}
+                                class="card"
+                                draggable="true"
+                                data-task-id={get(task, "id")}
+                                onDragStart={e => {
+                                    draggingId = str(get(task, "id"));
+                                    if (e.dataTransfer) e.dataTransfer.setData("text/plain", str(get(task, "id")));
+                                }}
+                            >
+                                <span>{get(task, "title")}</span>
+                                <button
+                                    permission="tasks.delete"
+                                    class="danger"
+                                    onClick={() => { tasks = deleteTask(toInt(get(task, "id"))); }}
+                                >Delete</button>
+                            </div>
+                        ))}
+                    </div>
+                ))}
+            </div>
+        </section>
+    );
+}

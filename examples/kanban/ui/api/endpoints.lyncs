@@ -1,0 +1,106 @@
+/// <summary>Live SprintFlow project KPIs and board summary.</summary>
+[Route("/api/projects/metrics")]
+[Admin(Group = "Dashboard", Type = AdminType.Stats, Title = "Project KPIs",
+       Description = "Live open tasks, story point completion, and WIP / overdue alerts", Order = 1)]
+[AdminField("project", Type = "select", Label = "Project", Options = new[] { "SFL", "API", "MOB" })]
+public Dict apiKanbanMetrics(string project = "SFL") {
+    var m = KanbanStore.ProjectMetrics(project);
+    return dict(
+        "project", m["project"],
+        "openTasks", m["openTasks"],
+        "doneTasks", m["doneTasks"],
+        "totalTasks", m["totalTasks"],
+        "completionPct", m["completionPct"],
+        "donePoints", m["donePoints"],
+        "totalPoints", m["totalPoints"],
+        "unassignedTasks", m["unassignedTasks"],
+        "wipAlerts", m["wipAlerts"],
+        "overdueTasks", m["overdueTasks"],
+        "cards", list(
+            dict("label", "Open Tasks", "value", m["openTasks"]),
+            dict("label", "Sprint Completion", "value", $"{m["completionPct"]}%", "tone", "ok"),
+            dict("label", "Unassigned", "value", m["unassignedTasks"], "tone", "warn"),
+            dict("label", "WIP / Overdue Alerts", "value", m["totalAlerts"], "tone", "err")
+        )
+    );
+}
+
+/// <summary>Tasks distribution across Kanban board columns.</summary>
+[Admin(Group = "Dashboard", Type = AdminType.Chart, Title = "Tasks by Column",
+       Description = "Visual distribution of cards across board columns", Order = 2)]
+[AdminField("project", Type = "select", Label = "Project", Options = new[] { "SFL", "API", "MOB" })]
+public List<Dict> adminColumnChart(string project = "SFL") => KanbanStore.AdminColumnChart(project);
+
+/// <summary>Browse and filter SprintFlow workspace members.</summary>
+[Route("/api/admin/users")]
+[Admin(Group = "Users & Team", Type = AdminType.Table, Title = "Workspace Members",
+       Description = "Browse and filter all registered SprintFlow accounts", Order = 1,
+       Columns = new[] { "id", "name", "email", "role", "title", "capacity" })]
+[AdminField("role", Type = "select", Label = "Role", Options = new[] { "", "admin", "lead", "member" })]
+[AdminField("search", Type = "text", Label = "Search", Placeholder = "Name or email...")]
+public List<Dict> adminListUsers(string role = "", string search = "") => KanbanStore.AdminListUsers(role, search);
+
+/// <summary>Provision a new SprintFlow workspace member.</summary>
+[Admin(Group = "Users & Team", Type = AdminType.Form, Title = "Create Member",
+       Description = "Provision a new SprintFlow workspace member", Order = 2, SubmitLabel = "Create Member")]
+[AdminField("name", Type = "text", Label = "Full Name", Placeholder = "Ada Lovelace")]
+[AdminField("email", Type = "email", Label = "Email", Placeholder = "ada@sprintflow.io")]
+[AdminField("role", Type = "select", Label = "Role", Options = new[] { "member", "lead", "admin" })]
+[AdminField("title", Type = "text", Label = "Job Title", Placeholder = "Staff Engineer")]
+public Dict adminCreateMember(string name, string email, string role = "member", string title = "Engineer") =>
+    KanbanStore.AdminCreateMember(name, email, role, title);
+
+/// <summary>Searchable cross-column task directory.</summary>
+[Route("/api/tasks")]
+[Admin(Group = "Tasks & Audit", Type = AdminType.Table, Title = "Tasks Directory",
+       Description = "Searchable cross-column task inventory", Order = 1,
+       Columns = new[] { "code", "title", "column", "priority", "story_points", "due_date" })]
+[AdminField("project", Type = "select", Label = "Project", Options = new[] { "SFL", "API", "MOB" })]
+[AdminField("priority", Type = "select", Label = "Priority", Options = new[] { "", "urgent", "high", "medium", "low" })]
+public List<Dict> apiKanbanTasks(string project = "SFL", string priority = "") =>
+    KanbanStore.AdminListTasks(project, priority);
+
+/// <summary>Chronological stream of board, queue, and admin activity.</summary>
+[Route("/api/admin/audit")]
+[Admin(Group = "Tasks & Audit", Type = AdminType.Log, Title = "Workspace Audit Log",
+       Description = "Chronological stream of board, queue, and admin activity", Order = 2)]
+[AdminField("limit", Type = "number", Label = "Max Entries", Min = "5", Max = "100")]
+public List<Dict> adminActivityLog(int limit = 30) => KanbanStore.AdminActivityLog(limit);
+
+/// <summary>Workspace runtime and database summary.</summary>
+[Admin(Group = "Operations", Type = AdminType.Detail, Title = "Workspace Diagnostics",
+       Description = "Runtime environment, projects, sprints, tasks, and completed jobs", Order = 1)]
+public Dict adminWorkspaceInfo() => KanbanStore.AdminWorkspaceInfo();
+
+/// <summary>Scan all projects for overdue tasks and WIP breaches.</summary>
+[Route("/api/admin/ops/overdue-audit", "POST")]
+[Admin(Group = "Operations", Type = AdminType.Action, Title = "Run Overdue & WIP Audit",
+       Description = "Scan all projects for overdue tasks and write an audit log entry", Order = 2,
+       SubmitLabel = "Run Audit Now")]
+public Dict adminRunOverdueAudit() => KanbanStore.RunScheduledTasks();
+
+/// <summary>Full Kanban board payload JSON.</summary>
+[Route("/api/kanban")]
+public Dict apiKanbanBoard(string project = "SFL") => KanbanStore.LoadBoard(project);
+
+/// <summary>Download a task attachment by ID.</summary>
+[Route("/api/attachments/{attId}")]
+public LynResponse apiDownloadAttachment(int attId) {
+    var att = KanbanStore.FindAttachment(attId);
+    if (att == null) return LynResponse.Json(dict("error", "Attachment not found"), 404);
+    var res = LynResponse.Bytes(att.Bytes, att.ContentType);
+    res.Headers["Content-Disposition"] = $"attachment; filename=\"{att.FileName}\"";
+    return res;
+}
+
+/// <summary>Download an exported project CSV report.</summary>
+[Route("/api/exports/{jobId}/download")]
+public LynResponse apiDownloadExport(int jobId) {
+    var job = KanbanStore.FindJob(jobId);
+    if (job == null || string.IsNullOrEmpty(job.CsvContent))
+        return LynResponse.Json(dict("error", "CSV export not found"), 404);
+    var res = LynResponse.Text(job.CsvContent, 200);
+    res.Headers["Content-Type"] = "text/csv; charset=utf-8";
+    res.Headers["Content-Disposition"] = $"attachment; filename=\"{job.CsvFileName ?? "export.csv"}\"";
+    return res;
+}

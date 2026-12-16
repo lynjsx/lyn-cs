@@ -1,0 +1,189 @@
+public Dict coopRecordSavingsTx(string account, string txType, double amount, string note) {
+    var updated = CoopStore.RecordSavingsTx(account, txType, amount, note);
+    liveNotify("coop_state", dict("action", "savings_tx", "account", account, "type", txType));
+    return updated;
+}
+
+public List<Dict> coopSavingsLedger() => CoopStore.MemberLedger();
+
+public LynNode SavingsPage() {
+    Dict coopMember = context("coopMember", CoopStore.CurrentMember());
+    string coopToast = context("coopToast", "");
+
+    List<Dict> ledger = state(CoopStore.MemberLedger());
+    string txType = state("deposit");
+    string account = state("savings");
+    string amountStr = state("2500");
+    string note = state("");
+    string formErr = state("");
+    string formOk = state("");
+    bool busy = state(false);
+
+    Page.title("Savings & CBU — BayaniCoop");
+
+    return (
+        <div class="page-stack">
+            <header class="page-head">
+                <div>
+                    <div class="eyebrow">Member Treasury Accounts</div>
+                    <h1>Savings &amp; Share Capital (CBU)</h1>
+                    <p class="muted">Post real-time deposits or withdrawals for {get(coopMember, "name")} and watch balances &amp; ledger update instantly</p>
+                </div>
+            </header>
+
+            <section class="grid grid-3">
+                <div class="stat-card">
+                    <span class="stat-label">Regular Savings</span>
+                    <span class="stat-value text-primary">{get(coopMember, "savingsFmt")}</span>
+                    <span class="stat-note">Available for deposit &amp; withdrawal</span>
+                </div>
+                <div class="stat-card">
+                    <span class="stat-label">Share Capital (CBU)</span>
+                    <span class="stat-value">{get(coopMember, "shareCapitalFmt")}</span>
+                    <span class="stat-note">Earns annual cooperative dividend</span>
+                </div>
+                <div class="stat-card">
+                    <span class="stat-label">Estimated Annual Dividend</span>
+                    <span class="stat-value text-accent">{get(coopMember, "estimatedDividendFmt")}</span>
+                    <span class="stat-note">Calculated at {get(coopMember, "dividendRateLabel")} on CBU</span>
+                </div>
+            </section>
+
+            <div class="grid grid-2">
+                <section class="card">
+                    <div class="card-header">
+                        <div>
+                            <h2 class="card-title">Deposit / Withdrawal Form</h2>
+                            <div class="card-sub">Server-validated transaction posting directly to your member ledger</div>
+                        </div>
+                    </div>
+
+                    <form
+                        class="stack"
+                        onSubmit={e => {
+                            e.preventDefault();
+                            formErr = "";
+                            formOk = "";
+                            busy = true;
+                            try {
+                                coopMember = coopRecordSavingsTx(account, txType, num(amountStr), note);
+                                ledger = coopSavingsLedger();
+                                formOk = eq(txType, "withdrawal") ? "Withdrawal posted and savings balance updated." : "Deposit credited and ledger updated.";
+                                coopToast = formOk;
+                                note = "";
+                            } catch (Exception err) {
+                                formErr = err.Message;
+                            }
+                            busy = false;
+                        }}
+                    >
+                        <div class="seg-toggle">
+                            <button
+                                type="button"
+                                class={eq(txType, "deposit") ? "seg-opt active" : "seg-opt"}
+                                onClick={() => { txType = "deposit"; formErr = ""; }}
+                            >Deposit Funds</button>
+                            <button
+                                type="button"
+                                class={eq(txType, "withdrawal") ? "seg-opt active" : "seg-opt"}
+                                onClick={() => { txType = "withdrawal"; account = "savings"; formErr = ""; }}
+                            >Withdraw Savings</button>
+                        </div>
+
+                        <label class="field">
+                            <span>Destination / Source Account</span>
+                            <select value={account} onChange={e => { account = e.target.value; }}>
+                                <option value="savings">Regular Savings (Withdrawable)</option>
+                                <option value="cbu">Share Capital / CBU (Deposit Only)</option>
+                            </select>
+                        </label>
+
+                        <label class="field">
+                            <span>Amount (PHP)</span>
+                            <input
+                                type="number"
+                                min="100"
+                                step="100"
+                                value={amountStr}
+                                onInput={e => { amountStr = e.target.value; }}
+                                required
+                            />
+                        </label>
+
+                        <div class="quick-chips">
+                            {map(list("500", "1000", "2500", "5000", "10000"), amt => (
+                                <button
+                                    key={amt}
+                                    type="button"
+                                    class={eq(amountStr, amt) ? "chip active" : "chip"}
+                                    onClick={() => { amountStr = str(amt); }}
+                                >₱{amt}</button>
+                            ))}
+                        </div>
+
+                        <label class="field">
+                            <span>Reference / Memo (Optional)</span>
+                            <input
+                                type="text"
+                                value={note}
+                                placeholder="e.g. Monthly payroll transfer or emergency withdrawal"
+                                onInput={e => { note = e.target.value; }}
+                            />
+                        </label>
+
+                        {truthy(formErr) ? <div class="alert alert-danger">{formErr}</div> : null}
+                        {truthy(formOk) ? <div class="alert alert-success">{formOk}</div> : null}
+
+                        <button type="submit" class="btn btn-primary" disabled={busy}>
+                            {busy ? "Posting Transaction..." : (eq(txType, "withdrawal") ? "Confirm Withdrawal" : "Post Deposit")}
+                        </button>
+                    </form>
+                </section>
+
+                <section class="card">
+                    <div class="card-header">
+                        <div>
+                            <h2 class="card-title">Live Transaction Ledger ({size(ledger)})</h2>
+                            <div class="card-sub">Full chronological posting history for {get(coopMember, "name")}</div>
+                        </div>
+                    </div>
+
+                    {size(ledger) == 0 ? (
+                        <div class="empty-state">No transactions posted yet.</div>
+                    ) : (
+                        <div class="table-wrap">
+                            <table>
+                                <thead>
+                                    <tr>
+                                        <th>Ref &amp; Date</th>
+                                        <th>Account &amp; Memo</th>
+                                        <th class="num">Amount</th>
+                                        <th class="num">Balance After</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    {map(ledger, tx => (
+                                        <tr key={get(tx, "id")}>
+                                            <td class="mono small">
+                                                <div>{get(tx, "id")}</div>
+                                                <div class="muted">{get(tx, "date")}</div>
+                                            </td>
+                                            <td>
+                                                <div><strong>{get(tx, "account")}</strong></div>
+                                                <div class="small muted">{get(tx, "note")}</div>
+                                            </td>
+                                            <td class={truthy(get(tx, "isCredit")) ? "num text-success mono" : "num text-danger mono"}>
+                                                {get(tx, "amountFmt")}
+                                            </td>
+                                            <td class="num mono">{get(tx, "balanceAfterFmt")}</td>
+                                        </tr>
+                                    ))}
+                                </tbody>
+                            </table>
+                        </div>
+                    )}
+                </section>
+            </div>
+        </div>
+    );
+}

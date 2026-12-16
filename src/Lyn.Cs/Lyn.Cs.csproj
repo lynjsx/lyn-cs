@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <RootNamespace>Lyn</RootNamespace>
+    <AssemblyName>Lyn.Cs</AssemblyName>
+    <PackageId>Lyn.Cs</PackageId>
+    <Version>0.1.0</Version>
+    <Authors>LynJSX Contributors</Authors>
+    <Description>Zero-dependency full-stack JSX-in-C# (.lyncs) reactive web framework for .NET with SSR, zero-JS static components, direct server RPCs, live() realtime subscriptions, Admin Console, Granular RBAC, Lyn Studio, and LSP 3.17.</Description>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <RepositoryUrl>https://github.com/lynjsx/lyn-cs</RepositoryUrl>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="..\..\runtime\dist\*.*" LogicalName="Lyn.Runtime.Dist.%(Filename)%(Extension)" />
+    <EmbeddedResource Include="Admin\Resources\*.*" LogicalName="Lyn.Admin.Resources.%(Filename)%(Extension)" />
+    <EmbeddedResource Include="Studio\Resources\*.*" LogicalName="Lyn.Studio.Resources.%(Filename)%(Extension)" />
+    <EmbeddedResource Include="Ui\Components\*.lyncs" LogicalName="Lyn.Ui.Components.%(Filename)%(Extension)" />
+  </ItemGroup>
+</Project>

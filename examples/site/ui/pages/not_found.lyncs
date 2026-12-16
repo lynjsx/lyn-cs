@@ -1,0 +1,15 @@
+public LynNode NotFound() {
+    Page.status(404);
+    Page.title("404 — Page Not Found · Koto Tea & Craft");
+    return (
+        <section class="empty-panel">
+            <span class="eyebrow">404</span>
+            <h1>This shelf is empty.</h1>
+            <p class="muted">The page you requested does not exist in our tea house.</p>
+            <div style="display:flex;gap:10px;justify-content:center;margin-top:14px">
+                <a href="/" class="btn btn-primary">Back to Home</a>
+                <a href="/products" class="btn">Browse Catalog</a>
+            </div>
+        </section>
+    );
+}

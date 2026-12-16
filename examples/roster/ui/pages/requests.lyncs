@@ -1,0 +1,340 @@
+public List<Dict> rosterListSwaps() => RosterStore.Swaps();
+public List<Dict> rosterListTimeOff() => RosterStore.TimeOff();
+
+public List<Dict> rosterReviewSwap(string swapId, string decision) {
+    var updated = RosterStore.ReviewSwap(swapId, decision);
+    liveNotify("roster_requests", dict("action", "swap_review", "id", swapId, "decision", decision));
+    return updated;
+}
+
+public List<Dict> rosterReviewTimeOff(string reqId, string decision) {
+    var updated = RosterStore.ReviewTimeOff(reqId, decision);
+    liveNotify("roster_requests", dict("action", "off_review", "id", reqId, "decision", decision));
+    return updated;
+}
+
+public List<Dict> rosterSubmitSwap(string shiftId, string targetId, string reason) {
+    var updated = RosterStore.CreateSwap(shiftId, targetId, reason);
+    liveNotify("roster_requests", dict("action", "swap_create"));
+    return updated;
+}
+
+public List<Dict> rosterSubmitTimeOff(string dates, string type, string reason) {
+    var updated = RosterStore.CreateTimeOff(dates, type, reason);
+    liveNotify("roster_requests", dict("action", "off_create"));
+    return updated;
+}
+
+public LynNode RequestsPage() {
+    string rawTab = Page.query("tab");
+    string initTab = truthy(rawTab) ? lower(rawTab) : "pending";
+
+    List<Dict> swaps = live("roster_requests", rosterListSwaps());
+    List<Dict> timeOffList = state(RosterStore.TimeOff());
+    List<Dict> assignedShifts = state(filter(RosterStore.Shifts(), sh => !eq(get(sh, "employeeId"), "")));
+    List<Dict> staff = state(RosterStore.Employees());
+
+    Dict persona = context("persona", RosterStore.ActivePersona());
+    int pendingCount = context("pendingCount", RosterStore.PendingRequestsCount());
+    string toast = context("toast", "");
+
+    string activeTab = state(eq(initTab, "all") || eq(initTab, "swaps") || eq(initTab, "timeoff") ? initTab : "pending");
+    string swapShiftId = state(size(assignedShifts) > 0 ? str(get(get(assignedShifts, 0), "id")) : "");
+    string swapTargetId = state("OPEN");
+    string swapReason = state("");
+    string swapErr = state("");
+
+    string offDates = state("Next Wed - Thu (2 days)");
+    string offType = state("PTO");
+    string offReason = state("");
+    string offErr = state("");
+
+    bool canManage = truthy(get(persona, "canManage"));
+    int livePending = count(swaps, sw => eq(get(sw, "status"), "pending"))
+        + count(timeOffList, off => eq(get(off, "status"), "pending"));
+
+    var visibleSwaps = filter(swaps, sw =>
+        eq(activeTab, "all") || eq(activeTab, "swaps") || (eq(activeTab, "pending") && eq(get(sw, "status"), "pending")));
+    var visibleOff = filter(timeOffList, off =>
+        eq(activeTab, "all") || eq(activeTab, "timeoff") || (eq(activeTab, "pending") && eq(get(off, "status"), "pending")));
+
+    Page.title($"Swaps & Time-Off Approvals ({livePending}) — ShiftGrid");
+
+    return (
+        <div class="page">
+            <header class="page-head">
+                <div>
+                    <div class="head-eyebrow">Workflow Queue</div>
+                    <h1>Swaps &amp; Time-Off Approvals</h1>
+                    <p class="muted">
+                        {livePending} pending approval(s) &middot; Approved swaps reassign shifts automatically on the Weekly Grid
+                    </p>
+                </div>
+                <div class="seg">
+                    <button
+                        type="button"
+                        class={eq(activeTab, "pending") ? "seg-btn active" : "seg-btn"}
+                        onClick={() => {
+                            activeTab = "pending";
+                            navigate("/requests?tab=pending", dict("shallow", true));
+                        }}
+                    >Pending ({livePending})</button>
+                    <button
+                        type="button"
+                        class={eq(activeTab, "swaps") ? "seg-btn active" : "seg-btn"}
+                        onClick={() => {
+                            activeTab = "swaps";
+                            navigate("/requests?tab=swaps", dict("shallow", true));
+                        }}
+                    >Swaps</button>
+                    <button
+                        type="button"
+                        class={eq(activeTab, "timeoff") ? "seg-btn active" : "seg-btn"}
+                        onClick={() => {
+                            activeTab = "timeoff";
+                            navigate("/requests?tab=timeoff", dict("shallow", true));
+                        }}
+                    >Time Off</button>
+                    <button
+                        type="button"
+                        class={eq(activeTab, "all") ? "seg-btn active" : "seg-btn"}
+                        onClick={() => {
+                            activeTab = "all";
+                            navigate("/requests?tab=all", dict("shallow", true));
+                        }}
+                    >All</button>
+                </div>
+            </header>
+
+            {!canManage ? (
+                <div class="alert alert-warn">
+                    Viewing as Staff ({get(persona, "name")}). Switch to a Manager or Charge Lead role in the sidebar to approve or reject requests.
+                </div>
+            ) : null}
+
+            <div class="two-col">
+                <section class="panel">
+                    <div class="panel-head">
+                        <h2>Shift Swap Requests ({size(visibleSwaps)})</h2>
+                    </div>
+                    {size(visibleSwaps) == 0 ? (
+                        <p class="muted empty-copy">No swap requests match this view.</p>
+                    ) : (
+                        <div class="req-list">
+                            {map(visibleSwaps, sw => (
+                                <div key={get(sw, "id")} class="req-card">
+                                    <div class="row-between">
+                                        <div class="row-gap">
+                                            <span class="dot" style={$"background:{get(sw, "deptColor")}"}></span>
+                                            <strong>{get(sw, "requesterName")}</strong>
+                                            <span class="muted">&rarr;</span>
+                                            <strong>{get(sw, "targetName")}</strong>
+                                        </div>
+                                        <span class={$"pill pill-{get(sw, "status")}"}>{upper(get(sw, "status"))}</span>
+                                    </div>
+                                    <div class="small muted">{get(sw, "deptCode")} · {get(sw, "dayLabel")}</div>
+                                    <p class="req-reason">{get(sw, "reason")}</p>
+                                    {eq(get(sw, "status"), "pending") && canManage ? (
+                                        <div class="row-gap">
+                                            <button
+                                                type="button"
+                                                class="btn btn-sm btn-primary"
+                                                onClick={() => {
+                                                    try {
+                                                        swaps = rosterReviewSwap(str(get(sw, "id")), "approved");
+                                                        pendingCount = count(swaps, it => eq(get(it, "status"), "pending")) + count(timeOffList, it => eq(get(it, "status"), "pending"));
+                                                        toast = "Swap approved and shift reassigned.";
+                                                    } catch (Exception err) {
+                                                        toast = err.Message;
+                                                    }
+                                                }}
+                                            >Approve &amp; Reassign</button>
+                                            <button
+                                                type="button"
+                                                class="btn btn-sm btn-danger"
+                                                onClick={() => {
+                                                    try {
+                                                        swaps = rosterReviewSwap(str(get(sw, "id")), "rejected");
+                                                        pendingCount = count(swaps, it => eq(get(it, "status"), "pending")) + count(timeOffList, it => eq(get(it, "status"), "pending"));
+                                                        toast = "Swap request rejected.";
+                                                    } catch (Exception err) {
+                                                        toast = err.Message;
+                                                    }
+                                                }}
+                                            >Reject</button>
+                                        </div>
+                                    ) : (truthy(get(sw, "reviewedBy")) ? (
+                                        <div class="small muted">Reviewed by {get(sw, "reviewedBy")}</div>
+                                    ) : null)}
+                                </div>
+                            ))}
+                        </div>
+                    )}
+                </section>
+
+                <section class="panel">
+                    <div class="panel-head">
+                        <h2>Time-Off Requests ({size(visibleOff)})</h2>
+                    </div>
+                    {size(visibleOff) == 0 ? (
+                        <p class="muted empty-copy">No time-off requests match this view.</p>
+                    ) : (
+                        <div class="req-list">
+                            {map(visibleOff, off => (
+                                <div key={get(off, "id")} class="req-card">
+                                    <div class="row-between">
+                                        <div class="row-gap">
+                                            <span class="dot" style={$"background:{get(off, "deptColor")}"}></span>
+                                            <strong>{get(off, "employeeName")} · {get(off, "type")}</strong>
+                                        </div>
+                                        <span class={$"pill pill-{get(off, "status")}"}>{upper(get(off, "status"))}</span>
+                                    </div>
+                                    <div class="small muted">{get(off, "deptCode")} · {get(off, "dates")}</div>
+                                    <p class="req-reason">{get(off, "reason")}</p>
+                                    {eq(get(off, "status"), "pending") && canManage ? (
+                                        <div class="row-gap">
+                                            <button
+                                                type="button"
+                                                class="btn btn-sm btn-primary"
+                                                onClick={() => {
+                                                    try {
+                                                        timeOffList = rosterReviewTimeOff(str(get(off, "id")), "approved");
+                                                        pendingCount = count(swaps, it => eq(get(it, "status"), "pending")) + count(timeOffList, it => eq(get(it, "status"), "pending"));
+                                                        toast = "Time-off request approved.";
+                                                    } catch (Exception err) {
+                                                        toast = err.Message;
+                                                    }
+                                                }}
+                                            >Approve</button>
+                                            <button
+                                                type="button"
+                                                class="btn btn-sm btn-danger"
+                                                onClick={() => {
+                                                    try {
+                                                        timeOffList = rosterReviewTimeOff(str(get(off, "id")), "rejected");
+                                                        pendingCount = count(swaps, it => eq(get(it, "status"), "pending")) + count(timeOffList, it => eq(get(it, "status"), "pending"));
+                                                        toast = "Time-off request rejected.";
+                                                    } catch (Exception err) {
+                                                        toast = err.Message;
+                                                    }
+                                                }}
+                                            >Reject</button>
+                                        </div>
+                                    ) : (truthy(get(off, "reviewedBy")) ? (
+                                        <div class="small muted">Reviewed by {get(off, "reviewedBy")}</div>
+                                    ) : null)}
+                                </div>
+                            ))}
+                        </div>
+                    )}
+                </section>
+            </div>
+
+            <div class="two-col">
+                <section class="panel">
+                    <h2>Submit Shift Swap</h2>
+                    <form
+                        class="stack"
+                        onSubmit={e => {
+                            e.preventDefault();
+                            swapErr = "";
+                            try {
+                                swaps = rosterSubmitSwap(swapShiftId, swapTargetId, swapReason);
+                                pendingCount = count(swaps, it => eq(get(it, "status"), "pending")) + count(timeOffList, it => eq(get(it, "status"), "pending"));
+                                swapReason = "";
+                                toast = "Shift swap submitted to approval queue.";
+                            } catch (Exception err) {
+                                swapErr = err.Message;
+                            }
+                        }}
+                    >
+                        <label class="field">
+                            <span>Scheduled Shift</span>
+                            <select value={swapShiftId} onChange={e => { swapShiftId = e.target.value; }}>
+                                {map(assignedShifts, sh => (
+                                    <option key={get(sh, "id")} value={get(sh, "id")}>
+                                        {get(sh, "employeeName")} · {get(sh, "deptCode")} {get(sh, "dayLabel")} {get(sh, "timeRange")}
+                                    </option>
+                                ))}
+                            </select>
+                        </label>
+                        <label class="field">
+                            <span>Proposed Replacement</span>
+                            <select value={swapTargetId} onChange={e => { swapTargetId = e.target.value; }}>
+                                <option value="OPEN">Release to Open Pool</option>
+                                {map(staff, emp => (
+                                    <option key={get(emp, "id")} value={get(emp, "id")}>
+                                        {get(emp, "name")} ({get(emp, "deptCode")})
+                                    </option>
+                                ))}
+                            </select>
+                        </label>
+                        <label class="field">
+                            <span>Reason</span>
+                            <input
+                                type="text"
+                                value={swapReason}
+                                placeholder="e.g. Overtime relief or clinical conference"
+                                onInput={e => { swapReason = e.target.value; }}
+                                required
+                            />
+                        </label>
+                        {truthy(swapErr) ? <div class="alert alert-danger">{swapErr}</div> : null}
+                        <button type="submit" class="btn btn-primary">Submit Swap Request</button>
+                    </form>
+                </section>
+
+                <section class="panel">
+                    <h2>Request Time Off</h2>
+                    <form
+                        class="stack"
+                        onSubmit={e => {
+                            e.preventDefault();
+                            offErr = "";
+                            try {
+                                timeOffList = rosterSubmitTimeOff(offDates, offType, offReason);
+                                pendingCount = count(swaps, it => eq(get(it, "status"), "pending")) + count(timeOffList, it => eq(get(it, "status"), "pending"));
+                                offReason = "";
+                                toast = "Time-off request submitted.";
+                            } catch (Exception err) {
+                                offErr = err.Message;
+                            }
+                        }}
+                    >
+                        <div class="form-grid">
+                            <label class="field">
+                                <span>Requested Dates</span>
+                                <input
+                                    type="text"
+                                    value={offDates}
+                                    onInput={e => { offDates = e.target.value; }}
+                                    required
+                                />
+                            </label>
+                            <label class="field">
+                                <span>Leave Category</span>
+                                <select value={offType} onChange={e => { offType = e.target.value; }}>
+                                    <option value="PTO">Paid Time Off (PTO)</option>
+                                    <option value="CME">Medical Education (CME)</option>
+                                    <option value="Sick">Sick Leave</option>
+                                </select>
+                            </label>
+                        </div>
+                        <label class="field">
+                            <span>Reason</span>
+                            <input
+                                type="text"
+                                value={offReason}
+                                placeholder="e.g. Family travel or board review"
+                                onInput={e => { offReason = e.target.value; }}
+                                required
+                            />
+                        </label>
+                        {truthy(offErr) ? <div class="alert alert-danger">{offErr}</div> : null}
+                        <button type="submit" class="btn btn-primary">Submit Time-Off Request</button>
+                    </form>
+                </section>
+            </div>
+        </div>
+    );
+}

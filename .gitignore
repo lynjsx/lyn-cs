@@ -1,0 +1,15 @@
+**/bin/
+**/obj/
+!/bin/
+/bin/*
+!/bin/lyncs
+.lyn-cache/
+node_modules/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.DS_Store
+*.user
+*.suo
+TestResults/
+nupkg/

@@ -1,0 +1,183 @@
+public Dict coopDashSwitch(string memberId) {
+    var next = CoopStore.SwitchPersona(memberId);
+    liveNotify("coop_state", dict("action", "switch", "memberId", memberId));
+    return next;
+}
+
+public List<Dict> coopDashLedger() => CoopStore.MemberLedger();
+public List<Dict> coopDashLoans() => CoopStore.MemberLoans();
+
+public LynNode Dashboard() {
+    Dict coopMember = context("coopMember", CoopStore.CurrentMember());
+    int coopPending = context("coopPending", CoopStore.PendingApprovalsCount());
+    string coopToast = context("coopToast", "");
+
+    List<Dict> personas = state(CoopStore.Personas());
+    List<Dict> ledger = state(CoopStore.MemberLedger());
+    List<Dict> myLoans = state(CoopStore.MemberLoans());
+
+    Page.title("Dashboard — BayaniCoop Member Portal");
+
+    return (
+        <div class="page-stack">
+            <header class="page-head">
+                <div>
+                    <div class="eyebrow">Multi-Purpose Cooperative Treasury</div>
+                    <h1>Member Financial Dashboard</h1>
+                    <p class="muted">
+                        Share Capital (CBU), Regular Savings, Active Loans, and Estimated Annual Dividend for {get(coopMember, "name")}
+                    </p>
+                </div>
+                <div class="row-actions">
+                    <a href="/savings" class="btn btn-primary">Deposit / Withdraw</a>
+                    <a href="/loans" class="btn">Apply for Loan</a>
+                </div>
+            </header>
+
+            <section class="grid grid-4">
+                <div class="stat-card">
+                    <span class="stat-label">Share Capital (CBU)</span>
+                    <span class="stat-value">{get(coopMember, "shareCapitalFmt")}</span>
+                    <span class="stat-note">Paid-up cooperative equity</span>
+                </div>
+                <div class="stat-card">
+                    <span class="stat-label">Savings Balance</span>
+                    <span class="stat-value text-primary">{get(coopMember, "savingsFmt")}</span>
+                    <span class="stat-note">Withdrawable regular savings</span>
+                </div>
+                <div class="stat-card">
+                    <span class="stat-label">Active Loans</span>
+                    <span class="stat-value">{get(coopMember, "activeLoanBalanceFmt")}</span>
+                    <span class="stat-note">{get(coopMember, "activeLoansCount")} active · {get(coopMember, "pendingLoansCount")} pending</span>
+                </div>
+                <div class="stat-card">
+                    <span class="stat-label">Estimated Dividend</span>
+                    <span class="stat-value text-accent">{get(coopMember, "estimatedDividendFmt")}</span>
+                    <span class="stat-note">{get(coopMember, "dividendRateLabel")} · Net equity {get(coopMember, "netEquityFmt")}</span>
+                </div>
+            </section>
+
+            <section class="card">
+                <div class="card-header">
+                    <div>
+                        <h2 class="card-title">Quick Demo Persona Switcher</h2>
+                        <div class="card-sub">Auto-active as Elena Cruz on first visit. Switch anytime to test member vs officer permissions.</div>
+                    </div>
+                    <a href="/login" class="btn btn-sm">Full Persona Picker</a>
+                </div>
+                <div class="persona-bar">
+                    {map(personas, mem => (
+                        <button
+                            key={get(mem, "id")}
+                            type="button"
+                            class={eq(get(mem, "id"), get(coopMember, "id")) ? "persona-pill active" : "persona-pill"}
+                            onClick={() => {
+                                coopMember = coopDashSwitch(str(get(mem, "id")));
+                                ledger = coopDashLedger();
+                                myLoans = coopDashLoans();
+                                coopToast = $"Switched active member to {str(get(mem, "name"))} ({str(get(mem, "roleTitle"))}).";
+                            }}
+                        >
+                            <span class="mini-avatar">{get(mem, "initials")}</span>
+                            <span class="persona-pill-copy">
+                                <strong>{get(mem, "name")}</strong>
+                                <span class="small muted">{get(mem, "roleTitle")}</span>
+                            </span>
+                        </button>
+                    ))}
+                </div>
+            </section>
+
+            <div class="grid grid-2">
+                <section class="card">
+                    <div class="card-header">
+                        <div>
+                            <h2 class="card-title">Recent Member Ledger</h2>
+                            <div class="card-sub">Latest deposits, withdrawals, and loan postings</div>
+                        </div>
+                        <a href="/savings" class="btn btn-sm">Manage Savings</a>
+                    </div>
+                    {size(ledger) == 0 ? (
+                        <div class="empty-state">No ledger entries recorded yet.</div>
+                    ) : (
+                        <div class="table-wrap">
+                            <table>
+                                <thead>
+                                    <tr>
+                                        <th>Date</th>
+                                        <th>Account &amp; Reference</th>
+                                        <th class="num">Amount</th>
+                                        <th class="num">Balance</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    {map(slice(ledger, 0, 6), tx => (
+                                        <tr key={get(tx, "id")}>
+                                            <td class="mono small">{get(tx, "date")}</td>
+                                            <td>
+                                                <div><strong>{get(tx, "account")}</strong></div>
+                                                <div class="small muted">{get(tx, "note")}</div>
+                                            </td>
+                                            <td class={truthy(get(tx, "isCredit")) ? "num text-success mono" : "num text-danger mono"}>
+                                                {get(tx, "amountFmt")}
+                                            </td>
+                                            <td class="num mono">{get(tx, "balanceAfterFmt")}</td>
+                                        </tr>
+                                    ))}
+                                </tbody>
+                            </table>
+                        </div>
+                    )}
+                </section>
+
+                <section class="card">
+                    <div class="card-header">
+                        <div>
+                            <h2 class="card-title">My Loans &amp; Pending Applications</h2>
+                            <div class="card-sub">Active loan balances and submitted credit requests</div>
+                        </div>
+                        <a href="/loans" class="btn btn-sm">Loans Portal</a>
+                    </div>
+                    {size(myLoans) == 0 ? (
+                        <div class="empty-state">
+                            <p>No active or pending loans on this account.</p>
+                            <a href="/loans" class="btn btn-sm btn-primary" style="margin-top:8px">Apply for a Loan</a>
+                        </div>
+                    ) : (
+                        <div class="table-wrap">
+                            <table>
+                                <thead>
+                                    <tr>
+                                        <th>Loan #</th>
+                                        <th>Product &amp; Co-Maker</th>
+                                        <th class="num">Balance</th>
+                                        <th>Status</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    {map(myLoans, ln => (
+                                        <tr key={get(ln, "id")}>
+                                            <td class="mono small">{get(ln, "id")}</td>
+                                            <td>
+                                                <div><strong>{get(ln, "loanType")}</strong></div>
+                                                <div class="small muted">Co-Maker: {get(ln, "coMakerName")} · {get(ln, "termMonths")} mos</div>
+                                            </td>
+                                            <td class="num mono">{get(ln, "balanceFmt")}</td>
+                                            <td><span class={$"badge badge-{get(ln, "status")}"}>{upper(get(ln, "status"))}</span></td>
+                                        </tr>
+                                    ))}
+                                </tbody>
+                            </table>
+                        </div>
+                    )}
+                    {coopPending > 0 ? (
+                        <div class="card-foot-bar">
+                            <span class="small muted"><strong>{coopPending}</strong> cooperative item(s) waiting in the Officer Approvals Queue.</span>
+                            <a href="/approvals" class="btn btn-sm">Open Approvals</a>
+                        </div>
+                    ) : null}
+                </section>
+            </div>
+        </div>
+    );
+}

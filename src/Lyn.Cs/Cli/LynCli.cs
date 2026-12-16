@@ -1,0 +1,507 @@
+using System.Text;
+using Lyn.Compiler;
+using Lyn.Env;
+using Lyn.Http;
+using Lyn.Json;
+using Lyn.Lsp;
+using Lyn.Queue;
+using Lyn.Schedule;
+using Lyn.Service;
+using Lyn.Ui;
+
+namespace Lyn.Cli;
+
+/// <summary>
+/// Full-stack Lyn C# CLI (`lyncs`): new, serve, check, list, compile, cache, clear, make,
+/// queue:*, schedule:*, split:plan, ui:*, lsp, version, help.
+/// </summary>
+public static class LynCli
+{
+    public static int Run(string[] args, TextWriter? output = null, TextWriter? error = null)
+    {
+        var stdout = output ?? Console.Out;
+        var stderr = error ?? Console.Error;
+
+        if (args.Length == 0) { PrintHelp(stdout); return 0; }
+        string cmd = args[0];
+        string[] rest = args.Length > 1 ? args[1..] : Array.Empty<string>();
+
+        try
+        {
+            return cmd switch
+            {
+                "help" or "-h" or "--help" => ReturnZero(() => PrintHelp(stdout)),
+                "version" or "-v" or "--version" => ReturnZero(() => stdout.WriteLine($"lyn-cs {LynConfig.Version} (.NET {Environment.Version})")),
+                "new" => CmdNew(rest, stdout, stderr),
+                "serve" or "dev" => CmdServe(rest, stdout, stderr),
+                "check" => CmdCheck(rest, stdout, stderr),
+                "list" or "routes" => CmdList(rest, stdout, stderr),
+                "compile" => CmdCompile(rest, stdout, stderr),
+                "cache" => CmdCache(rest, stdout, stderr),
+                "clear" => CmdClear(rest, stdout, stderr),
+                "make" or "make:component" or "make:page" => CmdMake(cmd, rest, stdout, stderr),
+                "queue:work" => CmdQueueWork(rest, stdout),
+                "queue:status" => CmdQueueStatus(stdout),
+                "queue:failed" => CmdQueueFailed(stdout),
+                "queue:retry" => CmdQueueRetry(rest, stdout, stderr),
+                "schedule:list" => CmdScheduleList(stdout),
+                "schedule:run" => CmdScheduleRun(stdout),
+                "split:plan" => CmdSplitPlan(rest, stdout),
+                "ui:list" => CmdUiList(stdout),
+                "ui:add" => CmdUiAdd(rest, stdout, stderr),
+                "ui:export" => CmdUiExport(rest, stdout, stderr),
+                "ui:install" => CmdUiInstall(rest, stdout, stderr),
+                "lsp" => ReturnZero(() => new LspServer().RunStdio()),
+                _ => UnknownCommand(cmd, stderr)
+            };
+        }
+        catch (Exception ex)
+        {
+            stderr.WriteLine("Error: " + ex.Message);
+            return 1;
+        }
+    }
+
+    private static int ReturnZero(Action a) { a(); return 0; }
+
+    private static int UnknownCommand(string cmd, TextWriter stderr)
+    {
+        stderr.WriteLine("Unknown command: " + cmd);
+        PrintHelp(stderr);
+        return 1;
+    }
+
+    private static int CmdNew(string[] args, TextWriter stdout, TextWriter stderr)
+    {
+        string? target = null;
+        string preset = "default";
+        foreach (string a in args)
+        {
+            if (a is "--minimal" or "--api" or "--saas") preset = a[2..];
+            else if (!a.StartsWith('-')) target = a;
+        }
+        if (string.IsNullOrWhiteSpace(target))
+        {
+            stderr.WriteLine("Usage: lyncs new <app-name> [--minimal|--api|--saas]");
+            return 1;
+        }
+
+        string dir = Path.GetFullPath(target);
+        string appName = Path.GetFileName(dir);
+        Directory.CreateDirectory(Path.Combine(dir, "ui", "pages"));
+        Directory.CreateDirectory(Path.Combine(dir, "ui", "api"));
+        Directory.CreateDirectory(Path.Combine(dir, "public"));
+
+        File.WriteAllText(Path.Combine(dir, "lyn.json"), $$"""
+{
+  "title": {{LynJson.Quote(appName)}},
+  "ui": "ui",
+  "public": "public",
+  "cache": ".lyn-cache",
+  "navigation": "spa",
+  "dev": true,
+  "studio": true
+}
+""", Encoding.UTF8);
+
+        File.WriteAllText(Path.Combine(dir, "public", "style.css"), """
+body { font-family: system-ui, sans-serif; max-width: 760px; margin: 48px auto; padding: 0 20px; color: #0f172a; background: #f8fafc; }
+button { padding: 8px 16px; border-radius: 8px; border: 1px solid #cbd5e1; background: #512bd4; color: #fff; font-weight: 600; cursor: pointer; }
+.card { background: #fff; border: 1px solid #e2e8f0; border-radius: 12px; padding: 24px; }
+""", Encoding.UTF8);
+
+        if (preset != "api")
+        {
+            File.WriteAllText(Path.Combine(dir, "ui", "pages", "layout.lyncs"), """
+public LynNode Layout(Dict props) {
+    var children = get(props, "children");
+    return (
+        <html lang="en">
+        <head>
+            <meta charset="utf-8" />
+            <meta name="viewport" content="width=device-width, initial-scale=1" />
+            <link rel="stylesheet" href="/style.css" />
+        </head>
+        <body>
+            <main>{children}</main>
+        </body>
+        </html>
+    );
+}
+""", Encoding.UTF8);
+
+            File.WriteAllText(Path.Combine(dir, "ui", "pages", "index.lyncs"), $$$"""
+public Dict greet(string name) {
+    return dict("message", $"Hello from C#, {name}!");
+}
+
+public LynNode Home() {
+    int count = state(0);
+    string note = state("Ready");
+    Page.title($"{{{appName}}} ({count})");
+
+    return (
+        <section class="card">
+            <h1>Welcome to {{{appName}}}</h1>
+            <p>Count: <strong>{count}</strong> &middot; {note}</p>
+            <button onClick={() => { count = count + 1; }}>Increment</button>
+            <button onClick={() => {
+                var res = greet("Lyn C#");
+                note = str(get(res, "message"));
+            }}>Call Server</button>
+        </section>
+    );
+}
+""", Encoding.UTF8);
+        }
+
+        if (preset is "api" or "saas")
+        {
+            File.WriteAllText(Path.Combine(dir, "ui", "api", "health.lyncs"), """
+[Route("/api/ping")]
+public Dict ping() {
+    return dict("ok", true, "runtime", "lyn-cs");
+}
+""", Encoding.UTF8);
+        }
+
+        stdout.WriteLine($"Created Lyn C# ({preset}) app in {dir}");
+        stdout.WriteLine($"Run: lyncs serve {target}");
+        return 0;
+    }
+
+    private static int CmdServe(string[] args, TextWriter stdout, TextWriter stderr)
+    {
+        string dir = ".";
+        string host = "127.0.0.1";
+        int port = 8085;
+        bool forceProd = false;
+        bool serviceOnly = false;
+        bool enableAdmin = false;
+        string? splitSpec = null;
+
+        for (int i = 0; i < args.Length; i++)
+        {
+            string a = args[i];
+            if (a == "--dir" && i + 1 < args.Length) dir = args[++i];
+            else if (a.StartsWith("--dir=", StringComparison.Ordinal)) dir = a[6..];
+            else if (a == "--port" && i + 1 < args.Length) port = int.Parse(args[++i]);
+            else if (a.StartsWith("--port=", StringComparison.Ordinal)) port = int.Parse(a[7..]);
+            else if (a == "--host" && i + 1 < args.Length) host = args[++i];
+            else if (a.StartsWith("--host=", StringComparison.Ordinal)) host = a[7..];
+            else if (a == "--prod") forceProd = true;
+            else if (a == "--admin") enableAdmin = true;
+            else if (a == "--service") serviceOnly = true;
+            else if (a == "--split" && i + 1 < args.Length) splitSpec = args[++i];
+            else if (a.StartsWith("--split=", StringComparison.Ordinal)) splitSpec = a[8..];
+            else if (!a.StartsWith('-')) dir = a;
+        }
+
+        if (forceProd) LynConfig.MarkProduction();
+        var cfg = LynConfig.Load(dir);
+        if (forceProd)
+        {
+            cfg.Dev = false;
+            cfg.Studio = false;
+            if (string.IsNullOrEmpty(LynEnv.Get("LYN_APP_SECRET")))
+                stderr.WriteLine("WARNING: LYN_APP_SECRET is not set: signing or reading sessions will fail in production.");
+        }
+        if (serviceOnly) cfg.ServiceOnly = true;
+        if (cfg.ServiceOnly && LynService.ServiceSecret() is null)
+        {
+            stderr.WriteLine("A service node (--service / \"service_only\": true) needs LYN_SERVICE_SECRET to verify callers.");
+            return 1;
+        }
+
+        if (!string.IsNullOrWhiteSpace(splitSpec))
+        {
+            foreach (string entry in splitSpec.Split(','))
+            {
+                int eq = entry.IndexOf('=');
+                if (eq > 0) LynService.RegisterService(entry[..eq].Trim(), entry[(eq + 1)..].Trim());
+            }
+            stdout.WriteLine("  Split services: " + LynJson.Stringify(LynService.Services()));
+        }
+
+        var app = new LynApp(cfg);
+        bool hasAdmin = app.Project.AdminOnlyFunctions.Count > 0 || app.Project.Endpoints.Any(e => e.Admin is not null);
+        if (enableAdmin || (cfg.Dev && hasAdmin))
+            app.Admin(new Lyn.Admin.AdminPanel.Config { Title = cfg.Title + " — Admin" });
+        using var server = new DevServer(app, host, port);
+        server.Start();
+        stdout.WriteLine($"Lyn C# {LynConfig.Version} serving {cfg.Root} (.NET {Environment.Version})");
+        stdout.WriteLine($"  App:           {server.BaseUrl}/");
+        if (cfg.StudioEnabled())
+            stdout.WriteLine($"  Studio:        {server.BaseUrl}/_lyn/studio{(cfg.StudioRemote ? "" : " (loopback clients only)")}");
+        if (app.AdminPanel is not null)
+            stdout.WriteLine($"  Lyn Admin UI:  {server.BaseUrl}{app.AdminPanel.Prefix}");
+        stdout.WriteLine($"  Health:        {server.BaseUrl}/_lyn/health");
+
+        using var quit = new ManualResetEventSlim(false);
+        Console.CancelKeyPress += (_, e) => { e.Cancel = true; quit.Set(); };
+        quit.Wait();
+        server.Stop();
+        return 0;
+    }
+
+    private static int CmdCheck(string[] args, TextWriter stdout, TextWriter stderr)
+    {
+        string dir = ".";
+        string format = "text";
+        for (int i = 0; i < args.Length; i++)
+        {
+            string a = args[i];
+            if (a == "--format" && i + 1 < args.Length) format = args[++i];
+            else if (a.StartsWith("--format=", StringComparison.Ordinal)) format = a[9..];
+            else if (!a.StartsWith('-')) dir = a;
+        }
+
+        using var proj = new LynProject(LynConfig.Load(dir));
+        var res = proj.CheckAll();
+
+        if (format == "json")
+        {
+            stdout.WriteLine(LynJson.Stringify(new Dictionary<string, object?> { ["ok"] = res.Ok, ["files"] = res.Files, ["diagnostics"] = res.Diagnostics }));
+        }
+        else if (format == "github")
+        {
+            foreach (var d in res.Diagnostics)
+                stdout.WriteLine($"::error file={d["file"]},line={d["line"]},col={d["col"]}::{d["message"]}");
+        }
+        else
+        {
+            if (res.Ok)
+                stdout.WriteLine($"OK: {res.Files} .lyncs files compiled cleanly ({proj.Components.Count} components, {proj.PageRoutes.Count} pages, {proj.Endpoints.Count} endpoints)");
+            else
+                foreach (var d in res.Diagnostics)
+                    stderr.WriteLine($"{d["file"]}:{d["line"]}:{d["col"]}: {d["message"]}");
+        }
+        return res.Ok ? 0 : 1;
+    }
+
+    private static int CmdList(string[] args, TextWriter stdout, TextWriter stderr)
+    {
+        string dir = ".";
+        bool json = false;
+        foreach (string a in args)
+        {
+            if (a == "--json") json = true;
+            else if (!a.StartsWith('-')) dir = a;
+        }
+        using var proj = LynProject.FromDir(dir);
+        if (json)
+        {
+            stdout.WriteLine(LynJson.Stringify(new Dictionary<string, object?>
+            {
+                ["pages"] = proj.PageRoutes.Select(p => new Dictionary<string, object?> { ["pattern"] = p.Pattern, ["component"] = p.Comp, ["file"] = proj.DisplayPath(p.File) }).ToList(),
+                ["endpoints"] = proj.Endpoints.Select(e => new Dictionary<string, object?> { ["methods"] = e.Methods, ["pattern"] = e.Pattern, ["fn"] = e.Name }).ToList(),
+                ["rpcs"] = proj.ServerRegistry.All().Select(r => r.Name).ToList(),
+                ["components"] = proj.Components.Keys.ToList()
+            }, pretty: true));
+            return 0;
+        }
+        stdout.WriteLine($"Pages ({proj.PageRoutes.Count}):");
+        foreach (var p in proj.PageRoutes) stdout.WriteLine($"  {p.Pattern,-24} -> <{p.Comp} />  ({proj.DisplayPath(p.File)})");
+        stdout.WriteLine($"Endpoints ({proj.Endpoints.Count}):");
+        foreach (var e in proj.Endpoints) stdout.WriteLine($"  {string.Join(",", e.Methods),-8} {e.Pattern,-22} -> {e.Name}()");
+        stdout.WriteLine($"Server RPCs ({proj.ServerRegistry.All().Count}):");
+        foreach (var r in proj.ServerRegistry.All()) stdout.WriteLine($"  {r.Name}({string.Join(", ", r.Params.Select(p => p.Type + " " + p.Name))})");
+        return 0;
+    }
+
+    private static int CmdCompile(string[] args, TextWriter stdout, TextWriter stderr)
+    {
+        string? file = null;
+        bool showJs = false;
+        foreach (string a in args)
+        {
+            if (a == "--js") showJs = true;
+            else if (!a.StartsWith('-')) file = a;
+        }
+        if (string.IsNullOrEmpty(file) || !File.Exists(file))
+        {
+            stderr.WriteLine("Usage: lyncs compile <file.lyncs> [--js]");
+            return 1;
+        }
+        var cf = FileCompiler.CompileFile(file);
+        if (showJs)
+        {
+            foreach (var kv in cf.JsComponents)
+                if (!string.IsNullOrEmpty(kv.Value)) stdout.WriteLine($"// <{kv.Key}>\n{kv.Value}");
+        }
+        else
+        {
+            stdout.WriteLine(cf.CSharpCode);
+        }
+        return 0;
+    }
+
+    private static int CmdCache(string[] args, TextWriter stdout, TextWriter stderr)
+    {
+        string dir = args.FirstOrDefault(a => !a.StartsWith('-')) ?? ".";
+        var cfg = LynConfig.Load(dir);
+        Directory.CreateDirectory(cfg.CacheDir);
+        using var proj = LynProject.FromDir(dir);
+        foreach (var kv in proj.CompiledFiles)
+        {
+            File.WriteAllText(Path.Combine(cfg.CacheDir, kv.Value.ClassName + ".cs"), kv.Value.CSharpCode, Encoding.UTF8);
+        }
+        stdout.WriteLine($"Cached {proj.CompiledFiles.Count} compiled .lyncs files in {cfg.CacheDir}");
+        return 0;
+    }
+
+    private static int CmdClear(string[] args, TextWriter stdout, TextWriter stderr)
+    {
+        string dir = args.FirstOrDefault(a => !a.StartsWith('-')) ?? ".";
+        var cfg = LynConfig.Load(dir);
+        if (Directory.Exists(cfg.CacheDir)) Directory.Delete(cfg.CacheDir, true);
+        stdout.WriteLine("Cleared cache: " + cfg.CacheDir);
+        return 0;
+    }
+
+    private static int CmdMake(string cmd, string[] args, TextWriter stdout, TextWriter stderr)
+    {
+        if (args.Length == 0) { stderr.WriteLine($"Usage: lyncs {cmd} <Name> [dir]"); return 1; }
+        string name = args[0];
+        string dir = args.Length > 1 ? args[1] : ".";
+        var cfg = LynConfig.Load(dir);
+        bool isPage = cmd == "make:page";
+        string folder = Path.Combine(cfg.UiDir, isPage ? "pages" : "components");
+        Directory.CreateDirectory(folder);
+        string compName = char.ToUpperInvariant(name[0]) + name[1..];
+        string dest = Path.Combine(folder, (isPage ? name.ToLowerInvariant() : compName) + ".lyncs");
+        File.WriteAllText(dest, $$"""
+public LynNode {{compName}}() {
+    string message = state("Hello from {{compName}}");
+    return (
+        <section>
+            <h2>{message}</h2>
+        </section>
+    );
+}
+""", Encoding.UTF8);
+        stdout.WriteLine("Created " + dest);
+        return 0;
+    }
+
+    private static int CmdQueueWork(string[] args, TextWriter stdout)
+    {
+        int processed = LynQueue.WorkAll();
+        stdout.WriteLine($"Processed {processed} queued job(s).");
+        return 0;
+    }
+
+    private static int CmdQueueStatus(TextWriter stdout)
+    {
+        stdout.WriteLine(LynJson.Stringify(LynQueue.Stats(), pretty: true));
+        return 0;
+    }
+
+    private static int CmdQueueFailed(TextWriter stdout)
+    {
+        stdout.WriteLine(LynJson.Stringify(LynQueue.Failed(), pretty: true));
+        return 0;
+    }
+
+    private static int CmdQueueRetry(string[] args, TextWriter stdout, TextWriter stderr)
+    {
+        if (args.Length == 0) { stderr.WriteLine("Usage: lyncs queue:retry <job-id|all>"); return 1; }
+        if (args[0] == "all")
+        {
+            int n = 0;
+            foreach (var f in LynQueue.Failed()) if (LynQueue.Retry(f["id"]!.ToString()!)) n++;
+            stdout.WriteLine($"Re-queued {n} failed job(s).");
+            return 0;
+        }
+        bool ok = LynQueue.Retry(args[0]);
+        stdout.WriteLine(ok ? $"Re-queued {args[0]}" : $"Job '{args[0]}' not found");
+        return ok ? 0 : 1;
+    }
+
+    private static int CmdScheduleList(TextWriter stdout)
+    {
+        foreach (var t in LynSchedule.Tasks()) stdout.WriteLine($"  {t.Expression,-16} {t.Name}");
+        return 0;
+    }
+
+    private static int CmdScheduleRun(TextWriter stdout)
+    {
+        var ran = LynSchedule.RunDue();
+        stdout.WriteLine(ran.Count == 0 ? "No scheduled tasks due." : $"Ran: {string.Join(", ", ran)}");
+        return 0;
+    }
+
+    private static int CmdSplitPlan(string[] args, TextWriter stdout)
+    {
+        string dir = args.FirstOrDefault(a => !a.StartsWith('-')) ?? ".";
+        using var proj = LynProject.FromDir(dir);
+        var bySvc = proj.ServerRegistry.All()
+            .Where(r => r.Service is not null)
+            .GroupBy(r => r.Service!.Name)
+            .ToDictionary(g => g.Key, g => g.Select(r => r.Name).ToList());
+        stdout.WriteLine(LynJson.Stringify(new Dictionary<string, object?> { ["services"] = bySvc }, pretty: true));
+        return 0;
+    }
+
+    private static int CmdUiList(TextWriter stdout)
+    {
+        stdout.WriteLine("Available Lyn C# UI Kit components:");
+        foreach (var c in UiKit.Catalog) stdout.WriteLine($"  {c.Name,-14} {c.Summary}");
+        return 0;
+    }
+
+    private static int CmdUiAdd(string[] args, TextWriter stdout, TextWriter stderr)
+    {
+        bool force = args.Contains("--force");
+        var pos = args.Where(a => !a.StartsWith('-')).ToList();
+        if (pos.Count == 0) { stderr.WriteLine("Usage: lyncs ui:add <ComponentName> [projectDir] [--force]"); return 1; }
+        string dest = UiKit.AddToProject(pos.Count > 1 ? pos[1] : ".", pos[0], force);
+        stdout.WriteLine("Added " + dest);
+        return 0;
+    }
+
+    private static int CmdUiExport(string[] args, TextWriter stdout, TextWriter stderr)
+    {
+        var pos = args.Where(a => !a.StartsWith('-')).ToList();
+        string outFile = pos.Count > 0 ? pos[0] : "lyn-ui-bundle.json";
+        string dir = pos.Count > 1 ? pos[1] : ".";
+        string written = UiKit.ExportBundle(dir, outFile);
+        stdout.WriteLine("Exported UI bundle to " + written);
+        return 0;
+    }
+
+    private static int CmdUiInstall(string[] args, TextWriter stdout, TextWriter stderr)
+    {
+        bool force = args.Contains("--force");
+        var pos = args.Where(a => !a.StartsWith('-')).ToList();
+        if (pos.Count == 0) { stderr.WriteLine("Usage: lyncs ui:install <bundle.json> [projectDir] [--force]"); return 1; }
+        var written = UiKit.InstallBundle(pos.Count > 1 ? pos[1] : ".", pos[0], force);
+        stdout.WriteLine($"Installed {written.Count} component(s).");
+        return 0;
+    }
+
+    private static void PrintHelp(TextWriter w)
+    {
+        w.WriteLine($"""
+Lyn C# (.lyncs) CLI v{LynConfig.Version} — Zero-dependency full-stack JSX-in-C# framework
+
+Usage: lyncs <command> [options]
+
+Commands:
+  new <dir> [--minimal|--api|--saas]    Scaffold a new Lyn C# project
+  serve [dir] [--port 8085] [--prod]    Start standalone HTTP server + HMR + Studio + Admin
+              [--service] [--split=...]
+  check [dir] [--format text|json|github] Compile & type-check all .lyncs files via Roslyn
+  list [dir] [--json]                   List discovered pages, [Route] endpoints, and RPCs
+  compile <file.lyncs> [--js]           Inspect generated C# class or tree-shaken ES2020 JS
+  cache [dir] / clear [dir]             Pre-compile or clear .lyn-cache
+  make:component|make:page <Name>       Scaffold a component or page
+  queue:work|status|failed|retry        Run or inspect durable background jobs
+  schedule:list|run                     List or execute due 5-field cron tasks
+  split:plan [dir]                      Inspect [Service] microservice split topology
+  ui:list|add|export|install            Manage pre-built UI Kit (DataTable, VirtualList, Pagination, CrudPanel)
+  lsp                                   Start built-in LSP 3.17 server over stdio
+  version / help                        Show version or help
+""");
+    }
+}
