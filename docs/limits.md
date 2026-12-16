@@ -65,6 +65,30 @@ var safeProfile = dict(
 var profile = state(safeProfile);
 ```
 
+### Map key order
+
+A `Dict` keeps its keys in the order they were added, in the browser too: `dict("b", 1, "10", 2, "2", 3)` loops, renders, and goes back to the server as `b`, `10`, `2`. (A plain JS object would list the integer-like keys `"2"` and `"10"` first; the runtime keeps the real order next to the object, and reads state, RPC results, and `live()` updates with a JSON parser that keeps the order the server wrote.) `keys(...)`, `values(...)`, `withKey(...)`, `new Dictionary<K, V>(other)`, `m[key] = value`, and lists rendered from a map all follow that order.
+
+What the order is on the server is .NET's: a `Dictionary` lists its keys in the order they were added as long as nothing was removed, but .NET doesn't promise an order (after `Remove(...)`, the next key added can take the removed key's place). Whatever order the server writes, the browser keeps.
+
+### C# values in the browser
+
+Browser code is JavaScript, so a few C# details don't carry over. `tests/Lyn.Cs.Tests/ParityTests.cs` runs the same code on both sides and checks each of these:
+
+| C# | Server | Browser | Instead |
+| --- | --- | --- | --- |
+| `7 / 2` (two ints) | `3` | `3.5` | `toInt(7 / 2)` or `Math.Truncate(...)` |
+| A whole-number `double` (`1e17`, `-0.0`) | `"1E+17"`, `"-0"` | `"100000000000000000"`, `"0"` | JSON can't tell `2.0` from `2`: the browser writes whole numbers as ints |
+| `decimal` (`1.10m`) | `"1.10"` | `"1.1"` | It is a `double` in the browser: format with `formatNumber(v, 2)` |
+| `long` past 2^53 (`9007199254740993`) | exact | rounded | Send big IDs as strings |
+| `"a" + null + true` | `"aTrue"` | `"anulltrue"` | `$"a{x}{flag}"` or `str(x)`: interpolation and `str()` write `null` as `""` and `true` as `True` on both sides |
+| `Dictionary<int, V>` keys | `int` | `string` (`"10"`) | `keys(m)` gives strings on both sides; `m[10]` works on both |
+| `SortedDictionary` / `SortedSet` | sorted | insertion order | Sort on the server, or `sort(...)` / `sortBy(...)` the list |
+| `find(listOf(1, 2), x => x > 5)` | `0` (`default(int)`) | `null` | `find(list(...), ...)` (an `object?` list) is `null` on both |
+| `upper("ß")` | `"ß"` | `"SS"` | |
+
+`str()`, `num()`, `eq()`, `truthy()`, `round()`, `formatNumber()`, `sort()`, `min()`/`max()`, and `split()` match the server; see [browser-stdlib.md](browser-stdlib.md).
+
 ---
 
 ## 3. .NET SDK Roslyn Requirement for Dynamic `.lyncs` Compilation

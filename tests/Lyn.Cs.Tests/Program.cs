@@ -7,6 +7,8 @@ using static Lyn.Cs.Tests.TestRunner;
 // Each file starts from a fresh process state (B4): no connection, grant cache or rate bucket carries over
 CompilerTests.Run();
 Lyn.Testing.LynReset.All();
+ParityTests.Run();
+Lyn.Testing.LynReset.All();
 RuntimeHttpTests.Run();
 Lyn.Testing.LynReset.All();
 BatteriesTests.Run();

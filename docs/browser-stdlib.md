@@ -22,16 +22,17 @@ Every syntax feature below compiles cleanly in both Roslyn (server SSR) and `CSh
 
 | C# Syntax in `.lyncs` | Compiled Browser JavaScript | Notes |
 | --- | --- | --- |
-| `$"Hello {name}!"` | `` `Hello ${s.name}!` `` | Always use `$"..."` (never JS backticks); `{{` and `}}` escape literal braces |
+| `$"Hello {name}!"` | `` `Hello ${__pe.cs.str(s.name)}!` `` | Always use `$"..."` (never JS backticks); `{{` and `}}` escape literal braces. Values are written as C# writes them (`null` is `""`, `true` is `True`) |
 | `@"literal text"` | `"literal text"` | Verbatim string literals |
 | `x => x * 2`, `(a, b) => { ... }` | `(x) => (x * 2)`, `(a, b) => { ... }` | Expression and block lambdas; C# parameter type annotations are stripped cleanly |
 | `a ?? b` and `a?.b` | `a ?? b` and `a?.b` | Native ES2020 null-coalescing and optional chaining |
 | `x is null` / `x is not null` | `x === null` / `x !== null` | Clean null pattern checks |
 | `==` / `!=` | `===` / `!==` | Strict equality in JS (use `eq(a, b)` for JSON int/string tolerant equality) |
-| `dict("a", 1, "b", 2)` | `({"a": 1, "b": 2})` | Also `mapOf(...)` and `stringMap(...)` |
+| `dict("a", 1, "b", 2)` | `({"a": 1, "b": 2})`, or `__pe.cs.dict(...)` | Also `mapOf(...)` and `stringMap(...)`. Keys stay in the order given: computed keys, keys a JS object would reorder (`dict("b", 1, "10", 2)`) and `"__proto__"` go through `__pe.cs.dict` |
 | `list(1, 2, 3)` | `[1, 2, 3]` | Also `listOf(...)` |
 | `new List<T>()` / `new HashSet<T>()` | `[]` / `Array.from(new Set(...))` | Also supports copying from an existing collection |
-| `new Dictionary<K,V>()` / `new Dict()` | `({})` | Plain JS object map |
+| `new Dictionary<K,V>()` / `new Dict()` | `({})` | Plain JS object map; `new Dict(other)` is `__pe.cs.copyMap(other)`, a copy in `other`'s key order |
+| `m[key] = value` | `__pe.cs.put(m, key, value)` | A new key goes last, as in a `Dictionary` (see [Map key order](limits.md#map-key-order)) |
 | `new Exception("msg")` | `new Error(__pe.cs.str("msg"))` | Works for any `*Exception` or `*Error` class name |
 | `(int)x`, `(string)val`, `val!` | `x`, `val`, `val` | C# casts and null-forgiving `!` operators are stripped cleanly |
 | `49.99m`, `100L`, `1.5f`, `2.0d` | `49.99`, `100`, `1.5`, `2.0` | C# numeric literal suffixes stripped cleanly |
@@ -54,10 +55,10 @@ Every helper below exists on `LynBase` (server C#) AND in `runtime/cs.js` (brows
 
 | Helper | Signature | Behavior |
 | --- | --- | --- |
-| `truthy(v)` | `bool` | `false` for `false`, `null`, `undefined`, `""`, `0`; `true` for everything else |
-| `str(v)` | `string` | `""` for `null`/`undefined`, otherwise string representation |
-| `num(v)` | `double` | Converts to number (`0` if invalid or `NaN`) |
-| `toInt(v)` | `int` | Truncated integer conversion (`Math.trunc`) |
+| `truthy(v)` | `bool` | `false` for `false`, `null`, `undefined`, `""`, `0`, `NaN`; `true` for everything else |
+| `str(v)` | `string` | `""` for `null`/`undefined`, `True`/`False` for booleans, numbers as .NET writes them (`1.5E-07`); otherwise string representation |
+| `num(v)` | `double` | Converts to number: `true` is `1`, a decimal string (`" 5 "`, `"1e3"`) its value, anything else (`"0x10"`, `"abc"`, `NaN`) `0` |
+| `toInt(v)` | `int` | Truncated integer conversion, clamped to the `int` range as .NET does |
 | `toDouble(v)` | `double` | Alias for `num(v)` |
 | `ceilDiv(a, b)` | `int` | Ceiling integer division (`0` when `b <= 0`) — great for computing total pages |
 | `eq(a, b)` | `bool` | Value equality matching across JSON int/string round-trips (`eq(42, "42") == true`) |
@@ -70,8 +71,8 @@ Every helper below exists on `LynBase` (server C#) AND in `runtime/cs.js` (brows
 | `get(obj, key, fallback = null)` | `object?` | Safe dictionary key or list index lookup; returns `fallback` when missing or `obj` is `null` |
 | `size(v)` / `len(v)` | `int` | Length of list or string, or key count of a `Dict` (`0` for `null`) |
 | `isEmpty(v)` | `bool` | `size(v) == 0` |
-| `keys(dict)` | `List<string>` | Keys of a dictionary (`[]` if not a map) |
-| `values(dict)` | `List<object?>` | Values of a dictionary (`[]` if not a map) |
+| `keys(dict)` | `List<string>` | Keys of a dictionary, in the order they were added (`[]` if not a map) |
+| `values(dict)` | `List<object?>` | Values of a dictionary, in the same order (`[]` if not a map) |
 | `withKey(dict, key, value)` | `Dict` | Returns a **new** shallow copy of `dict` with `key` set to `value` (prototype-pollution safe) |
 | `without(list, item)` | `List<T>` | Returns a **new** list omitting every element matching `eq(x, item)` |
 
@@ -85,7 +86,7 @@ Every helper below exists on `LynBase` (server C#) AND in `runtime/cs.js` (brows
 | `replace(s, oldVal, newVal)` | `string` | Replaces all occurrences of `oldVal` with `newVal` |
 | `substring(s, start, length?)` | `string` | Bounds-clamped substring starting at `start` |
 | `join(sep, list)` | `string` | Joins list items with `sep` |
-| `split(s, sep)` | `List<string>` | Splits string on `sep` |
+| `split(s, sep)` | `List<string>` | Splits string on `sep` (an empty `sep` gives the whole string) |
 
 ### Functional List Transforms & Math
 
@@ -97,7 +98,7 @@ Every helper below exists on `LynBase` (server C#) AND in `runtime/cs.js` (brows
 | `any(list, fn?)` | `bool` | `true` if list is non-empty (no predicate) or any element matches |
 | `all(list, fn)` | `bool` | `true` if every element matches (`true` for empty list) |
 | `count(list, fn?)` | `int` | Total count or count of elements matching predicate |
-| `sort(list)` | `List<T>` | Non-mutating lexicographical sorted copy |
+| `sort(list)` | `List<T>` | Non-mutating sorted copy, by `str(x)` in ordinal order (`"B"` before `"a"`) |
 | `sortBy(list, key, desc = false)` | `List<T>` | Non-mutating sort of `List<Dict>` by `key` (automatically numeric-aware!) |
 | `reverse(list)` | `List<T>` | Non-mutating reversed copy |
 | `concat(list, itemOrList)` | `List<T>` | Non-mutating append of one item or concatenation of two lists |
@@ -106,10 +107,10 @@ Every helper below exists on `LynBase` (server C#) AND in `runtime/cs.js` (brows
 | `unique(list)` | `List<T>` | Deduplicated copy preserving first occurrence (uses `eq`) |
 | `flatten(list)` | `List<object?>` | One-level flatten of nested lists |
 | `chunk(list, size)` | `List<List<T>>` | Splits list into sub-lists of at most `size` elements |
-| `min(...)` / `max(...)` | `double` | Minimum / maximum across numeric arguments |
+| `min(...)` / `max(...)` | `double` | Minimum / maximum across numeric arguments, or the items of one list argument (`0` for none) |
 | `sum(list, fn?)` | `double` | Sums numeric values or `fn(item)` projections |
-| `abs(v)` / `round(v, digits = 0)` / `floor(v)` / `ceil(v)` | number | Standard math operations (`round` supports decimal precision) |
-| `formatNumber(v, decimals = 2)` | `string` | US-grouped number formatting (`formatNumber(1234.5, 2)` -> `"1,234.50"`) |
+| `abs(v)` / `round(v, digits = 0)` / `floor(v)` / `ceil(v)` | number | Standard math operations; `round` is `Math.Round(v, digits, MidpointRounding.AwayFromZero)` (`round(-2.5)` is `-3`, `round(2.675, 2)` is `2.67`: `2.675` is stored as `2.67499...`) |
+| `formatNumber(v, decimals = 2)` | `string` | `v.ToString("N" + decimals)`: US-grouped (`formatNumber(1234.5, 2)` -> `"1,234.50"`), an exact half to the even digit (`formatNumber(2.5, 0)` -> `"2"`) |
 
 ### Validation, Z-Index & Permissions
 

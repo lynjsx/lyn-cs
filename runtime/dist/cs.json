@@ -2,18 +2,21 @@
  "params": "{php,global}",
  "helpers": {
   "isMap": "function isMap(r){return null!==r&&\"object\"==typeof r&&!Array.isArray(r)}",
-  "toStr": "function toStr(n){return null==n?\"\":\"boolean\"==typeof n?n?\"True\":\"False\":String(n)}",
-  "toNum": "function toNum(u){const N=Number(u);return Number.isNaN(N)?0:N}",
+  "toStr": "function toStr(n){return null==n?\"\":\"boolean\"==typeof n?n?\"True\":\"False\":\"number\"==typeof n?numStr(n):String(n)}",
+  "numStr": "function numStr(t){if(Number.isNaN(t))return\"NaN\";if(t===1/0)return\"Infinity\";if(t===-1/0)return\"-Infinity\";if(Number.isInteger(t)&&Math.abs(t)<1e21)return String(t);const n=t.toExponential().split(\"e\"),r=Number(n[1]);return r>=-4&&r<17?String(t):n[0]+\"E\"+(r<0?\"-\":\"+\")+String(Math.abs(r)).padStart(2,\"0\")}",
+  "toNum": "function toNum(t){if(\"number\"==typeof t)return Number.isNaN(t)?0:t;if(\"boolean\"==typeof t)return t?1:0;if(\"string\"!=typeof t)return 0;const e=t.replace(/^[\\t-\\r ]+|[\\t-\\r ]+$/g,\"\");return/^[+-]?(?:(?:\\d+\\.?\\d*|\\.\\d+)(?:[eE][+-]?\\d+)?|Infinity)$/.test(e)?Number(e):0}",
+  "fixedDigits": "function fixedDigits(n,t,i){const e=new DataView(new ArrayBuffer(8));e.setFloat64(0,Math.abs(n));const s=e.getUint32(0),g=s>>>20&2047;let a=BigInt(1048575&s)<<32n|BigInt(e.getUint32(4));g&&(a|=1n<<52n);const c=(g||1)-1075;let o=a*10n**BigInt(t);if(c>=0)o<<=BigInt(c);else{const n=1n<<BigInt(-c),t=o%n*2n;o/=n,(t>n||t===n&&(i||o%2n==1n))&&(o+=1n)}const r=o.toString().padStart(t+1,\"0\");return 0===t?r:r.slice(0,-t)+\".\"+r.slice(-t)}",
+  "ordinal": "function ordinal(n,r){return n<r?-1:n>r?1:0}",
   "lynPermissions": "function lynPermissions(){if(Array.isArray(global.__lyn_permissions))return global.__lyn_permissions;if(global.document&&\"function\"==typeof global.document.querySelector){const r=global.document.querySelector('meta[name=\"lyn-permissions\"]');if(r)try{const e=JSON.parse(r.getAttribute(\"content\")||\"[]\");if(Array.isArray(e))return e}catch(r){}}return[]}"
  },
  "functions": {
-  "truthy": "truthy:l=>!1!==l&&null!=l&&\"\"!==l&&0!==l",
-  "str": "str:r=>null==r?\"\":String(r)",
+  "truthy": "truthy:r=>!1!==r&&null!=r&&\"\"!==r&&0!==r&&!Number.isNaN(r)",
+  "str": "str:r=>toStr(r)",
   "num": "num:m=>toNum(m)",
-  "toInt": "toInt:t=>Math.trunc(toNum(t))",
+  "toInt": "toInt:t=>Math.min(2147483647,Math.max(-2147483648,Math.trunc(toNum(t))))",
   "toDouble": "toDouble:o=>toNum(o)",
-  "ceilDiv": "ceilDiv(t,c){const r=Math.trunc(toNum(c));return r<=0?0:Math.ceil(Math.trunc(toNum(t))/r)}",
-  "eq": "eq:(l,n)=>l===n||null!=l&&null!=n&&String(l)===String(n)",
+  "ceilDiv": "ceilDiv(t,c){const n=cs.toInt(c);return n<=0?0:Math.ceil(cs.toInt(t)/n)}",
+  "eq": "eq:(l,t)=>l===t||null!=l&&null!=t&&toStr(l)===toStr(t)",
   "ne": "ne:(e,a)=>!cs.eq(e,a)",
   "get": "get(r,t,n){if(null==r)return void 0===n?null:n;if(Array.isArray(r)){const l=Math.trunc(toNum(t));return l>=0&&l<r.length?r[l]:void 0===n?null:n}if(Object.prototype.hasOwnProperty.call(r,t)){const l=r[t];return void 0===l?void 0===n?null:n:l}return void 0===n?null:n}",
   "size": "size:e=>Array.isArray(e)||\"string\"==typeof e?e.length:isMap(e)?Object.keys(e).length:0",
@@ -27,36 +30,39 @@
   "endsWith": "endsWith:(s,t)=>cs.str(s).endsWith(cs.str(t))",
   "replace": "replace:(s,r,c)=>cs.str(s).split(cs.str(r)).join(cs.str(c))",
   "substring": "substring(t,a,r){const s=cs.str(t),u=Math.max(0,Math.trunc(toNum(a)));return null==r?s.slice(u):s.slice(u,u+Math.max(0,Math.trunc(toNum(r))))}",
-  "join": "join:(r,s)=>Array.isArray(s)?s.map(r=>null==r?\"\":String(r)).join(cs.str(r)):cs.str(s)",
-  "split": "split:(s,t)=>cs.str(s).split(cs.str(t))",
+  "join": "join:(r,s)=>Array.isArray(s)?s.map(toStr).join(cs.str(r)):cs.str(s)",
+  "split": "split(s,t){const r=cs.str(s),c=cs.str(t);return\"\"===c?[r]:r.split(c)}",
   "map": "map:(a,r)=>Array.isArray(a)?a.map((a,m)=>r(a,m)):[]",
   "filter": "filter:(r,t)=>Array.isArray(r)?r.filter((r,a)=>cs.truthy(t(r,a))):[]",
   "find": "find:(r,l)=>Array.isArray(r)?r.find((r,n)=>cs.truthy(l(r,n)))??null:null",
   "any": "any:(r,a)=>!!Array.isArray(r)&&(a?r.some((r,y)=>cs.truthy(a(r,y))):r.length>0)",
   "all": "all:(r,a)=>!Array.isArray(r)||r.every((r,y)=>cs.truthy(a(r,y)))",
   "count": "count:(r,t)=>Array.isArray(r)?t?r.filter((r,a)=>cs.truthy(t(r,a))).length:r.length:0",
-  "sort": "sort(r,s){if(!Array.isArray(r))return[];const t=r.slice();return s?t.sort(s):t.sort((r,s)=>cs.str(r).localeCompare(cs.str(s)))}",
+  "sort": "sort(r,s){if(!Array.isArray(r))return[];const t=r.slice();return s?t.sort(s):t.sort((r,s)=>ordinal(cs.str(r),cs.str(s)))}",
   "reverse": "reverse:r=>Array.isArray(r)?r.slice().reverse():Array.from(cs.str(r)).reverse().join(\"\")",
   "concat": "concat(r,a){const c=Array.isArray(r)?r:[];return Array.isArray(a)?c.concat(a):c.concat([a])}",
-  "keys": "keys:e=>isMap(e)?Object.keys(e):[]",
-  "values": "values:a=>isMap(a)?Object.values(a):[]",
-  "min": "min(...n){const r=1===n.length&&Array.isArray(n[0])?n[0]:n;return r.length?Math.min(...r.map(toNum)):null}",
-  "max": "max(...a){const r=1===a.length&&Array.isArray(a[0])?a[0]:a;return r.length?Math.max(...r.map(toNum)):null}",
+  "keys": "keys:p=>isMap(p)?php.ownKeys(p):[]",
+  "values": "values:a=>isMap(a)?php.ownKeys(a).map(p=>a[p]):[]",
+  "min": "min(...r){const n=1===r.length&&Array.isArray(r[0])?r[0]:r;return n.length?Math.min(...n.map(toNum)):0}",
+  "max": "max(...a){const r=1===a.length&&Array.isArray(a[0])?a[0]:a;return r.length?Math.max(...r.map(toNum)):0}",
   "sum": "sum(r,t){if(!Array.isArray(r))return 0;let e=0;for(let u=0;u<r.length;u++)e+=toNum(t?t(r[u],u):r[u]);return e}",
   "abs": "abs:a=>Math.abs(toNum(a))",
-  "round": "round(t,o){const u=toNum(t),n=null==o?0:Math.trunc(toNum(o)),r=Math.pow(10,n);return Math.round(u*r)/r}",
+  "round": "round(t,r){const u=toNum(t),n=null==r?0:Math.trunc(toNum(r));if(!Number.isFinite(u)||Math.abs(u)>=1e16||n<0||n>15)return u;const e=Number(fixedDigits(u,n,!0));return u<0?-e:e}",
   "floor": "floor:o=>Math.floor(toNum(o))",
   "ceil": "ceil:a=>Math.ceil(toNum(a))",
-  "formatNumber": "formatNumber(t,m){const i=null==m?2:Math.max(0,Math.trunc(toNum(m)));return toNum(t).toLocaleString(\"en-US\",{minimumFractionDigits:i,maximumFractionDigits:i})}",
+  "formatNumber": "formatNumber(t,i){const n=null==i?2:Math.min(100,Math.max(0,Math.trunc(toNum(i)))),r=toNum(t);if(!Number.isFinite(r))return r>0?\"Infinity\":\"-Infinity\";const e=fixedDigits(r,n,!1).split(\".\");return(r<0?\"-\":\"\")+e[0].replace(/\\B(?=(\\d{3})+$)/g,\",\")+(e.length>1?\".\"+e[1]:\"\")}",
   "range": "range(t,r){const u=Math.trunc(toNum(t)),n=Math.trunc(toNum(r)),o=[];for(let t=u;t<=n;t++)o.push(t);return o}",
   "slice": "slice(t,a,r){if(!Array.isArray(t))return[];const n=t.length,h=Math.max(0,Math.min(n,Math.trunc(toNum(a)))),u=null==r?n:Math.max(h,Math.min(n,Math.trunc(toNum(r))));return t.slice(h,u)}",
   "unique": "unique(r){if(!Array.isArray(r))return[];const o=[];for(const s of r)o.some(r=>cs.eq(r,s))||o.push(s);return o}",
   "flatten": "flatten:r=>Array.isArray(r)?r.reduce((r,a)=>r.concat(Array.isArray(a)?a:[a]),[]):[]",
   "chunk": "chunk(r,t){if(!Array.isArray(r))return[];const a=Math.max(1,Math.trunc(toNum(t))),n=[];for(let t=0;t<r.length;t+=a)n.push(r.slice(t,t+a));return n}",
-  "sortBy": "sortBy(r,e,t){if(!Array.isArray(r))return[];const s=r=>\"number\"==typeof r||\"string\"==typeof r&&\"\"!==r.trim()&&!Number.isNaN(Number(r)),n=!0===t?-1:1;return r.slice().sort((r,t)=>{const o=null==r?null:r[e],u=null==t?null:t[e];let l;if(s(o)&&s(u))l=Number(o)-Number(u);else{const r=cs.str(o).toLowerCase(),e=cs.str(u).toLowerCase();l=r<e?-1:r>e?1:0}return n*(l<0?-1:l>0?1:0)})}",
-  "withKey": "withKey(e,r,t){const o={},a=(e,r)=>Object.defineProperty(o,e,{value:r,writable:!0,enumerable:!0,configurable:!0});if(isMap(e))for(const r of Object.keys(e))a(r,e[r]);return a(cs.str(r),t),o}",
+  "sortBy": "sortBy(r,e,t){if(!Array.isArray(r))return[];const s=r=>\"number\"==typeof r||\"string\"==typeof r&&\"\"!==r.trim()&&!Number.isNaN(Number(r)),n=!0===t?-1:1;return r.slice().sort((r,t)=>{const o=null==r?null:r[e],u=null==t?null:t[e];let l;return l=s(o)&&s(u)?Number(o)-Number(u):ordinal(cs.str(o).toLowerCase(),cs.str(u).toLowerCase()),n*(l<0?-1:l>0?1:0)})}",
+  "withKey": "withKey(s,t,c){const e=cs.copyMap(s);return php.setKey(e,cs.str(t),c),e}",
+  "dict": "dict(...t){const e={};for(let r=0;r+1<t.length;r+=2)php.setKey(e,toStr(t[r]),t[r+1]);return e}",
+  "copyMap": "copyMap(o){const p={};if(isMap(o))for(const s of php.ownKeys(o))php.setKey(p,s,o[s]);return p}",
+  "put": "put(t,e,o){const r=null===t||\"object\"!=typeof t||Array.isArray(t)?void 0:Object.getPrototypeOf(t);return r===Object.prototype||null===r?php.setKey(t,e,o):t[e]=o,o}",
   "without": "without:(r,a)=>Array.isArray(r)?r.filter(r=>!cs.eq(r,a)):[]",
-  "fieldErrors": "fieldErrors(r){const t=r&&r.data&&r.data.errors,a={};if(!isMap(t))return a;for(const r of Object.keys(t)){const o=t[r];a[r]=Array.isArray(o)?o.length?o[0]:\"\":o}return a}",
+  "fieldErrors": "fieldErrors(r){const o=r&&r.data&&r.data.errors,s={};if(!isMap(o))return s;for(const r of php.ownKeys(o)){const t=o[r];php.setKey(s,r,Array.isArray(t)?t.length?t[0]:\"\":t)}return s}",
   "zIndex": "zIndex:(o,t)=>(({base:0,dropdown:1e3,sticky:1100,overlay:1200,modal:1300,popover:1400,toast:1500,tooltip:1600}[cs.str(o||\"base\")]??0)+toNum(t))",
   "zIndexNext": "zIndexNext(l){const n=global.__lynZ||(global.__lynZ={}),o=cs.str(l||\"modal\"),a=(void 0!==n[o]?n[o]:cs.zIndex(o,0))+1;return n[o]=a,a}",
   "zIndexRelease": "zIndexRelease(l,a){const n=global.__lynZ||(global.__lynZ={}),e=cs.str(l||\"modal\");return n[e]===a&&(n[e]=Math.max(cs.zIndex(e,0),a-1)),null}",
@@ -65,11 +71,18 @@
  },
  "needs": {
   "isMap": [],
-  "toStr": [],
+  "toStr": [
+   "numStr"
+  ],
+  "numStr": [],
   "toNum": [],
+  "fixedDigits": [],
+  "ordinal": [],
   "lynPermissions": [],
   "truthy": [],
-  "str": [],
+  "str": [
+   "toStr"
+  ],
   "num": [
    "toNum"
   ],
@@ -80,9 +93,11 @@
    "toNum"
   ],
   "ceilDiv": [
-   "toNum"
+   "toInt"
   ],
-  "eq": [],
+  "eq": [
+   "toStr"
+  ],
   "ne": [
    "eq"
   ],
@@ -125,7 +140,8 @@
    "toNum"
   ],
   "join": [
-   "str"
+   "str",
+   "toStr"
   ],
   "split": [
    "str"
@@ -147,7 +163,8 @@
    "truthy"
   ],
   "sort": [
-   "str"
+   "str",
+   "ordinal"
   ],
   "reverse": [
    "str"
@@ -172,7 +189,8 @@
    "toNum"
   ],
   "round": [
-   "toNum"
+   "toNum",
+   "fixedDigits"
   ],
   "floor": [
    "toNum"
@@ -181,7 +199,8 @@
    "toNum"
   ],
   "formatNumber": [
-   "toNum"
+   "toNum",
+   "fixedDigits"
   ],
   "range": [
    "toNum"
@@ -197,12 +216,20 @@
    "toNum"
   ],
   "sortBy": [
-   "str"
+   "str",
+   "ordinal"
   ],
   "withKey": [
-   "str",
+   "copyMap",
+   "str"
+  ],
+  "dict": [
+   "toStr"
+  ],
+  "copyMap": [
    "isMap"
   ],
+  "put": [],
   "without": [
    "eq"
   ],

@@ -52,7 +52,7 @@ public sealed class CSharpToJs
     private static readonly Regex LocalDeclRe = new(
         @"\A(?:var|string\??|int\??|long\??|double\??|decimal\??|bool\??|object\??|Dict\??|List<[^>]+>\??|Dictionary<[^>]+>\??)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)\z",
         RegexOptions.Singleline | RegexOptions.Compiled);
-    private static readonly Regex AssignTargetRe = new(@"\A[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*|\[[^\]]*\])*\z", RegexOptions.Compiled);
+    private static readonly Regex AssignTargetRe = new(@"\A[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*|\[(?:[^\[\]]|\[[^\[\]]*\])*\])*\z", RegexOptions.Compiled); // m["a"][ids[0]]
     private static readonly Regex EventAttrRe = new(@"\Aon[A-Z].*\z", RegexOptions.Compiled);
 
     private static readonly Regex GenericCastRe = new(@"\A[A-Za-z_][A-Za-z0-9_.]*<[A-Za-z0-9_.<>,\s\?\[\]]+>\??(?:\[\])?\z", RegexOptions.Compiled);
@@ -107,7 +107,13 @@ public sealed class CSharpToJs
         string? first = args.Count == 0 ? null : EmitExpr(args[0]);
         if (NewList.Contains(simple)) return first is null ? "[]" : $"Array.from(({first}) || [])";
         if (NewSet.Contains(simple)) return first is null ? "[]" : $"Array.from(new Set(Array.from(({first}) || [])))";
-        if (NewMap.Contains(simple)) return first is null ? "({})" : $"({{ ...({first}) }})";
+        if (NewMap.Contains(simple))
+        {
+            if (first is null) return "({})";
+            // A copy keeps the keys in the source's order: {...m} would list "10" and "2" first
+            _usedCs.Add("copyMap");
+            return $"__pe.cs.copyMap({first})";
+        }
         if (simple.EndsWith("Exception", StringComparison.Ordinal) || simple.EndsWith("Error", StringComparison.Ordinal))
         {
             if (first is null) return "new Error()";
@@ -309,7 +315,21 @@ public sealed class CSharpToJs
             string lhs = code[..opStart].Trim();
             if (AssignTargetRe.IsMatch(lhs))
             {
-                return $"{TranspileTokens(lhs)} {code.Substring(opStart, asg - opStart + 1)} {EmitExpr(code[(asg + 1)..])}";
+                string op = code.Substring(opStart, asg - opStart + 1);
+                if (op == "=" && lhs.EndsWith(']'))
+                {
+                    // m[k] = v: a map keeps its keys in the order they were added, as a Dictionary does (a JS
+                    // object lists "10" and "2" before the others)
+                    int open = lhs.Length - 1; // the '[' of the last index, past any inside it (m[ids[0]])
+                    for (int depth = 0; open >= 0; open--)
+                    {
+                        if (lhs[open] == ']') depth++;
+                        else if (lhs[open] == '[' && --depth == 0) break;
+                    }
+                    _usedCs.Add("put");
+                    return $"__pe.cs.put({TranspileTokens(lhs[..open])}, {EmitExpr(lhs[(open + 1)..^1])}, {EmitExpr(code[(asg + 1)..])})";
+                }
+                return $"{TranspileTokens(lhs)} {op} {EmitExpr(code[(asg + 1)..])}";
             }
         }
 
@@ -402,7 +422,9 @@ public sealed class CSharpToJs
                     if (depth > 0) j++;
                 }
                 string expr = inner.Substring(start, j - start).Trim();
-                sb.Append("${").Append(EmitExpr(expr)).Append('}');
+                // As C# writes the value: null is "", true "True" (a template literal writes "null" and "true")
+                _usedCs.Add("str");
+                sb.Append("${__pe.cs.str(").Append(EmitExpr(expr)).Append(")}");
                 i = j + 1;
                 continue;
             }
@@ -563,15 +585,12 @@ public sealed class CSharpToJs
                     continue;
                 }
 
-                // `dict(k1, v1, ...)` / `mapOf(k1, v1, ...)` / `stringMap(...)` -> `({k1: v1, ...})`
+                // `dict(k1, v1, ...)` / `mapOf(k1, v1, ...)` / `stringMap(...)` -> `({"k1": v1, ...})`, or
+                // `__pe.cs.dict(k1, v1, ...)` when a literal can't keep the keys and their order
                 if ((word == "dict" || word == "mapOf" || word == "stringMap") && i < len && code[i] == '(')
                 {
                     string inner = Analyzer.ReadParens(code, i, out int pEnd);
-                    var args = Analyzer.SplitArgs(inner);
-                    var pairs = new List<string>();
-                    for (int k = 0; k + 1 < args.Count; k += 2)
-                        pairs.Add($"{EmitExpr(args[k])}: {EmitExpr(args[k + 1])}");
-                    outSb.Append("({").Append(string.Join(", ", pairs)).Append("})");
+                    outSb.Append(EmitDict(Analyzer.SplitArgs(inner)));
                     i = pEnd;
                     continue;
                 }
@@ -765,6 +784,54 @@ public sealed class CSharpToJs
         }
 
         return outSb.ToString();
+    }
+
+    /// <summary>
+    /// dict(k1, v1, ...): a JS object literal when every key is a plain string or integer literal and JS keeps them
+    /// in the order given (it lists integer-like keys such as "10" and "2" first, ascending); otherwise
+    /// __pe.cs.dict(...), which converts keys as LynBase.dict does (dict(true, x) has the key "True") and keeps
+    /// their order. A computed key, a key given twice and "__proto__" (a literal would set the prototype) take
+    /// the helper too.
+    /// </summary>
+    private string EmitDict(List<string> args)
+    {
+        var keys = new List<string>();
+        bool plain = true;
+        bool afterString = false;
+        long lastIndex = -1;
+        for (int k = 0; k + 1 < args.Count && plain; k += 2)
+        {
+            string a = args[k].Trim();
+            string? key = null;
+            if (a.Length >= 2 && a[0] == '"' && a[^1] == '"' && a.IndexOfAny(new[] { '"', '\\' }, 1, a.Length - 2) < 0) key = a[1..^1];
+            else if (a.Length > 0 && a.All(char.IsAsciiDigit) && long.TryParse(a, NumberStyles.None, CultureInfo.InvariantCulture, out long n)) key = n.ToString(CultureInfo.InvariantCulture);
+            if (key is null || key == "__proto__" || keys.Contains(key)) { plain = false; break; }
+            keys.Add(key);
+            if (IsIndexKey(key, out long idx))
+            {
+                if (afterString || idx <= lastIndex) plain = false;
+                lastIndex = idx;
+            }
+            else afterString = true;
+        }
+        if (plain)
+        {
+            var pairs = new List<string>();
+            for (int k = 0; k + 1 < args.Count; k += 2)
+                pairs.Add($"{LynJson.Quote(keys[k / 2])}: {EmitExpr(args[k + 1])}");
+            return "({" + string.Join(", ", pairs) + "})";
+        }
+        _usedCs.Add("dict");
+        return $"__pe.cs.dict({string.Join(", ", args.Select(EmitExpr))})";
+    }
+
+    /// <summary>Whether JS lists key k among an object's integer keys, ahead of the others ("0", "10"; not "010").</summary>
+    private static bool IsIndexKey(string k, out long value)
+    {
+        value = -1;
+        if (k.Length == 0 || k.Length > 10 || !k.All(char.IsAsciiDigit) || (k.Length > 1 && k[0] == '0')) return false;
+        value = long.Parse(k, CultureInfo.InvariantCulture);
+        return value < 4294967295;
     }
 
     private static bool IsCSharpCast(string inner, string code, int afterClose)
