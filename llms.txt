@@ -78,7 +78,7 @@ public LynNode Home() {
   - `[Service("billing")]`
   - `[Middleware(typeof(MyMiddleware))]`
 - **Granular RBAC Permission Objects**:
-  - Declared inline on JSX (`<button permission="tasks.delete">`), on methods (`[Permission("tasks.delete")]`), in code (`isAllowed("tasks.delete")` / `Permissions.Allowed("tasks.delete")`), or via `Permissions.Define(...)`.
+  - Declared inline on JSX (`<button permission="tasks.delete">`), on methods (`[Permission("tasks.delete")]`), in code (`isAllowed("tasks.delete")` / `is_allowed("tasks.delete")` / `Permissions.Allowed("tasks.delete")`), or via `Permissions.Define(...)`.
   - Enforced in SSR (elements stripped completely; `permission` attribute is NEVER emitted to HTML) and hydrated to browser JS via `<meta name="lyn-permissions">`.
   - Managed live in `/_lyn/admin#rbac/*` (Roles, User Groups, Memberships, Wildcards `*`, `prefix.*`, `prefix:*`, OR `a|b`, Effective Access Inspector; persists to 7 `lyn_*` SQL tables + thread-safe in-memory fallback).
 - **Full-Stack Batteries (Zero External NuGet Dependencies)**:
