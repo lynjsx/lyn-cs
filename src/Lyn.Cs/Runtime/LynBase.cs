@@ -248,11 +248,17 @@ public abstract class LynBase
 
     protected static string str(object? v) => v is null ? "" : (Convert.ToString(v, CultureInfo.InvariantCulture) ?? "");
 
+    // A number as it is, true 1 and false 0, a decimal string (" 5 ", ".5", "1e3") its value, anything else 0; NaN is 0
+    // (as runtime/cs.js num)
     protected static double num(object? v)
     {
+        if (v is bool b) return b ? 1 : 0;
+        double d;
         if (v is int or long or short or byte or float or double or decimal)
-            return Convert.ToDouble(v, CultureInfo.InvariantCulture);
-        return double.TryParse(str(v).Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out double d) ? d : 0.0;
+            d = Convert.ToDouble(v, CultureInfo.InvariantCulture);
+        else if (!double.TryParse(str(v).Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out d))
+            return 0.0;
+        return double.IsNaN(d) ? 0.0 : d;
     }
 
     protected static int toInt(object? v) => (int)Math.Truncate(num(v));
@@ -478,8 +484,11 @@ public abstract class LynBase
         return outList;
     }
 
-    protected static double min(params object?[] args) => args.Length == 0 ? 0 : args.Min(num);
-    protected static double max(params object?[] args) => args.Length == 0 ? 0 : args.Max(num);
+    // min(1, 5, 3), or min(list): one list argument gives its items (as runtime/cs.js)
+    protected static double min(params object?[] args) => NumArgs(args) is var xs && xs.Count == 0 ? 0 : xs.Min(num);
+    protected static double max(params object?[] args) => NumArgs(args) is var xs && xs.Count == 0 ? 0 : xs.Max(num);
+    private static List<object?> NumArgs(object?[] args) =>
+        args.Length == 1 && args[0] is IEnumerable items && args[0] is not string ? items.Cast<object?>().ToList() : args.ToList();
     protected static double sum(IEnumerable? items)
     {
         if (items is null) return 0;

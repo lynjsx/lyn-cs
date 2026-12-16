@@ -704,13 +704,16 @@ public LynNode Ext() { Page.redirectExternal("https://partner.example/ok"); retu
                 string script = Path.Combine(MakeTempDir("lyncs_js_"), "withkey.mjs");
                 File.WriteAllText(script, """
 import { readFileSync } from 'node:fs';
+globalThis.window = globalThis;
+globalThis.document = { readyState: 'complete', querySelectorAll: () => [], querySelector: () => null, addEventListener() {} };
+(0, eval)(readFileSync(process.argv[3], 'utf8'));
 const f = (0, eval)(readFileSync(process.argv[2], 'utf8'));
-const cs = f({ php: {}, global: globalThis });
+const cs = f({ php: globalThis.__pe.php, global: globalThis });
 const out = cs.withKey(JSON.parse('{"__proto__": {"polluted": 1}, "a": 1}'), 'b', 2);
 console.log(Object.getPrototypeOf(out) === Object.prototype && Object.prototype.hasOwnProperty.call(out, '__proto__') && out.polluted === undefined && out.b === 2 ? 'SAFE' : 'POLLUTED');
 """);
                 ChildProcess.Result r;
-                try { r = ChildProcess.Run(new ProcessStartInfo("node", new[] { script, Path.Combine(root, "runtime", "cs.js") }), null, TimeSpan.FromSeconds(30)); }
+                try { r = ChildProcess.Run(new ProcessStartInfo("node", new[] { script, Path.Combine(root, "runtime", "cs.js"), Path.Combine(root, "runtime", "lyn.js") }), null, TimeSpan.FromSeconds(30)); }
                 catch (InvalidOperationException) { Console.WriteLine("    (node not installed: skipped)"); return; }
                 AssertEqual("SAFE", r.Stdout.Trim(), r.Stderr);
             });

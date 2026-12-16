@@ -55,7 +55,7 @@ public LynNode Counter(int start = 1) {
                 string js = cf.JsComponents["Counter"];
                 AssertContains(js, "__lyn.register(\"Counter\"");
                 AssertContains(js, "await __lyn.callServer(\"shout\"");
-                AssertContains(js, "`Count ${s.count}`");
+                AssertContains(js, "`Count ${__pe.cs.str(s.count)}`");
                 AssertContains(js, "((s.count * 2))");
                 AssertTrue(cf.Meta["Counter"].Modules.Contains("server"));
                 AssertTrue(cf.Meta["Counter"].Modules.Contains("blocks"));
