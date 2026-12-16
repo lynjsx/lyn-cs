@@ -1,96 +1,227 @@
 # JSON & Multipart Endpoints
 
-Put `[Route(...)]` on any **lowercase `public` method** in a `.lyncs` file (commonly inside `ui/api/*.lyncs`) to expose a REST / JSON / multipart HTTP endpoint.
+**What You'll Learn:** When to build a `[Route]` HTTP endpoint instead of a direct server RPC, how to create complete REST JSON endpoints (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`), how Lyn automatically binds and strictly validates parameters from paths, query strings, JSON bodies, and multipart uploads, how to customize HTTP responses and error codes, and how built-in cross-site protections guard your APIs.
 
 ---
 
-## 1. Defining Routes & HTTP Methods
+## Mental Model: `[Route]` Endpoint vs. Direct Server RPC
+
+Lyn C# gives you two ways to expose server-side C# methods:
+
+| Feature | Direct Server RPC (`public Dict save(...)`) | REST Endpoint (`[Route("/api/...")]`) |
+| --- | --- | --- |
+| **Best for** | Button clicks and forms inside your own `.lyncs` pages | Mobile apps, external webhooks, `curl` scripts, file uploads (`call()` + `FormData`), third-party partners |
+| **HTTP URL** | Always `POST /_lyn/rpc` | Any custom URL and HTTP method (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`) |
+| **Parameter style** | Positional arguments from JS | Named binding from URL path, JSON body, form fields, query string, `UploadedFile`, `LynRequest` |
+| **Return format** | Wrapped as `{ "ok": true, "result": ... }` | Raw JSON of whatever you return, or full custom `LynResponse` |
+
+---
+
+## 1. Building a Complete REST API (`ui/api/tasks.lyncs`)
+
+Put `[Route(...)]` directly above any **lowercase `public` method** in a `.lyncs` file (commonly placed under `ui/api/`). You can list HTTP methods as positional arguments (`[Route("/api/tasks", "POST")]`) or via `Methods = new[] { "GET", "POST" }`.
 
 ```csharp
 // ui/api/tasks.lyncs
 
-[Route("/api/tasks", Methods = new[] { "GET" })]
-public List<Dict> getTasks(string status = "") {
+[Route("/api/tasks", "GET")]
+public List<Dict> listApiTasks(string status = "", int limit = 50) {
     var q = LynDb.Table("tasks");
-    if (!string.IsNullOrEmpty(status)) q.Where("status", status);
-    return q.OrderBy("id", "DESC").Get();
+    if (!string.IsNullOrWhiteSpace(status)) q.Where("status", status);
+    return q.OrderBy("id", "DESC").Limit(Math.Clamp(limit, 1, 200)).Get();
 }
 
-[Route("/api/tasks/{id}", Methods = new[] { "GET" })]
-public Dict getTask(int id) {
+[Route("/api/tasks/{id}", "GET")]
+public Dict getApiTask(int id) {
     var row = LynDb.Table("tasks").Where("id", id).First();
-    if (row is null) throw new LynErrors.HttpError("Task not found", 404);
+    if (row is null) throw new LynErrors.HttpError($"Task #{id} not found", 404);
     return row;
 }
 
 [Route("/api/tasks", Methods = new[] { "POST" })]
 [Auth]
-[RateLimit(Max = 60, WindowSeconds = 60)]
-public LynResponse createTask(string title, string priority = "medium") {
-    var clean = Validator.Validate(
-        dict("title", title, "priority", priority),
-        dict("title", "required|string|min:2|max:140", "priority", "in:low,medium,high")
+[RateLimit(Max = 60, Per = 60)]
+public LynResponse createApiTask(string title, string priority = "medium") {
+    var clean = validate(
+        dict("title", trim(title), "priority", priority),
+        stringMap(
+            "title", "required|string|min:2|max:140",
+            "priority", "required|in:low,medium,high"
+        )
     );
-    long id = LynDb.Table("tasks").Insert(clean);
-    return LynResponse.Json(dict("id", id, "title", clean["title"]), status: 201);
+    long id = LynDb.Table("tasks").Insert(dict(
+        "title", clean["title"],
+        "priority", clean["priority"],
+        "status", "todo"
+    ));
+    return LynResponse.Json(
+        dict("id", id, "title", clean["title"], "priority", clean["priority"]),
+        status: 201
+    ).WithHeader("Location", $"/api/tasks/{id}");
 }
+
+[Route("/api/tasks/{id}", "PATCH")]
+[Auth]
+public Dict updateApiTask(int id, string status) {
+    validate(dict("status", status), stringMap("status", "required|in:todo,doing,done"));
+    int updated = LynDb.Table("tasks").Where("id", id).Update(dict("status", status));
+    if (updated == 0) throw new LynErrors.HttpError($"Task #{id} not found", 404);
+    return dict("ok", true, "id", id, "status", status);
+}
+
+[Route("/api/tasks/{id}", "DELETE")]
+[Auth("admin")]
+public LynResponse deleteApiTask(int id) {
+    LynDb.Table("tasks").Where("id", id).Delete();
+    return LynResponse.Text("", status: 204);
+}
+```
+
+Test it right from your terminal with `curl`:
+
+```bash
+curl http://127.0.0.1:8085/api/tasks?status=todo
+curl http://127.0.0.1:8085/api/tasks/1
 ```
 
 ---
 
-## 2. Automatic Parameter Binding
+## 2. Automatic Parameter Binding & Strict Coercion
 
-Endpoint parameters bind automatically in this priority order:
-1. **`LynRequest`** — receives the full current request object.
-2. **`UploadedFile`** — receives the parsed multipart file matching the parameter name (or first uploaded file).
-3. **Path parameters** — `{id}`, `{slug}` from the `[Route]` pattern.
-4. **JSON body / form fields** — keys from `application/json`, `application/x-www-form-urlencoded`, or `multipart/form-data`.
-5. **Query string parameters** — `?status=open&page=2`.
-6. **C# default parameter values** — used when omitted.
+When a request matches a `[Route]` endpoint, Lyn merges inputs and binds each method parameter automatically in this order (later sources override earlier ones):
 
-Type conversion is **strict**: passing `"abc"` for an `int id` parameter returns HTTP `400 Bad Request` with a structured JSON error.
+1. **Special injected types** (resolved first, never read from user input):
+   - `LynRequest` — receives the full current request object.
+   - `UploadedFile` — receives the uploaded file whose multipart field matches the parameter name (or the first uploaded file in the request).
+2. **Named input priority** (highest to lowest):
+   1. **Route path parameters** (`{id}`, `:slug`, `*rest` from `[Route]`)
+   2. **JSON body fields** (`Content-Type: application/json`)
+   3. **Form / multipart text fields** (`application/x-www-form-urlencoded` or `multipart/form-data`)
+   4. **Query string parameters** (`?status=todo&limit=20`)
+3. **Fallback when omitted**: C# default parameter value (`string priority = "medium"`), or `null` for reference/nullable types (`string?`, `int?`). Missing a required value type (`int id` with no default) returns **HTTP `400 Bad Request`**.
+
+### Strict Type Coercion Table
+
+`ServerRegistry.Coerce` strictly converts incoming JSON/query values to your C# parameter types and returns HTTP `400` if a client sends invalid data:
+
+| C# Parameter Type | Accepted Input | Rejected (HTTP `400`) |
+| --- | --- | --- |
+| `string` | String, number, or boolean (converted via invariant culture) | JSON arrays or nested objects |
+| `int` / `long` | Whole numbers or integer strings (`"42"`) | Decimals (`"3.14"`), non-numeric strings (`"abc"`) |
+| `double` / `decimal` | Numbers or numeric strings (`"19.95"`) | Non-numeric strings |
+| `bool` | Booleans, `0`/`1`, or `"true"`/`"false"`/`"yes"`/`"no"`/`"on"`/`"off"` | Unrecognized strings (`"maybe"`) |
+| `Dict` | JSON objects or JSON-object strings | Primitives or arrays |
+| `List<T>` | JSON arrays (with every element recursively coerced to `T`) | Non-arrays |
 
 ---
 
-## 3. Custom Responses & Errors
+## 3. Reading `LynRequest` & Returning Custom `LynResponse`
 
-Return any plain C# value (`Dict`, `List<T>`, `string`, `int`, `bool`) to auto-serialize as `application/json`, or return a `LynResponse` for full control:
+Return any plain C# value (`Dict`, `List<T>`, `string`, `int`, `bool`) to serialize it as `200 OK` `application/json`, return a `LynNode` to send `text/html`, or return a `LynResponse` for full HTTP control.
 
-- `LynResponse.Json(data, status: 201)`
-- `LynResponse.Text("OK", status: 200)`
-- `LynResponse.Html("<h1>Hello</h1>", status: 200)`
-- `LynResponse.Redirect("/done", status: 302)`
-- `LynResponse.Bytes(bytes, "application/pdf")`
-- `res.Header("Cache-Control", "public, max-age=60")`
-- `res.Cookie("sid", token, httpOnly: true, secure: true, sameSite: "Lax")`
+### `LynRequest` Quick Reference
+
+| Member | Return Type | Description |
+| --- | --- | --- |
+| `req.Method` / `req.Path` / `req.QueryString` | `string` | Uppercase HTTP verb, normalized path, and raw query string |
+| `req.Header("authorization")` | `string?` | Case-insensitive request header lookup |
+| `req.Query("page")` / `req.Query()` | `string?` / `Dictionary<string, string>` | URL query parameters |
+| `req.Cookie("lyn_session")` / `req.Cookies()` | `string?` / `Dictionary<string, string>` | Parsed request cookies |
+| `req.JsonMap()` | `Dict` | Parsed top-level JSON object body |
+| `req.Form()` | `Dictionary<string, string>` | URL-encoded or multipart text fields |
+| `req.File("avatar")` / `req.Files` | `UploadedFile?` / `Dictionary<string, UploadedFile>` | Parsed RFC 7578 multipart files |
+| `req.RouteParams` | `Dictionary<string, string>` | Captured route parameters |
+| `req.User` / `req.RemoteAddr` | `object?` / `string` | Authenticated user (set by middleware) and client IP |
+
+### `LynResponse` Quick Reference
+
+| Factory / Method | Purpose |
+| --- | --- |
+| `LynResponse.Json(data, status: 200)` | JSON response with `Content-Type: application/json; charset=utf-8` |
+| `LynResponse.Text(text, status: 200)` | Plain-text response (`text/plain; charset=utf-8`) |
+| `LynResponse.Html(html, status: 200)` | HTML response (`text/html; charset=utf-8`) |
+| `LynResponse.Redirect(location, status: 302)` | HTTP redirect with CRLF-sanitized `Location` header |
+| `LynResponse.Bytes(bytes, contentType, status: 200)` | Binary downloads (PDFs, images, exports) |
+| `LynResponse.Stream(contentType, writerAsync, status: 200)` | Chunked / SSE streaming responses |
+| `res.WithHeader(name, value)` | Sets a response header (automatically strips `\r`, `\n`, `\0` to block header injection) |
+| `res.HeaderIfAbsent(name, value)` | Sets header only if not already present |
+| `res.WithCookie(name, value, maxAgeSeconds, path, httpOnly, secure, sameSite)` | Adds a `Set-Cookie` header (defaults: `path: "/"`, `httpOnly: true`, `sameSite: "Lax"`) |
 
 ### Structured Error Responses
 
-- `throw new LynErrors.HttpError("Not found", 404);` → HTTP `404` `{ "error": "Not found" }`
-- `throw new LynErrors.ValidationError("email", "Invalid email");` or `Validator.Validate(...)` → HTTP `422` `{ "error": "Validation failed", "errors": { "email": ["Invalid email"] } }`
+- **HTTP error**: `throw new LynErrors.HttpError("Task not found", 404);` -> returns HTTP `404` with `{ "ok": false, "error": "Task not found" }`.
+- **Validation error**: calling `validate(data, rules)` or `throw new LynErrors.ValidationError(stringMap("email", "Already taken"));` -> returns HTTP `422` with:
+  ```json
+  { "ok": false, "error": "Already taken", "errors": { "email": "Already taken" } }
+  ```
+- **Unexpected exception**: logs a unique 12-character hex reference ID (`ref`) to stderr with `.lyncs` line mapping, returning the message only in dev mode and generic `"Internal server error"` in production.
 
 ---
 
-## 4. Built-In CSRF / Cross-Site Protection
+## 4. Multipart File Uploads in Endpoints
 
-State-changing requests (`POST`, `PUT`, `PATCH`, `DELETE`) automatically verify `Origin` / `Referer` / `Sec-Fetch-Site` headers against the request host when cookies are present, preventing cross-site request forgery out of the box while allowing Bearer-token API clients seamlessly.
-
----
-
-## 5. Multipart File Uploads
-
-Inject `UploadedFile` directly into any `POST` endpoint:
+Inject `UploadedFile?` directly into any `POST` endpoint. Always validate file size and magic-byte MIME types before saving:
 
 ```csharp
-[Route("/api/attachments", Methods = new[] { "POST" })]
-public Dict uploadAttachment(UploadedFile file, string note = "") {
-    file.Validate(
-        maxBytes: 10 * 1024 * 1024,
-        allowedMimes: new[] { "image/png", "image/jpeg", "image/webp", "application/pdf" }
+// ui/api/uploads.lyncs
+[Route("/api/attachments", "POST")]
+[Auth]
+public Dict uploadAttachment(UploadedFile? file, string note = "") {
+    if (file is null) throw new LynErrors.HttpError("Missing file upload", 400);
+
+    // Sniffs actual magic bytes (PNG/JPEG/WebP/PDF) instead of trusting client Content-Type
+    file.Validate(10 * 1024 * 1024, "image/png", "image/jpeg", "image/webp", "application/pdf");
+
+    string key = "attachments/" + file.SafeFilename();
+    LynStorage.Disk("local").Put(key, file.Bytes);
+
+    return dict(
+        "ok", true,
+        "key", key,
+        "type", file.DetectedType(),
+        "size", file.Size,
+        "note", trim(note)
     );
-    string key = file.Store(LynStorage.Disk("local"), "attachments");
-    return dict("ok", true, "path", key, "mime", file.MimeType, "size", file.Size, "note", note);
 }
 ```
 
-See [Uploads & Cloud Storage](uploads-and-storage.md) for magic-byte MIME sniffing, signed temporary URLs, and pure-C# AWS SigV4 S3/R2/MinIO uploads.
+See [Uploads & Cloud Storage](uploads-and-storage.md) for signed temporary URLs and AWS SigV4 S3/R2/MinIO uploads.
+
+---
+
+## 5. Built-In Security Defaults
+
+- **Cross-site protection on state-changing routes**: Whenever `Config.Csrf == true` (the default), `POST`, `PUT`, `PATCH`, and `DELETE` endpoints reject requests carrying `Sec-Fetch-Site: cross-site` or a mismatched `Origin` header with HTTP `403`. Server-to-server `curl` and mobile clients without cross-site browser headers continue to work cleanly.
+- **Request size cap**: `Config.MaxBodyBytes` defaults to `10 MB` (`10485760` bytes) and rejects oversized payloads with HTTP `413 Payload Too Large`.
+- **Hardened response headers**: Every response from `LynApp` automatically gets `X-Content-Type-Options: nosniff`, `X-Frame-Options: SAMEORIGIN`, and `Referrer-Policy: strict-origin-when-cross-origin` (if not overridden).
+
+---
+
+## Common Mistakes & Troubleshooting
+
+**`res.Header("Cache-Control", "public")` fails to compile**
+`res.Header(name)` is the 1-argument header *getter*. To *set* a header on `LynResponse`, call `res.WithHeader("Cache-Control", "public")` (and `res.WithCookie(...)` for cookies).
+
+**`[Route("/api/items")]` does not accept `POST` requests**
+The default HTTP method when omitted is `GET` only. Pass `"POST"` or `Methods = new[] { "GET", "POST" }` explicitly.
+
+**`file.Validate(allowedMimes: ...)` fails to compile**
+The parameter name on `UploadedFile.Validate` is `allowedTypes` (`params string[]`): call `file.Validate(5_000_000, "image/png", "application/pdf")`.
+
+**Throwing `new LynErrors.ValidationError("field", "msg")` fails to compile**
+`ValidationError` takes a `Dictionary<string, string>`: write `throw new LynErrors.ValidationError(stringMap("field", "msg"));` or use `validate(dict(...), stringMap(...))`.
+
+---
+
+## Practice Exercise (Try It Yourself)
+
+1. Create `ui/api/books.lyncs` with `GET /api/books` (optional `string author = ""` filter) and `POST /api/books` validating `title` (`required|min:2`) and `year` (`required|int|min:1450|max:2100`), returning HTTP `201`.
+2. Run `./bin/lyncs list` to confirm both endpoints appear, then test sending invalid data (`year: "abc"` -> HTTP `400`, `year: 1200` -> HTTP `422`) using `curl` or `LynAppTester`.
+
+---
+
+## Next Steps
+
+- [Database, Migrations & ActiveRecord ORM](database.md) — persist endpoint data in SQLite or ADO.NET databases.
+- [Uploads & Cloud Storage](uploads-and-storage.md) — store uploaded files locally or on S3/R2/MinIO.
+- [Auth, OAuth 2.0 PKCE, Validation & Middleware](auth-and-middleware.md) — secure endpoints with Bearer tokens, sessions, CORS, and rate limits.

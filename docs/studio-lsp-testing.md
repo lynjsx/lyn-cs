@@ -1,42 +1,86 @@
-# Lyn Studio, LSP 3.17 & Automated Testing
+# Lyn Studio, Hot Reload, LSP 3.17 & Testing
+
+**What You'll Learn:** How to inspect live routes, RPCs, database tables, queues, and requests in **Lyn Studio (`/_lyn/studio`)**, how collectible Roslyn **Hot Reloading (HMR)** updates open browser tabs while preserving state across saves, how the built-in **LSP 3.17** server powers editor diagnostics, and how to write fast automated backend and browser E2E tests using **`LynAppTester`** and **`BrowserSession`**.
 
 ---
 
-## 1. Lyn Studio (`/_lyn/studio`) & Dev Error Page
+## 1. Lyn Studio (`/_lyn/studio`) & `.lyncs`-Mapped Dev Error Page
 
-Whenever `Config.Dev == true` (`lyncs serve`), **Lyn Studio** is served at `http://127.0.0.1:8080/_lyn/studio`:
+Whenever `Config.Dev == true` and `Config.Studio == true` (the default with `./bin/lyncs serve`), **Lyn Studio** is served automatically at `http://127.0.0.1:8085/_lyn/studio`.
 
-- **Overview**: .NET runtime version, project paths, loaded components, islands, and redacted environment summary.
-- **Routes & RPC Playground**: inspect every discovered page, `[Route]` endpoint, and server RPC — and execute RPC calls interactively with JSON arguments.
-- **Auth & Impersonation**: switch active test accounts during development.
-- **Permissions & RBAC**: live catalog of discovered Permission Objects (`<div permission="...">`, `[Permission]`, `isAllowed()`).
-- **Queue & Diagnostics**: live `LynQueue` job counts and instant `lyncs check` compile diagnostics.
+### Built-In Studio Workspaces
 
-### Loopback & CSRF Protection
-Studio refuses non-loopback client IPs (`127.0.0.1` / `::1`) and requires the `X-Lyn-Studio: 1` header for API actions, and is completely disabled when `Config.Dev == false` (`lyncs serve --prod`).
+| Studio Tab | What You Can Inspect & Run |
+| --- | --- |
+| **Overview** | .NET version, `lyn-cs` version, root path, SPA/MPA mode, static vs. interactive component counts, `LiveHub` cursor, recent error count, and `.env` variables with secrets automatically redacted |
+| **Routes & RPC Playground** | Every discovered page route, `[Route]` endpoint, and server RPC (with typed parameter signatures and attributes) — plus interactive RPC execution |
+| **Auth & Middleware** | Global middleware list, route-by-route protection matrix (`[Auth]`, `[Permission]`, `[RateLimit]`, `[Admin]`), and one-click **Account Impersonation** (`start`/`stop`) for testing roles |
+| **Database & Queue** | Connected table browser with paginated row previews, safe read-only SQL runner (explicitly requires enabling **"Allow write queries"** for mutations), migration status, and live `LynQueue` stats with **Work** and **Retry** buttons |
+| **UI Kit & CRUD Generator** | Browse built-in UI Kit components, install them with one click, generate a ready-to-run `CrudPanel` page for any model, and export/import JSON component bundles |
+| **Request Profiler** | Rolling log of the last 100 requests showing method, path, status, duration (ms), memory usage, query params, and redacted JSON headers/bodies |
+| **Diagnostics** | Live compile diagnostics (`lyncs check` inside the browser) and `LiveHub` event history + test broadcast trigger |
+
+### Studio Security Defaults
+
+- **Strictly development-only**: `Config.StudioEnabled()` evaluates `Dev && Studio && !IsProductionEnv()`. Setting `LYN_ENV=production` or passing `--prod` removes `/_lyn/studio` completely.
+- **Loopback-only by default**: Studio rejects non-loopback client IPs (`127.0.0.1` / `::1`) and refuses requests carrying proxy headers (`Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Real-IP`) unless `"studio_remote": true` is explicitly configured.
+- **CSRF header guard**: All `POST` Studio API calls require `X-Lyn-Studio: 1` from the same site.
+- **Automatic secret redaction**: Environment keys and JSON body fields matching `SECRET`, `TOKEN`, `PASS`, `PWD`, `KEY`, `CREDENTIAL`, `AUTH`, `PRIVATE`, `DSN`, `DATABASE_URL`, `CONNECTION`, `SALT`, `SIGN`, `COOKIE`, `SESSION`, or `CERT` — plus credentials inside `scheme://user:pass@host` URLs — are masked with `••••••••`.
 
 ### `.lyncs`-Line-Mapped Dev Error Page (`DevErrorPage`)
-Compile errors from Roslyn and runtime exceptions automatically map back through `LynSourceMap` to the exact `.lyncs` file, line, column, and highlighted source snippet.
+
+Because Lyn compiles `.lyncs` files into C# with embedded PDB debug symbols and registers exact line maps in `LynSourceMap`, both Roslyn compile errors and runtime exceptions automatically map back to the original `.lyncs` filename, line number, column, and highlighted source code snippet — never leaving you guessing inside generated C#.
 
 ---
 
-## 2. Built-In LSP 3.17 Server (`lyncs lsp`)
+## 2. Hot Reloading (HMR) Walkthrough
 
-`Lyn.Lsp.LspServer` speaks standard JSON-RPC 2.0 over stdio (`Content-Length` framing):
+Saving a `.lyncs` file during `./bin/lyncs serve` updates your running server and open pages without restarting `dotnet` or losing your place in the browser.
 
-- **`textDocument/publishDiagnostics`** — live parse, security (`onclick`, `srcdoc`, private server calls), and Roslyn diagnostics mapped to exact `.lyncs` lines.
-- **`textDocument/completion`** — C# attributes (`[Route]`, `[Auth]`, `[Permission]`, `[Admin]`, `[AdminField]`, `[RateLimit]`, `[Service]`), reactive hooks (`state`, `context`, `live`, `call`), and `__pe.cs.*` helpers.
-- **`textDocument/hover`** — inline documentation on hover.
-- **`textDocument/documentSymbol`** — outline of every component and server function in the file.
-- **`textDocument/definition`** — jump to component or server function definitions.
+### What Happens Step-by-Step When You Save a `.lyncs` File
 
-See [Editor Setup](editors.md) for VS Code, Rider, Neovim, Zed, and Helix configs.
+1. **Change detection**: `LynProject.ReloadIfChanged()` compares file modification timestamps across `ui/**/*.lyncs`.
+2. **In-process Roslyn compilation**: `RoslynCompiler.Compile(...)` compiles all `.lyncs` files (plus `src/*.cs`) in memory using the .NET SDK's `Microsoft.CodeAnalysis.CSharp.dll` into a fresh `CollectibleContext` (`AssemblyLoadContext(isCollectible: true)`).
+3. **Zero-leak unload**: The previous `AssemblyLoadContext` is unloaded cleanly (`prev.Unload()`), freeing old compiled types, and `Project.VersionHash` updates (exposed at `GET /_lyn/hmr` as `{ "version": "..." }`).
+4. **In-place browser swap (`hmr.js`)**: In development (`Config.Dev == true`), `BrowserRuntime` automatically loads `nav.js` and `hmr.js`. When a change arrives:
+   - **Island state is preserved**: Each interactive island's current state is captured by component name and page position. Any state variable whose key still exists and kept the same JSON shape (e.g. counter value, typed draft text, open tab) is restored automatically; brand-new state variables start at their new initial values.
+   - **Shared `context()` and scroll position stay intact**: Your dark mode toggle, open drawer, and scroll offset (`scrollX`, `scrollY`) remain right where you left them.
+   - **CSS-only edits reload styles in place**: Changing a stylesheet in `public/` refreshes `<link rel="stylesheet">` URLs without replacing the DOM.
+   - **Compile error overlay**: If your edited `.lyncs` file has a syntax or type error, `hmr.js` displays a top-anchored red-bordered error banner showing the exact `.lyncs` file, line, column, and message while keeping your page visible underneath. The moment you save the fix, the overlay disappears automatically.
+
+### Inspecting HMR Timing in Browser DevTools
+
+Every hot swap dispatches a `lyn:hot` `CustomEvent` on `document` with timing metrics (`detect`, `fetch`, `compile`, `render`, `parse`, `swap`, `hydrate`, `total`):
+
+```js
+// Run in your browser DevTools Console
+document.addEventListener('lyn:hot', (e) => console.table(e.detail.timing));
+window.__lyn.hmrMode(); // 'push' or 'poll'
+```
+
+In production (`--prod` or `LYN_ENV=production`), `Config.Dev` is `false`, so `hmr.js` is never emitted and `ReloadIfChanged()` becomes a zero-cost no-op.
 
 ---
 
-## 3. In-Process HTTP, RPC & Multipart Testing (`LynAppTester`)
+## 3. Built-In LSP 3.17 Server (`lyncs lsp`)
 
-Test pages, RPCs, auth gates, multipart uploads, Studio, and Admin APIs in milliseconds with zero listening sockets:
+`Lyn.Lsp.LspServer` speaks standard JSON-RPC 2.0 over stdio (`Content-Length` framing) with zero external packages:
+
+| LSP Capability | What It Provides While Typing |
+| --- | --- |
+| `textDocument/publishDiagnostics` | Live parse, JSX, security (`onclick`, `srcdoc`, private RPC calls), and compile diagnostics pinned to `.lyncs` lines on `didOpen`, `didChange`, and `didSave` |
+| `textDocument/completion` | Built-in hooks (`state`, `context`, `live`, `call`, `validate`, `isAllowed`, `navigate`, `liveNotify`, `dispatch`, `jobProgress`, `zIndexNext`, `Page.*`) plus every component and server function in the current `.lyncs` file |
+| `textDocument/hover` | Markdown signature and documentation cards on hover |
+| `textDocument/documentSymbol` | Editor outline listing every component and server function |
+| `textDocument/definition` | Jump straight to a component or server function declaration |
+
+See [Editor Setup (`lyncs lsp`)](editors.md) to connect VS Code, Cursor, Rider, Neovim, Zed, or Helix.
+
+---
+
+## 4. In-Process Backend & HTTP Testing (`LynAppTester`)
+
+`Lyn.Testing.LynAppTester` runs full requests directly through `LynApp.Handle(...)` in memory — **no listening TCP socket, no port conflicts, and millisecond execution**. It even maintains an automatic cookie jar across requests!
 
 ```csharp
 using Lyn.Http;
@@ -45,50 +89,119 @@ using Lyn.Testing;
 var app = LynApp.FromDir("examples/taskboard");
 var t = new LynAppTester(app);
 
-// SSR page test
+// 1. Test SSR HTML page output
 t.Get("/")
  .AssertOk()
- .AssertSee("TaskBoard");
+ .AssertSee("Sprint TaskBoard")
+ .AssertHeader("X-Content-Type-Options", "nosniff");
 
-// Server RPC test
-var res = t.Rpc("createTask", "Write unit tests").AssertOk();
-var json = res.Json(); // { "ok": true, "result": { ... } }
+// 2. Test a server RPC (automatically sends X-Lyn-Rpc: 1)
+var rpcRes = t.Rpc("createTask", "Write automated tests").AssertOk();
+var rpcJson = rpcRes.Json(); // { "ok": true, "result": { "id": ..., "title": "Write automated tests", ... } }
 
-// ActingAs authenticated user + Admin API
-t.ActingAs(new Dictionary<string, object?> { ["id"] = 1, ["role"] = "admin" })
+// 3. Test validation errors (HTTP 422)
+t.Rpc("createTask", "")
+ .AssertStatus(422)
+ .AssertSee("title");
+
+// 4. Test authenticated Admin & RBAC endpoints with ActingAs(...)
+t.ActingAs(new Dictionary<string, object?> { ["id"] = 1, ["name"] = "Ada", ["role"] = "admin" })
  .AdminGet("/api/schema")
- .AssertOk();
+ .AssertOk()
+ .AssertSee("Board KPIs");
 
-// Multipart file upload test
-byte[] png = { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A };
-t.PostMultipart("/api/upload",
-    files: new() { ["file"] = ("demo.png", "image/png", png) })
+// 5. Test multipart file uploads (magic-byte verified!)
+byte[] pngBytes = { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A };
+t.PostMultipart(
+    "/api/upload",
+    fields: new Dictionary<string, string> { ["note"] = "avatar" },
+    files: new Dictionary<string, (string, string, byte[])> {
+        ["file"] = ("avatar.png", "image/png", pngBytes)
+    }
+)
  .AssertOk()
  .AssertSee("image/png");
 ```
 
+### `LynAppTester` & `TestResponse` Reference
+
+| Method | Purpose |
+| --- | --- |
+| `ActingAs(user)` / `FromIp(ip)` / `WithCookie(name, value)` | Configure user identity, client IP (great for testing `[RateLimit]`), and cookies |
+| `Get(path, headers?)` / `PostJson(path, payload)` / `DeleteJson(path, payload?)` | Send standard HTTP requests |
+| `Rpc(fn, params object?[] args)` | Call `POST /_lyn/rpc` with `X-Lyn-Rpc: 1` |
+| `PostMultipart(path, fields?, files?, headers?)` | Build and send a real RFC 7578 `multipart/form-data` request |
+| `StudioGet` / `StudioPost` | Call `/_lyn/studio/*` with `X-Lyn-Studio: 1` |
+| `AdminGet` / `AdminPost` / `AdminDelete` | Call `/_lyn/admin/*` with `X-Lyn-Admin: 1` |
+| `AssertOk()` / `AssertStatus(code)` / `AssertSee(text)` / `AssertDontSee(text)` / `AssertHeader(name, contains)` | Fluent assertions throwing descriptive failures |
+| `res.Json()` / `res.JsonArray()` / `res.Body` / `res.Status` | Inspect parsed JSON or raw response body |
+
 ---
 
-## 4. Offline Headless Browser Hydration E2E (`BrowserSession`)
+## 5. Offline Headless Browser Hydration E2E (`BrowserSession`)
 
-`Lyn.Testing.BrowserSession` renders real SSR HTML from `LynApp`, loads Lyn's actual minified browser runtime (`runtime/dist/lyn.js` + modules + tree-shaken `cs.json`) in Node.js via `test/dom_shim.mjs`, replays clicks, typing, HTML5 Drag-and-Drop, and RPC mocks, and verifies live DOM mutations and zero console errors:
+`Lyn.Testing.BrowserSession` verifies that your compiled JavaScript actually hydrates and responds to real DOM events:
+1. Renders real SSR HTML from `LynApp`.
+2. Loads Lyn's real minified runtime (`runtime/dist/lyn.js` + modules + tree-shaken `cs.json`) in Node.js via `test/dom_shim.mjs`.
+3. Replays clicks, typing, HTML5 Drag-and-Drop, and mocked RPC responses.
+4. Fails the test if any `console.error` occurs during hydration or interaction!
 
 ```csharp
+using Lyn.Http;
 using Lyn.Testing;
 
+var app = LynApp.FromDir("examples/taskboard");
+
 var snap = new BrowserSession(app, "/")
-    .AssertSee("Total: 0")
-    .ClickText("Increment")
-    .ClickText("Increment")
-    .AssertSee("Total: 2")
-    .AssertTitle("Clicks: 2")
+    .MockRpc("moveTask", new List<Dictionary<string, object?>> {
+        new() { ["id"] = 1, ["title"] = "Design .lyncs compiler", ["col"] = "done" }
+    })
+    .AssertSee("Sprint TaskBoard")
+    .Type("input[placeholder='New task title...']", "Verify hydration")
+    .DragAndDrop("[data-task-id='3']", "[data-col='done']")
+    .AssertTitle("TaskBoard")
     .AssertNoErrors()
     .Run();
 ```
 
-Available fluent steps:
-- `.MockRpc(fnContains, result, ok: true, error: null)`
-- `.Click(cssSelector)` / `.ClickText(text, tag: "button")`
-- `.Type(cssSelector, value)`
-- `.DragAndDrop(sourceSelector, targetSelector)`
-- `.AssertSee(text)` / `.AssertTitle(contains)` / `.AssertNoErrors(true)`
+### Running the Full Built-In `Lyn.Cs` Test Suite
+
+Verify the entire framework (compiler, security checks, all 10 backend batteries, Admin/RBAC, LSP 3.17, UI Kit hydration, all showcase apps, and Node.js E2E Drag-and-Drop) with one command:
+
+```bash
+dotnet run --project tests/Lyn.Cs.Tests/Lyn.Cs.Tests.csproj -c Release
+```
+
+---
+
+## Common Mistakes & Troubleshooting
+
+**`/_lyn/studio` returns `404` when running inside Docker or behind Nginx**
+Studio blocks non-loopback IPs and requests containing `X-Forwarded-For` / `X-Real-IP` by default for security. Keep Studio for local development (`127.0.0.1`), or only set `"studio_remote": true` on an isolated private dev environment.
+
+**`BrowserSession` throws `node executable not found in PATH`**
+`LynAppTester` runs 100% in .NET with zero external tools, whereas `BrowserSession` executes Lyn's JS runtime inside Node.js 20+. Install Node.js 20+ when running `BrowserSession` E2E tests.
+
+**My `StudioPost` / `AdminPost` test fails with HTTP `403`**
+Always use `t.StudioPost(...)` / `t.AdminPost(...)` (or manually pass `X-Lyn-Studio: 1` / `X-Lyn-Admin: 1`) so CSRF header checks succeed.
+
+**Rate-limit test leaks across test cases**
+`ServerRegistry` and `AdminPanel` track rate limits in process-wide buckets. Call `ServerRegistry.ClearRateLimits()` and `AdminPanel.ClearRateLimits()` in your test setup/teardown.
+
+---
+
+## Practice Exercise (Try It Yourself)
+
+1. Write a test using `LynAppTester` against your starter app that:
+   - Calls `t.Get("/").AssertOk()`
+   - Calls `t.Rpc("greet", "Student").AssertOk().AssertSee("Hello from C#, Student!")`
+   - Calls `t.PostJson("/_lyn/rpc", new { fn = "greet", args = new[] { "x" } })` *without* `X-Lyn-Rpc: 1` and asserts HTTP `403`!
+2. Run a `BrowserSession` test clicking `"Increment"` twice on `/` and asserting `"Count: 2"` and zero browser runtime errors.
+
+---
+
+## Next Steps
+
+- [Editor Setup (`lyncs lsp`)](editors.md) — hook `lyncs lsp` into your favorite code editor.
+- [Admin Console (`/_lyn/admin`) & Granular RBAC](admin.md) — compare dev-only Studio with production-ready Admin.
+- [Limits & Trade-offs](limits.md) — understand `BrowserSession` vs. full Chromium testing.

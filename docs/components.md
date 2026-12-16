@@ -1,133 +1,292 @@
 # Components, State & Server Functions
 
-In Lyn C#, every `.lyncs` file contains top-level `using` directives, fields, server functions (lowercase), and UI components (Capitalized) — no boilerplate `class` or `namespace` wrapper needed.
+**What You'll Learn:** How `.lyncs` files combine C# and HTML-like JSX, how to build static components (0 bytes of JS) and interactive islands (`state()`, derived locals, `on*` event handlers, `onMount`, HTML5 Drag-and-Drop), how browser clicks call C# server functions via RPC without `async`/`await`, how to track external APIs and file uploads with `call()`, and how Lyn's built-in XSS protections keep your app safe.
 
-The compiler parses JSX expressions, splits server vs. browser code, generates a strongly typed C# class (`Lyn.Compiled.<File> : LynBase`) compiled in-process by Roslyn, and emits minimal ES2020 JavaScript **only for interactive components** (`0 bytes` for static components).
+You only need basic C# (variables, methods, `if`/`else`, lists, dictionaries) and basic HTML. You do not need to know React or a JavaScript framework. If you haven't created a project yet, start with [Getting Started, Config & `.env`](getting-started.md).
 
 ---
 
-## 1. Static vs. Interactive Components
+## Words Used in This Guide
 
-A capitalized method returning `LynNode` is a **component**:
+| Term | Plain-English Meaning |
+| --- | --- |
+| **Component** | A capitalized C# method returning `LynNode` (e.g. `public LynNode TodoList()`). Rendered like an HTML tag: `<TodoList />`. |
+| **JSX** | HTML-like markup written directly inside C# methods: `<p>Hello {name}</p>`. Lyn parses and compiles it into fast HTML rendering. |
+| **Prop** | An input parameter passed to a component, written like an HTML attribute: `<Badge label="New" tone="ok" />`. |
+| **State** | A variable created with `state(initialValue)`. When reassigned in an event handler, Lyn updates only the DOM nodes that depend on it. |
+| **Derived local** | A plain variable computed from state (`int doubled = count * 2;`). Recomputed automatically in the browser whenever its input state changes. |
+| **Event handler** | A C# lambda attached to a camelCase event prop (`onClick={() => { ... }}`) that compiles to browser JavaScript. |
+| **Server function (RPC)** | A lowercase `public` C# method called from an event handler. Runs on the .NET server; the browser posts to `/_lyn/rpc` and awaits the result automatically. |
+| **Island** | Any interactive component on a page. Static components ship `0 bytes` of JS; only interactive islands ship JS and hydrate in the browser. |
+
+---
+
+## 1. Core Rules of `.lyncs` Files
+
+Every `.lyncs` file is compiled into a generated `public sealed class ... : LynBase` inside namespace `Lyn.Compiled`. You do **not** write a `namespace` or `class` wrapper — write top-level `using` lines, fields, attributes, server methods, and components directly.
+
+Lyn automatically imports:
+- `System`, `System.Collections`, `System.Collections.Generic`, `System.Linq`, `System.Threading.Tasks`
+- `Lyn`, `Lyn.Admin`, `Lyn.Runtime`, `Lyn.Http`, `Lyn.Db`, `Lyn.Cache`, `Lyn.Queue`, `Lyn.Schedule`, `Lyn.Storage`, `Lyn.Mail`, `Lyn.Auth`, `Lyn.Events`, `Lyn.Service`, `Lyn.Env`, `Lyn.Json`
+- `using Dict = System.Collections.Generic.Dictionary<string, object?>;`
+
+Keep these naming rules in mind:
+- **Capitalized method (`public LynNode Card(...)`)** = UI Component. Used as `<Card ... />`. Component names are global across `ui/`, so every component should have a unique name.
+- **Lowercase `public` method (`public Dict saveTask(...)`)** = Server function (or `[Route]` HTTP endpoint). When called from a browser handler, Lyn exposes it as a CSRF-protected RPC on `POST /_lyn/rpc`.
+- **Lowercase `private` method (`private int computeTax(...)`)** = Private server helper. Calling a `private` method from a browser event handler is a **compile-time security error**.
+
+---
+
+## 2. Static Components (0 Bytes of JS) & JSX Rules
+
+A component with no `state()`, `context()`, `live()`, `call()`, `Page.path`, or `on*` event handlers is completely **static**. It runs once on the server during SSR and sends **0 bytes** of component JavaScript to the browser.
 
 ```csharp
-// Static component -> emits 0 bytes of JavaScript!
-public LynNode Badge(string label, string tone = "info") {
-    return <span class={`badge badge-${tone}`}>{label}</span>;
-}
-```
-> **Note:** Inside `.lyncs` files, always use C# interpolated strings `$"badge badge-{tone}"` (never JS backtick literals):
-
-```csharp
+// ui/components/Badge.lyncs
 public LynNode Badge(string label, string tone = "info") {
     return <span class={$"badge badge-{tone}"}>{label}</span>;
 }
 ```
 
-Render any component with JSX syntax: `<Badge label="Active" tone="ok" />`. Cross-file components are discovered automatically across `ui/`, and unknown component tags are caught at build time (`lyncs check`).
+### JSX Rules in Five Minutes
+
+1. **`{expr}` evaluates C#**: `{name}`, `{count * 2}`, `{formatNumber(price, 2)}`. Text values are **always HTML-escaped**.
+2. **`null` and `bool` render nothing**: `{isAdmin ? <span>Admin</span> : null}` prints nothing when `isAdmin` is `false`. To display a boolean as text, write `{done ? "Yes" : "No"}`.
+3. **Use C# interpolated strings `$"..."`** (never JS backtick literals): `class={$"btn btn-{tone}"}`.
+4. **Boolean HTML attributes**: `disabled`, `checked`, `selected`, `readonly`, `required`, `multiple`, `hidden`, `open`, `autofocus`, and `novalidate` are omitted when `false` and emitted as bare attributes when `true` (`disabled={saving}`).
+5. **JSX-friendly attribute aliases**: Both `class` / `className` and `for` / `htmlFor` work seamlessly.
+6. **Style strings or dictionaries**: Write `style="color:#0f172a;padding:8px"` or `style={dict("backgroundColor", "#fff", "zIndex", 1300)}` (camelCase keys automatically convert to CSS kebab-case).
+7. **Self-closing tags**: Void elements and childless components must self-close: `<br />`, `<input type="text" />`, `<Badge label="New" />`.
+8. **Multi-line markup & Fragments**: Wrap multi-line JSX in `return ( ... );`. To return multiple sibling tags without an extra wrapper `<div>`, use a fragment: `<><h1>Title</h1><p>Body</p></>`.
 
 ---
 
-## 2. Reactive `state()` & Derived Locals
+## 3. Props, Children & Composing Components
 
-Declare reactive state at the top level of a component with `state(initialValue)`:
+Component props are ordinary C# method parameters. Parameters without a default are required; parameters with a default are optional.
+
+To accept inner markup between opening and closing tags, add a `LynNode children` parameter (or `Dict props` and read `get(props, "children")`):
 
 ```csharp
-public LynNode Counter(int start = 0) {
-    int count = state(start);
-    int doubled = count * 2; // derived local — automatically recomputed in browser
+// ui/components/Card.lyncs
+public LynNode Card(string title, LynNode? children = null) {
+    return (
+        <section class="card">
+            <h2>{title}</h2>
+            <div>{children}</div>
+        </section>
+    );
+}
+```
+
+Use `<Card>` and `<Badge>` from any page under `ui/pages/` with zero imports:
+
+```csharp
+// ui/pages/team.lyncs
+public LynNode TeamPage() {
+    Page.title("Our Team");
+    var members = new List<Dict> {
+        dict("name", "Ana", "role", "Admin"),
+        dict("name", "Ben", "role", "Editor")
+    };
 
     return (
-        <section>
-            <p>{count} × 2 = <strong>{doubled}</strong></p>
+        <Card title="Engineering Team">
+            <ul>
+                {map(members, m => (
+                    <li key={get(m, "name")}>
+                        {get(m, "name")} <Badge label={str(get(m, "role"))} tone={eq(get(m, "role"), "Admin") ? "ok" : "info"} />
+                    </li>
+                ))}
+            </ul>
+        </Card>
+    );
+}
+```
+
+---
+
+## 4. Reactive `state()` & Derived Locals
+
+To update the page in the browser without reloading, store changing values in `state(initialValue)` at the top level of your component:
+
+```csharp
+// ui/pages/counter.lyncs
+public LynNode Counter(int start = 0) {
+    int count = state(start);
+    int doubled = count * 2;
+    string label = count == 0 ? "Click to begin" : $"Current total: {count}";
+
+    return (
+        <section class="card">
+            <h1>{label}</h1>
+            <p>{count} x 2 = <strong>{doubled}</strong></p>
             <button onClick={() => { count = count + 1; }}>+1</button>
+            <button onClick={() => { count = Math.Max(0, count - 1); }}>-1</button>
             <button onClick={() => { count = start; }}>Reset</button>
         </section>
     );
 }
 ```
 
-Rules for `state()` and derived locals:
-- Declare `state(...)`, `context(...)`, `live(...)`, and `call(...)` at the top level of the component body.
-- State values must be JSON-serializable (`int`, `double`, `string`, `bool`, `List<T>`, `Dict` / `Dictionary<string, object?>`).
-- State mutates inside event handlers (`onClick`, `onInput`, `onChange`, `onSubmit`, `onDrop`, etc.).
-- Non-reactive server locals (e.g. `int rowH = Math.Max(20, itemHeight);` or `string label = LoadLabel();`) that are read by reactive expressions or handlers are automatically serialized into island props (`__pMap`) so they work seamlessly in the browser without leaking unused server objects.
+### Rules for `state()` and Derived Locals
+
+- **Top-level only**: Declare `state(...)`, `context(...)`, `live(...)`, and `call(...)` directly inside the component body — never inside an `if`, `for`, or lambda.
+- **JSON-serializable values**: State is embedded as JSON for hydration, so use `int`, `long`, `double`, `bool`, `string`, `null`, `List<T>`, and `Dict` (`Dictionary<string, object?>`). Never put a `DbConnection` or `Stream` in state.
+- **Reassign to trigger updates**: Update state with assignment (`count = count + 1`, `items = concat(items, newItem)`, `item = withKey(item, "done", true)`). Never mutate a list in-place (`items.Add(...)`) inside a browser handler.
+- **Derived locals update automatically**: Any top-level local variable that reads a state variable (`doubled`, `label`) is automatically re-evaluated in the browser whenever that state changes.
+- **Automatic server-local forwarding**: If a non-reactive server local (e.g. `int taxRate = LoadTaxRate();`) is referenced by browser code, Lyn automatically copies only that referenced variable into the island's props (`__pMap`). Unused server locals never leave the server.
 
 ---
 
-## 3. Event Handlers & HTML5 Drag-and-Drop
+## 5. Event Handlers, `onMount` & HTML5 Drag-and-Drop
 
-Use camelCase JSX event attributes (`onClick`, `onInput`, `onChange`, `onSubmit`, `onKeyDown`, `onScroll`, `onDragStart`, `onDragOver`, `onDrop`, `onDragEnd`, `onFocus`, `onBlur`):
-
-```csharp
-<input
-    value={query}
-    onInput={e => { query = e.target.value; }}
-    onKeyDown={e => { if (eq(e.key, "Enter")) { submitSearch(); } }}
-/>
-```
-
-### `onMount` Lifecycle & Cleanup
-
-`onMount` runs once when an element appears in the DOM; return a cleanup function to dispose timers or listeners when the element unmounts or SPA navigation swaps the page:
+Attach camelCase event props (`onClick`, `onInput`, `onChange`, `onSubmit`, `onKeyDown`, `onKeyUp`, `onFocus`, `onBlur`, `onScroll`, `onDragStart`, `onDragOver`, `onDrop`, `onDragEnd`) to any HTML element:
 
 ```csharp
-<div onMount={el => {
-    var timer = setInterval(() => { tick = tick + 1; }, 1000);
-    return () => { clearInterval(timer); };
-}}>
-    Elapsed: {tick}s
-</div>
-```
+// ui/pages/todo.lyncs
+public LynNode TodoApp() {
+    var items = state(new List<Dict> {
+        dict("id", 1, "text", "Read components guide", "done", false)
+    });
+    string draft = state("");
+    int nextId = state(2);
 
----
-
-## 4. Direct Server Functions (RPC)
-
-Any **lowercase `public` method** in a `.lyncs` file called from an event handler becomes a typed server RPC automatically:
-
-```csharp
-public Dict renameTask(int id, string title) {
-    var clean = Validator.Validate(dict("title", title), dict("title", "required|string|min:2"));
-    LynDb.Table("tasks").Where("id", id).Update(dict("title", clean["title"]));
-    return dict("ok", true, "title", clean["title"]);
-}
-
-public LynNode TaskTitle(int id, string initial) {
-    string title = state(initial);
-    string saved = state("");
+    int remaining = count(items, it => !truthy(get(it, "done")));
 
     return (
-        <div>
-            <input value={title} onInput={e => { title = e.target.value; }} />
-            <button onClick={() => {
-                var res = renameTask(id, title); // automatically awaits POST /_lyn/rpc!
-                saved = str(get(res, "title"));
-            }}>Save</button>
-            {truthy(saved) ? <small>Saved: {saved}</small> : null}
+        <section class="card">
+            <h1>Tasks ({remaining} left)</h1>
+            <form onSubmit={e => {
+                e.preventDefault();
+                string clean = trim(draft);
+                if (size(clean) > 0) {
+                    items = concat(items, dict("id", nextId, "text", clean, "done", false));
+                    nextId = nextId + 1;
+                    draft = "";
+                }
+            }}>
+                <input
+                    value={draft}
+                    placeholder="What needs to be done?"
+                    onInput={e => { draft = e.target.value; }}
+                />
+                <button type="submit">Add</button>
+            </form>
+            <ul>
+                {map(items, item => (
+                    <li key={get(item, "id")}>
+                        <label>
+                            <input
+                                type="checkbox"
+                                checked={truthy(get(item, "done"))}
+                                onChange={() => {
+                                    var id = get(item, "id");
+                                    items = map(items, x => eq(get(x, "id"), id)
+                                        ? withKey(x, "done", !truthy(get(x, "done")))
+                                        : x);
+                                }}
+                            />
+                            <span> {get(item, "text")}</span>
+                        </label>
+                        <button onClick={() => {
+                            var id = get(item, "id");
+                            items = filter(items, x => ne(get(x, "id"), id));
+                        }}>Remove</button>
+                    </li>
+                ))}
+            </ul>
+        </section>
+    );
+}
+```
+
+### `onMount` Lifecycle & Automatic Cleanup
+
+`onMount={el => ...}` runs once after the element mounts in the browser DOM. Return a zero-argument cleanup lambda to clear timers or listeners automatically when the element unmounts or SPA navigation leaves the page:
+
+```csharp
+public LynNode LiveClock() {
+    int seconds = state(0);
+
+    return (
+        <div onMount={el => {
+            var timer = setInterval(() => { seconds = seconds + 1; }, 1000);
+            return () => { clearInterval(timer); };
+        }}>
+            Page open for <strong>{seconds}</strong> seconds.
         </div>
     );
 }
 ```
 
-What happens under the hood:
-- No `async`/`await` required in your `.lyncs` handler — the compiler detects server RPC calls and emits `async` + `await __lyn.callServer("renameTask", [...])`.
-- `POST /_lyn/rpc` enforces the `X-Lyn-Rpc: 1` CSRF header, performs **strict type coercion** (invalid types return HTTP `400`), catches `ValidationError` (HTTP `422` with structured field errors readable via `fieldErrors(ex)`), and catches `HttpError` (custom status & message).
-- Multiple concurrent RPC calls support batching (`{ "batch": [...] }`).
-- Calling a **`private`** method from a browser handler is a **compile-time security error** — keep internal helper functions `private`.
+### HTML5 Drag-and-Drop
+
+Use `draggable="true"` with `onDragStart`, `onDragOver` (must call `e.preventDefault()` to allow drops), `onDrop`, and `onDragEnd`. See recipe 7 in [Common Snippets & Cookbook](snippets.md) and `examples/taskboard/ui/pages/index.lyncs` for a full board implementation.
 
 ---
 
-## 5. Reactive `call()` Wrapper (External APIs & Upload Progress)
+## 6. Direct Server Functions (RPC)
 
-Use `call(url, options)` or `call(callback)` for external HTTP requests, multipart `FormData` uploads with live 0–100% progress, or browser Promise APIs:
+When a browser event handler needs a database, filesystem, mailer, or secret API key, write a **lowercase `public` method** in the same `.lyncs` file and call it directly from the handler:
 
 ```csharp
-public LynNode AvatarUploader() {
-    var upload = call("/api/avatar", dict("method", "POST", "lazy", true));
+// ui/pages/rename.lyncs
+public Dict renameTask(int id, string title) {
+    var clean = validate(
+        dict("title", trim(title)),
+        stringMap("title", "required|string|min:2|max:120")
+    );
+    LynDb.Table("tasks").Where("id", id).Update(dict("title", clean["title"]));
+    return dict("ok", true, "title", clean["title"]);
+}
+
+public LynNode TaskTitleEditor(int id = 1, string initial = "Draft spec") {
+    string title = state(initial);
+    string saved = state("");
+    string err = state("");
 
     return (
-        <div>
+        <section class="card">
+            <input value={title} onInput={e => { title = e.target.value; err = ""; }} />
+            <button onClick={() => {
+                try {
+                    var res = renameTask(id, title);
+                    saved = str(get(res, "title"));
+                } catch (Exception ex) {
+                    var fe = fieldErrors(ex);
+                    err = truthy(get(fe, "title")) ? str(get(fe, "title")) : ex.Message;
+                }
+            }}>Save Title</button>
+            {truthy(err) ? <p style="color:#dc2626">{err}</p> : null}
+            {truthy(saved) ? <p>Saved: <strong>{saved}</strong></p> : null}
+        </section>
+    );
+}
+```
+
+What Lyn does automatically for `renameTask(id, title)`:
+1. **No `async`/`await` boilerplate**: The compiler detects the server call and generates `async (s, p, e) => { ... await __lyn.callServer("renameTask", [p.id, s.title]); }`.
+2. **CSRF header protection**: `POST /_lyn/rpc` requires `X-Lyn-Rpc: 1` and rejects cross-site `Sec-Fetch-Site` / mismatched `Origin` headers with HTTP `403`.
+3. **Strict parameter type coercion**: Passing `"not-a-number"` for `int id` fails cleanly with HTTP `400 Bad Request`.
+4. **Structured validation errors**: `validate(...)` throws `LynErrors.ValidationError` -> HTTP `422` with `{ "ok": false, "error": "...", "errors": { "title": "..." } }`, unpacked cleanly in the browser by `fieldErrors(ex)`.
+5. **RPC batching**: `POST /_lyn/rpc` also accepts `{ "batch": [ { "fn": "...", "args": [...] }, ... ] }` (up to 50 calls per request).
+6. **Declarative guards**: Add `[Auth]`, `[Auth("admin")]`, `[Permission("tasks.edit")]`, `[RateLimit(Max = 60, Per = 60)]`, or `[Middleware(typeof(MyMw))]` right above the method.
+
+---
+
+## 7. Reactive `call()` Wrapper (External APIs & Upload Progress)
+
+Use `call(url, options)` or `call(callback)` when calling external URLs, REST endpoints, or `multipart/form-data` uploads that need live `0–100%` progress tracking.
+
+```csharp
+// ui/pages/avatar.lyncs
+public LynNode AvatarUploader() {
+    var upload = call("/api/upload", dict("method", "POST", "lazy", true));
+
+    return (
+        <section class="card">
+            <h2>Upload Avatar</h2>
             <input type="file" onChange={e => {
                 var file = e.target.files[0];
                 if (file != null) {
@@ -136,28 +295,95 @@ public LynNode AvatarUploader() {
                     upload.run(fd);
                 }
             }} />
-            {upload.loading ? <p>Uploading: {upload.progress}%</p> : null}
-            {upload.error != null ? <p class="err">{upload.error}</p> : null}
-            {upload.data != null ? <p>Saved: {get(upload.data, "url")}</p> : null}
-        </div>
+            {upload.loading ? <p>Uploading: <strong>{upload.progress}%</strong></p> : null}
+            {upload.error != null ? <p style="color:#dc2626">{upload.error}</p> : null}
+            {upload.data != null ? <p>Saved: {get(upload.data, "name")} (HTTP {upload.status})</p> : null}
+        </section>
     );
 }
 ```
 
-Reactive properties exposed on `var req = call(...)`:
-- `req.data` — parsed JSON/text response payload
-- `req.status` — HTTP status code
-- `req.error` — error message if request failed
-- `req.loading` — boolean in-flight state
-- `req.progress` — upload/download percentage (`0`–`100`)
-- `req.run(bodyOrArgs...)` — trigger or re-run the request (with automatic race protection and abort on unmount)
+### `call()` Reactive Properties & Options
+
+| Member or Option | Type | Description |
+| --- | --- | --- |
+| `req.data` | `object?` | Parsed JSON or text response from the latest completed call |
+| `req.status` | `int` | HTTP status code (`200`, `201`, `422`, etc.) |
+| `req.error` | `string?` | Error message if the request failed |
+| `req.loading` | `bool` | `true` while the request is in flight |
+| `req.progress` | `int` | Upload/download completion percentage (`0` to `100`) |
+| `req.run(bodyOrArgs...)` | method | Triggers or re-runs the request (aborts stale races and cleans up on unmount) |
+| Option `method` | `string` | HTTP verb (`"GET"`, `"POST"`, `"PUT"`, `"DELETE"`) |
+| Option `body` | `object` | Default request payload (JSON object or `FormData`) |
+| Option `headers` | `Dict` | Extra request headers |
+| Option `credentials` | `string` | Fetch credentials mode (`"same-origin"`, `"include"`) |
+| Option `lazy` | `bool` | When `true`, waits until `req.run(...)` is called instead of running on mount |
 
 ---
 
-## 6. Escaping, Trusted HTML & Security Rules
+## 8. Where Does Each Line Run? & What Reaches the Browser
 
-1. **Auto-escaping by default**: `{expr}` in JSX text and attributes is always HTML-escaped.
-2. **Trusted HTML**: use `<div html={trustedHtml} />` on an **empty element** (no children allowed).
-3. **URL sanitization**: `href`, `src`, `action`, `formaction`, `poster`, `cite`, `data` automatically neutralize `javascript:`, `vbscript:`, and `data:text/html` to `about:invalid#lyn-blocked` (safe `http:`, `https:`, `mailto:`, `tel:`, `sms:`, `blob:`, and `data:image/*` are allowed).
-4. **Compile-time XSS guards**: lowercase `onclick={expr}` (and any dynamic `on*={expr}` lowercase event attribute) and `srcdoc={expr}` are **compile errors**.
-5. **Granular RBAC in JSX**: `<button permission="tasks.delete">Delete</button>` checks `Permissions.Check(...)` during SSR (removing the element completely if unauthorized and **never** emitting `permission=` into HTML) and re-checks during browser hydration via `<meta name="lyn-permissions">`. See [Admin Console & Granular RBAC](admin.md).
+| Component Piece | Executes On | Sent to Browser? |
+| --- | --- | --- |
+| Static component (no state, no events) | Server SSR only | Finished HTML only (**0 bytes** of component JS) |
+| `state(...)` initial expression | Server SSR once | Initial value serialized as JSON inside `data-pe-state` |
+| Derived local reading state | Server SSR + Browser JS | Compiled expression shipped in `__lyn.register(...)` |
+| Plain server local NOT read by browser | Server SSR only | **Never sent** to the browser |
+| Plain server local read by handler/reactive JSX | Server SSR -> Props | Serialized into `data-pe-state` `props` |
+| Lowercase `public` method called in handler | Server RPC (`/_lyn/rpc`) | Only function name + arguments sent; C# body **never** leaves server |
+| Lowercase `private` method | Server only | Compile error if referenced from browser code |
+
+> **What Reaches the Browser (Security):**
+> When browser code reads a component prop or local variable (for example `user`), the entire value is serialized to JSON so the browser can use it. Never pass raw database rows containing `password_hash` or API secrets as props read by browser handlers — strip sensitive fields first (`LynAuth.StripPassword(row)` or `Model.Hidden("password_hash")`).
+
+---
+
+## 9. Security Defaults Built Into the Compiler
+
+1. **Auto-escaping by default**: `{expr}` escapes `&`, `<`, `>`, `"`, and `'` on both server and client.
+2. **Trusted raw HTML**: `<div html={trustedHtml} />` inserts unescaped HTML only on an **empty element** (no children). Never pass untrusted user input to `html={...}` without sanitizing it first.
+3. **URL sanitization**: Dynamic `href`, `src`, `action`, `formaction`, `xlink:href`, `poster`, `cite`, `background`, `data`, `ping`, `manifest`, `codebase`, `longdesc`, `lowsrc`, and `dynsrc` attributes automatically neutralize `javascript:`, `vbscript:`, and non-image `data:` URLs (such as `data:text/html`) to `about:invalid#lyn-blocked`. Safe `http:`, `https:`, `mailto:`, `tel:`, relative paths, and `data:image/*` URLs are preserved.
+4. **Compile-time XSS guards**: Lowercase dynamic event attributes like `<button onclick={x}>` and dynamic `<iframe srcdoc={x}>` are **compile errors**.
+5. **Private method boundary**: Calling a `private` server method from an event handler fails at compile time.
+6. **Granular RBAC in JSX**: `<button permission="tasks.delete">` checks `Permissions.Allowed("tasks.delete")` during SSR (omitting the element completely when denied and **never** writing `permission="..."` to HTML) and re-checks during reactive browser renders via `<meta name="lyn-permissions">`. See [Admin Console & Granular RBAC](admin.md).
+
+---
+
+## Common Mistakes & Troubleshooting
+
+**Putting `state()` inside an `if` block or loop**
+`Analyzer` only detects `state()`, `context()`, `live()`, and `call()` at the **top level** of the component body. Always declare all reactive hooks at the top of the method, then branch in your JSX (`{show ? <Panel /> : null}`).
+
+**Writing JavaScript template literals `` `Count: ${count}` ``**
+Roslyn compiles `.lyncs` files as C#. Always write C# interpolated strings: `$"Count: {count}"`.
+
+**Mutating a `List` or `Dict` directly inside an event handler**
+Writing `items.Add(x)` does not trigger a reactive re-render and does not exist on JavaScript arrays. Reassign with the non-mutating stdlib helpers: `items = concat(items, x);`, `items = filter(items, ...);`, `obj = withKey(obj, "key", val);`.
+
+**`Server function helper() is private and cannot be called from browser code`**
+Either mark the method `public` (and add `[Auth]` / `validate(...)` if it mutates data) or call it from another `public` server function.
+
+**`<button onclick={...}>` fails compilation**
+Always use camelCase event names: `onClick`, `onInput`, `onChange`, `onSubmit`.
+
+**Calling `new SqlConnection()` or `new FileStream()` inside `onClick`**
+Browser event handlers compile to JavaScript and cannot instantiate server-only .NET classes. Put database and file I/O inside a lowercase `public` server function and call that function from `onClick`.
+
+---
+
+## Practice Exercise (Try It Yourself)
+
+Build `ui/pages/tip_calculator.lyncs` with:
+1. Two `state()` variables: `double bill = state(42.50);` and `int tipPct = state(18);`.
+2. Two derived locals: `double tipAmount = bill * tipPct / 100.0;` and `double grandTotal = bill + tipAmount;`.
+3. Inputs to change `bill` (`onInput={e => { bill = toDouble(e.target.value); }}`) and buttons for `15%`, `18%`, and `20%`.
+4. Format currency cleanly with `${formatNumber(grandTotal, 2)}` and inspect the tiny emitted JS with `./bin/lyncs compile ui/pages/tip_calculator.lyncs --js`.
+
+---
+
+## Next Steps
+
+- [C# in the Browser (`__pe.cs.*` Stdlib)](browser-stdlib.md) — every C# helper available in reactive expressions and handlers.
+- [Pages, Layouts & SPA Navigation](pages.md) — organize components into multi-page routes and layouts.
+- [Shared Context & Z-Index](context.md) — share reactive state across separate islands.
+- [Pre-Built UI Components](ui-components.md) — drop in `DataTable`, `VirtualList`, `Pagination`, and `CrudPanel`.

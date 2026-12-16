@@ -1,85 +1,267 @@
-# The `lyncs` CLI
+# CLI & Scaffolding (`lyncs`)
 
-`lyncs` is the single command-line tool for scaffolding, compiling, serving, inspecting, and managing Lyn C# projects.
+**What You'll Learn:** Every command, alias, flag, and exit code supported by the `lyncs` CLI — from scaffolding new projects and type-checking `.lyncs` files in CI to running background queues, scheduled cron tasks, UI Kit installs, and the built-in LSP 3.17 server.
+
+`lyncs` is the single command-line tool for creating, compiling, serving, inspecting, and operating Lyn C# applications. It has zero external NuGet dependencies and runs everywhere the .NET SDK runs (macOS, Linux, and Windows).
+
+---
+
+## Running `lyncs`
+
+Build the Release CLI once from the repository root:
 
 ```bash
-# Run via the repo wrapper
+dotnet build src/Lyn.Cs.Cli/Lyn.Cs.Cli.csproj -c Release
+```
+
+Then invoke commands using the wrapper script or directly through `dotnet`:
+
+```bash
+# Fast wrapper (uses Release DLL automatically once built)
 ./bin/lyncs <command> [options]
 
-# Or directly via dotnet
+# Or run directly via dotnet without building first
 dotnet run --project src/Lyn.Cs.Cli -- <command> [options]
 ```
 
-## Project Scaffolding & Code Generation
+To inspect your installed version or print help:
 
-### `lyncs new <app-name> [--minimal|--api|--saas]`
-Creates a new Lyn C# project directory with `lyn.json`, `ui/pages/`, `ui/api/`, and `public/`:
-- **default** — Full-stack layout + interactive home page + sample API endpoint + CSS.
-- `--minimal` — Single interactive `ui/pages/index.lyncs` + `lyn.json`.
-- `--api` — JSON API starter with health check endpoint.
-- `--saas` — SaaS starter with `[Auth]`, `[Permission]`, and `[Admin]` endpoints.
-
-### `lyncs make <Name>` / `lyncs make:component <Name>` / `lyncs make:page <path>`
-Scaffolds a new `.lyncs` component or page file:
 ```bash
-./bin/lyncs make:component UserBadge
-./bin/lyncs make:page settings/profile
+./bin/lyncs version
+# lyn-cs 0.1.0 (.NET 11.0.0)
+
+./bin/lyncs help
 ```
 
-## Development Server & Compilation
+---
 
-### `lyncs serve [options]` *(alias: `dev`)*
-Starts the built-in HTTP `DevServer` with automatic Roslyn hot reloading, static file serving, SSE live hub, and **Lyn Studio** (`/_lyn/studio`).
+## Quick Command Summary
+
+| Command | Alias | Purpose |
+| --- | --- | --- |
+| `lyncs new <dir>` | — | Scaffold a new project (`default`, `--minimal`, `--api`, `--saas`) |
+| `lyncs serve [dir]` | `dev` | Start standalone HTTP server with hot reload, Studio, and optional Admin |
+| `lyncs check [dir]` | — | Parse, analyze, and Roslyn-compile every `.lyncs` file (`text`, `json`, `github`) |
+| `lyncs list [dir]` | `routes` | List discovered pages, `[Route]` endpoints, and server RPCs (`--json`) |
+| `lyncs compile <file>` | — | Print generated C# class (default) or tree-shaken ES2020 JS (`--js`) |
+| `lyncs cache [dir]` | — | Pre-compile all `.lyncs` files into `.lyn-cache` |
+| `lyncs clear [dir]` | — | Delete `.lyn-cache` |
+| `lyncs make:component <Name>` | `make` | Scaffold `ui/components/<Name>.lyncs` |
+| `lyncs make:page <Name>` | — | Scaffold `ui/pages/<name>.lyncs` |
+| `lyncs ui:list` | — | List built-in UI Kit components |
+| `lyncs ui:add <Name> [dir]` | — | Copy a UI Kit component into `ui/components/` (`--force`) |
+| `lyncs ui:export [out] [dir]` | — | Export `ui/components/*.lyncs` into a portable JSON bundle |
+| `lyncs ui:install <file> [dir]` | — | Install a JSON component bundle into `ui/components/` (`--force`) |
+| `lyncs queue:work` | — | Process all currently due jobs in `LynQueue` |
+| `lyncs queue:status` | — | Print JSON queue statistics (`queued`, `running`, `completed`, `failed`) |
+| `lyncs queue:failed` | — | Print JSON list of dead-letter failed jobs |
+| `lyncs queue:retry <id or all>` | — | Re-queue one failed job or all failed jobs |
+| `lyncs schedule:list` | — | Print registered 5-field cron tasks |
+| `lyncs schedule:run` | — | Execute all cron tasks due in the current minute |
+| `lyncs split:plan [dir]` | — | Print JSON topology of `[Service("...")]` RPC groups |
+| `lyncs lsp` | — | Start built-in LSP 3.17 server over stdio |
+| `lyncs version` | `-v`, `--version` | Show `lyn-cs` and `.NET` runtime versions |
+| `lyncs help` | `-h`, `--help` | Show CLI usage summary |
+
+---
+
+## Project Scaffolding & Code Generation
+
+### `lyncs new <app-name> [preset]`
+
+Creates a ready-to-run project directory containing `lyn.json`, `public/style.css`, `ui/pages/`, and `ui/api/`:
+
+```bash
+./bin/lyncs new my-app           # Full-stack starter (layout + interactive index)
+./bin/lyncs new tiny-app --minimal
+./bin/lyncs new my-api --api     # JSON API starter with GET /api/ping
+./bin/lyncs new my-saas --saas   # Full-stack UI + GET /api/ping API starter
+```
+
+### `lyncs make:component` and `lyncs make:page`
+
+Generate a clean `.lyncs` component or page boilerplate quickly:
+
+```bash
+# Creates ui/components/UserBadge.lyncs with public LynNode UserBadge()
+./bin/lyncs make:component UserBadge
+
+# Creates ui/pages/profile.lyncs with public LynNode Profile() -> GET /profile
+./bin/lyncs make:page Profile
+
+# Target a specific project folder as the second argument
+./bin/lyncs make:page Settings ./my-app
+```
+
+---
+
+## Development Server, Compilation & Inspection
+
+### `lyncs serve [dir] [options]` *(alias: `dev`)*
+
+Starts `Lyn.Http.DevServer` (zero-dependency HTTP/1.1 + SSE server built on `TcpListener`) with automatic Roslyn hot reload, static asset serving, `/_lyn/health`, and loopback-protected **Lyn Studio** (`/_lyn/studio`).
 
 | Flag | Default | Description |
-|------|---------|-------------|
-| `--dir <path>` | `.` | Project root containing `lyn.json` |
-| `--host <ip>` | `127.0.0.1` | Bind address |
-| `--port <num>` | `8080` | HTTP port |
-| `--prod` | `false` | Production mode (disables Studio & hot reload) |
-| `--service <name>` | *(none)* | Run only `[Service("<name>")]` functions (microservice worker mode) |
-| `--admin` | `false` | Enable `/_lyn/admin` console |
+| --- | --- | --- |
+| `[dir]` or `--dir <path>` | `.` | Project root containing `lyn.json` |
+| `--host <ip>` | `127.0.0.1` | Bind IP address (use `0.0.0.0` inside containers) |
+| `--port <num>` | `8085` | HTTP port number |
+| `--prod` | `false` | Marks environment production (disables hot reload and Studio; enforces `LYN_APP_SECRET` and fail-closed Admin) |
+| `--admin` | `false` | Forces `/_lyn/admin` enabled (also enabled automatically in dev when `[Admin]` routes exist) |
+| `--service` | `false` | Service-only microservice node; requires `LYN_SERVICE_SECRET` to verify signed calls |
+| `--split=<name>=<url>,...` | *(none)* | Registers remote microservice targets (e.g. `--split=billing=http://127.0.0.1:8091`) |
 
-### `lyncs check [dir] [--format json]`
-Parses, analyzes, and Roslyn-compiles every `.lyncs` file in the project, verifying cross-file component references and security rules. Prints diagnostics with original `.lyncs` `file:line:column` coordinates (or structured JSON for CI with `--format json`). Exits non-zero on any error.
+Example:
+
+```bash
+./bin/lyncs serve --dir examples/taskboard --admin --port 8080
+```
+
+Expected output:
+
+```text
+Lyn C# 0.1.0 serving /path/to/lyn-cs/examples/taskboard (.NET 11.0.0)
+  App:           http://127.0.0.1:8080/
+  Studio:        http://127.0.0.1:8080/_lyn/studio (loopback clients only)
+  Lyn Admin UI:  http://127.0.0.1:8080/_lyn/admin
+  Health:        http://127.0.0.1:8080/_lyn/health
+```
+
+### `lyncs check [dir] [--format text|json|github]`
+
+Runs the complete compiler pipeline across every `.lyncs` file (and `src/*.cs`): JSX parser -> Analyzer -> security checks (`onclick`, `srcdoc`, private RPC calls) -> cross-file component verification -> in-process Roslyn compilation. Exits `0` on success and `1` on any diagnostic.
+
+```bash
+# Human-readable terminal output (default)
+./bin/lyncs check my-app
+# OK: 4 .lyncs files compiled cleanly (4 components, 3 pages, 1 endpoints)
+
+# Machine-readable JSON for editor plugins or scripts
+./bin/lyncs check my-app --format json
+
+# GitHub Actions inline PR annotations
+./bin/lyncs check my-app --format github
+# ::error file=ui/pages/index.lyncs,line=14,col=5::Unknown component <MissingCard>
+```
+
+#### Using `lyncs check` in GitHub Actions CI
+
+```yaml
+# .github/workflows/ci.yml
+name: Lyn C# Check
+on: [push, pull_request]
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+      - run: dotnet build src/Lyn.Cs.Cli/Lyn.Cs.Cli.csproj -c Release
+      - run: ./bin/lyncs check ./my-app --format github
+```
 
 ### `lyncs list [dir] [--json]` *(alias: `routes`)*
-Lists every discovered page route, JSON/multipart `[Route]` endpoint, and public server RPC method.
 
-### `lyncs compile <file.lyncs> [--js|--cs]`
-Inspects the compiled output of a single `.lyncs` file:
-- `--cs` *(default)* — prints the generated C# SSR class (`Lyn.Compiled.*`).
-- `--js` — prints the emitted minimal browser JS bundle (`__lyn.register(...)`) and tree-shaken module/helper list.
+Prints every discovered page route, `[Route]` endpoint, and public server RPC method with its parameter signature:
 
-### `lyncs cache [dir]` / `lyncs clear [dir]`
-- `cache` — pre-compiles every `.lyncs` file and writes generated `.cs`/`.js` metadata into `.lyn-cache`.
-- `clear` — deletes `.lyn-cache`.
+```bash
+./bin/lyncs list examples/taskboard
+./bin/lyncs list examples/taskboard --json
+```
 
-## Pre-Built UI Kit
+### `lyncs compile <file.lyncs> [--js]`
 
-| Command | Description |
-|---------|-------------|
-| `lyncs ui:list` | Lists built-in UI components (`DataTable`, `VirtualList`, `Pagination`, `CrudPanel`). |
-| `lyncs ui:add <Name> [--dir <dir>] [--force]` | Copies the component `.lyncs` source into `ui/components/<Name>.lyncs` so you own and can edit it. |
-| `lyncs ui:export <out.json> [--dir <dir>]` | Packages `ui/components/*.lyncs` into a portable JSON component bundle. |
-| `lyncs ui:install <bundle.json> [--dir <dir>] [--force]` | Installs components from a local JSON bundle into `ui/components/`. |
+Inspects exactly what the compiler generates for a single `.lyncs` file — great for learning how Lyn turns JSX and C# into SSR code and browser JS:
 
-## Queue, Scheduler & Microservices
+```bash
+# View generated C# class (Lyn.Compiled.* : LynBase)
+./bin/lyncs compile examples/taskboard/ui/pages/index.lyncs
 
-| Command | Description |
-|---------|-------------|
-| `lyncs queue:work [--queue default] [--once] [--max 100]` | Runs durable background queue worker(s). |
-| `lyncs queue:status` | Prints queued, running, completed, and failed counts. |
-| `lyncs queue:failed` | Lists dead-letter failed jobs with IDs and last errors. |
-| `lyncs queue:retry <job-id\|all>` | Re-queues one failed job or all failed jobs. |
-| `lyncs schedule:list` | Lists registered cron tasks and expressions. |
-| `lyncs schedule:run` | Evaluates and executes all tasks due for the current minute. |
-| `lyncs split:plan [dir]` | Inspects `[Service("...")]` annotations and prints a production deployment / routing plan (`LYN_SERVICE` + `LYN_SPLIT_SERVICES`). |
+# View emitted minimal ES2020 browser JS (__lyn.register(...))
+./bin/lyncs compile examples/taskboard/ui/pages/index.lyncs --js
+```
 
-## Editor Tooling & Version
+### `lyncs cache [dir]` and `lyncs clear [dir]`
 
-| Command | Description |
-|---------|-------------|
-| `lyncs lsp` | Starts the built-in LSP 3.17 JSON-RPC 2.0 server over stdio. |
-| `lyncs version` | Prints `lyn-cs` and `.NET` runtime versions. |
-| `lyncs help` | Prints CLI usage summary. |
+- `cache` compiles every `.lyncs` file and writes generated `.cs` files into `Config.CacheDir` (`.lyn-cache` by default).
+- `clear` deletes the `.lyn-cache` directory cleanly.
+
+---
+
+## Pre-Built UI Kit Commands
+
+See [Pre-Built UI Components](ui-components.md) for full prop references.
+
+```bash
+# List available built-in components
+./bin/lyncs ui:list
+
+# Copy DataTable into my-app/ui/components/DataTable.lyncs
+./bin/lyncs ui:add DataTable my-app
+
+# Overwrite an existing component file
+./bin/lyncs ui:add DataTable my-app --force
+
+# Package all ui/components/*.lyncs into a shareable JSON bundle
+./bin/lyncs ui:export team-kit.json my-app
+
+# Install a JSON bundle into another project
+./bin/lyncs ui:install team-kit.json other-app
+```
+
+---
+
+## Queue, Scheduler, Microservices & LSP
+
+```bash
+# Background jobs (LynQueue)
+./bin/lyncs queue:work
+./bin/lyncs queue:status
+./bin/lyncs queue:failed
+./bin/lyncs queue:retry job_a1b2c3d4
+./bin/lyncs queue:retry all
+
+# Cron scheduler (LynSchedule)
+./bin/lyncs schedule:list
+./bin/lyncs schedule:run
+
+# Microservices topology ([Service("...")])
+./bin/lyncs split:plan my-app
+
+# Built-in LSP 3.17 server over stdio (used by VS Code, Neovim, Zed, Helix)
+./bin/lyncs lsp
+```
+
+---
+
+## Common Mistakes & Troubleshooting
+
+**`./bin/lyncs ui:add DataTable --dir my-app` fails or writes into the current directory**
+`ui:add`, `ui:export`, and `ui:install` take the project directory as a **positional argument**, not `--dir`. Run `./bin/lyncs ui:add DataTable my-app`.
+
+**`A service node (--service / "service_only": true) needs LYN_SERVICE_SECRET`**
+Service-only nodes refuse to start without a shared HMAC secret so nobody on your network can spoof internal service RPCs. Set `LYN_SERVICE_SECRET` in your environment or `.env` before running `lyncs serve --service`.
+
+**`WARNING: LYN_APP_SECRET is not set` when using `--prod`**
+In production mode (`--prod`), `LynAuth` refuses to sign or verify session cookies with a temporary dev key. Generate a 32+ byte random hex string and export `LYN_APP_SECRET`.
+
+**`Unknown command` typo**
+Notice that `queue:*`, `schedule:*`, `split:*`, `ui:*`, and `make:*` use a colon (`:`) separator. Run `./bin/lyncs help` anytime to see the full list.
+
+---
+
+## Practice Exercise (Try It Yourself)
+
+1. Run `./bin/lyncs compile examples/site/ui/pages/about.lyncs --js` and notice that it prints **nothing** (0 bytes of JS because the About page is purely static!).
+2. Now run `./bin/lyncs compile examples/taskboard/ui/pages/index.lyncs --js` and observe the compact `__lyn.register("TaskBoard", ...)` output.
+3. Run `./bin/lyncs check examples/taskboard --format json` and inspect the structured JSON output.
+
+---
+
+## Next Steps
+
+- [Getting Started, Config & `.env`](getting-started.md) — walkthrough of building your first app.
+- [Editor Setup (`lyncs lsp`)](editors.md) — hook `lyncs lsp` into VS Code, Rider, Neovim, Zed, or Helix.
+- [Lyn Studio, Hot Reload, LSP 3.17 & Testing](studio-lsp-testing.md) — developer dashboard and automated test runners.
