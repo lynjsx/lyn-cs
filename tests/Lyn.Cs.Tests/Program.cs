@@ -4,12 +4,21 @@ using Lyn.Cs.Tests;
 using Lyn.Http;
 using static Lyn.Cs.Tests.TestRunner;
 
+// Each file starts from a fresh process state (B4): no connection, grant cache or rate bucket carries over
 CompilerTests.Run();
+Lyn.Testing.LynReset.All();
 RuntimeHttpTests.Run();
+Lyn.Testing.LynReset.All();
 BatteriesTests.Run();
+Lyn.Testing.LynReset.All();
 AdminAndRbacTests.Run();
+Lyn.Testing.LynReset.All();
 CliLspUiKitTests.Run();
+Lyn.Testing.LynReset.All();
 DemoAppsTests.Run();
+Lyn.Testing.LynReset.All();
+CommonHardeningTests.Run();
+Lyn.Testing.LynReset.All();
 
 // Live DevServer + Node.js E2E test against examples/taskboard!
 Suite("Live DevServer + Node.js Browser Hydration & HTML5 DnD E2E", () =>
@@ -24,21 +33,16 @@ Suite("Live DevServer + Node.js Browser Hydration & HTML5 DnD E2E", () =>
         using var server = new DevServer(app, "127.0.0.1", 0);
         server.Start();
 
-        var psi = new ProcessStartInfo("node")
-        {
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false
-        };
+        var psi = new ProcessStartInfo("node");
         psi.ArgumentList.Add(nodeTest);
         psi.ArgumentList.Add(server.BaseUrl);
-        using var proc = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start node");
-        string stdout = proc.StandardOutput.ReadToEnd();
-        string stderr = proc.StandardError.ReadToEnd();
-        proc.WaitForExit();
+        // A hard limit: a Node child that never exits must fail the test, not hang the suite (and CI)
+        var run = Lyn.Util.ChildProcess.Run(psi, null, TimeSpan.FromSeconds(120));
+        string stdout = run.Stdout;
+        string stderr = run.Stderr;
 
-        if (proc.ExitCode != 0)
-            throw new InvalidOperationException($"Node E2E failed (exit {proc.ExitCode}):\n{stdout}\n{stderr}");
+        if (run.ExitCode != 0)
+            throw new InvalidOperationException($"Node E2E failed (exit {run.ExitCode}):\n{stdout}\n{stderr}");
         AssertContains(stdout, "PASSED!");
     });
 });

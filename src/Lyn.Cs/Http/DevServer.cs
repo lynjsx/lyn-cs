@@ -71,9 +71,22 @@ public sealed class DevServer : IDisposable
                 using var stream = client.GetStream();
                 string remoteIp = (client.Client.RemoteEndPoint as IPEndPoint)?.Address.ToString() ?? "127.0.0.1";
 
-                var req = await ReadHttpRequestAsync(stream, remoteIp, _app.Config.MaxBodyBytes, ct);
+                var req = await ReadHttpRequestAsync(stream, remoteIp, _app.Config, ct);
                 if (req is null) return;
 
+                if (req.DeclaredBodyTooLarge)
+                {
+                    var tooLarge = LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = "Request body too large" }, 413);
+                    await WriteHttpResponseAsync(stream, false, tooLarge, ct);
+                    // Close politely: stop sending, then discard what the client is still sending for a moment, so
+                    // closing with unread data doesn't reset the connection before the client reads the 413
+                    client.Client.Shutdown(SocketShutdown.Send);
+                    using var drain = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    drain.CancelAfter(2000);
+                    var sink = new byte[16384];
+                    try { while (await stream.ReadAsync(sink, drain.Token) > 0) { } } catch (Exception) { }
+                    return;
+                }
                 var res = _app.Handle(req);
                 await WriteHttpResponseAsync(stream, req.Method == "HEAD", res, ct);
             }
@@ -81,7 +94,7 @@ public sealed class DevServer : IDisposable
         }
     }
 
-    private static async Task<LynRequest?> ReadHttpRequestAsync(NetworkStream stream, string remoteIp, long maxBodyBytes, CancellationToken ct)
+    internal static async Task<LynRequest?> ReadHttpRequestAsync(Stream stream, string remoteIp, LynConfig config, CancellationToken ct)
     {
         var headerBuf = new MemoryStream();
         byte[] tmp = new byte[4096];
@@ -122,7 +135,14 @@ public sealed class DevServer : IDisposable
         if (headers.TryGetValue("content-length", out var clStr))
             long.TryParse(clStr.Trim(), out contentLength);
 
-        long cap = maxBodyBytes > 0 ? maxBodyBytes + 1024 : 20L * 1024L * 1024L;
+        // A body declared larger than the route's limit (1 MiB for JSON/RPC, MaxBodyBytes otherwise) is not read
+        // at all: the caller answers 413 at once. Otherwise never more than the limit plus one byte is buffered.
+        string targetPath = rawTarget.Split('?', 2)[0];
+        headers.TryGetValue("content-type", out var ctype);
+        long limit = config.BodyLimitFor(targetPath, ctype);
+        if (limit > 0 && contentLength > limit)
+            return new LynRequest(method, rawTarget, null, headers, Array.Empty<byte>(), remoteIp) { DeclaredBodyTooLarge = true };
+        long cap = limit > 0 ? limit + 1 : 20L * 1024L * 1024L;
         byte[] bodyBytes;
         if (contentLength > 0)
         {

@@ -116,6 +116,14 @@ public static class Permissions
 
     public static void ClearCache() => Cache.Clear();
 
+    /// <summary>Called when LynDb connects to, registers or drops a database: cached grants and the "tables
+    /// ensured" flag came from the previous one.</summary>
+    public static void ResetDatabaseCaches()
+    {
+        Cache.Clear();
+        _tablesEnsured = false;
+    }
+
     public static void Reset()
     {
         DefinedMap.Clear();
@@ -172,12 +180,13 @@ public static class Permissions
         if (ov is not null) return new List<string>(ov);
         if (target is null) return new List<string>();
 
-        string? cacheKey = UserCacheKey(target);
+        object? inline = ExtractField(target, "permissions");
+        // Inline grants are part of the user value itself, which the id/role key doesn't capture: not cached
+        string? cacheKey = inline is null ? UserCacheKey(target) : null;
         if (cacheKey is not null && Cache.TryGetValue(cacheKey, out var cached))
             return new List<string>(cached);
 
         var perms = new List<string>();
-        object? inline = ExtractField(target, "permissions");
         if (inline is IEnumerable en && inline is not string)
         {
             foreach (object? p in en)

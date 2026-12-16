@@ -37,7 +37,6 @@ public sealed class AdminPanel
     };
     private static readonly string[] ProxyHeaders = { "forwarded", "x-forwarded-for", "x-forwarded-host", "x-real-ip" };
     private static readonly ConcurrentDictionary<string, Queue<long>> LoginAttempts = new(StringComparer.Ordinal);
-    private static string? _dummyHash;
 
     public delegate object? Authenticator(string identifier, string password, LynRequest request);
 
@@ -100,7 +99,8 @@ public sealed class AdminPanel
         if (string.IsNullOrEmpty(token)) return null;
         try
         {
-            var decoded = LynAuth.DecodeSession(token);
+            // Only a token minted for the Admin cookie: an app session or a Bearer API token is refused
+            var decoded = LynAuth.VerifyToken(LynAuth.AdminPurpose, token);
             return decoded is null ? null : NormalizeUser(decoded);
         }
         catch { return null; }
@@ -143,7 +143,7 @@ public sealed class AdminPanel
         {
             var err = RequireAdminCall(req);
             if (err is not null) return WithSecurityHeaders(err);
-            return WithSecurityHeaders(ApiLogout());
+            return WithSecurityHeaders(ApiLogout(req));
         }
 
         bool isApi = sub.StartsWith("/api/", StringComparison.Ordinal);
@@ -509,7 +509,8 @@ public sealed class AdminPanel
         }
         catch (Exception ex)
         {
-            string msg = _cfg.AllowLoopbackDev || _project.Config.Dev ? ex.Message : "Internal Server Error";
+            string msg = ShowErrorDetails() ? ex.Message : "Internal Server Error";
+            if (!ShowErrorDetails()) Console.Error.WriteLine("[lyn] admin error: " + ex);
             return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = msg }, 500);
         }
     }
@@ -593,11 +594,11 @@ public sealed class AdminPanel
             {
                 if (target.Registered is not null) return target.Registered.Handler(new Dictionary<string, object?>(args), req);
                 if (target.AdminFn is not null)
-                    return _project.ServerRegistry.InvokeNamed(target.AdminFn.Name, target.AdminFn.Instance, target.AdminFn.Method, target.AdminFn.Params, target.AdminFn.Auth, target.AdminFn.Permissions, target.AdminFn.RateLimit, args, rawUser, req.RemoteAddr, req);
+                    return _project.ServerRegistry.InvokeNamed(target.AdminFn.Name, target.AdminFn.Instance, target.AdminFn.Method, target.AdminFn.Params, target.AdminFn.Auth, target.AdminFn.Permissions, target.AdminFn.RateLimit, args, rawUser, req.ClientIp, req);
                 if (target.Rpc is not null)
-                    return _project.ServerRegistry.InvokeNamed(target.Rpc.Name, target.Rpc.Target, target.Rpc.Method, target.Rpc.Params, target.Rpc.Auth, target.Rpc.Permissions, target.Rpc.RateLimit, args, rawUser, req.RemoteAddr, req);
+                    return _project.ServerRegistry.InvokeNamed(target.Rpc.Name, target.Rpc.Target, target.Rpc.Method, target.Rpc.Params, target.Rpc.Auth, target.Rpc.Permissions, target.Rpc.RateLimit, args, rawUser, req.ClientIp, req);
                 if (target.Endpoint is not null)
-                    return _project.ServerRegistry.InvokeNamed(target.Endpoint.Name, target.Endpoint.Instance, target.Endpoint.Method, target.Endpoint.FnParams, target.Endpoint.Auth, target.Endpoint.Permissions, target.Endpoint.RateLimit, args, rawUser, req.RemoteAddr, req);
+                    return _project.ServerRegistry.InvokeNamed(target.Endpoint.Name, target.Endpoint.Instance, target.Endpoint.Method, target.Endpoint.FnParams, target.Endpoint.Auth, target.Endpoint.Permissions, target.Endpoint.RateLimit, args, rawUser, req.ClientIp, req);
                 throw new LynErrors.HttpError("No handler bound for " + id, 500);
             });
             sw.Stop();
@@ -621,7 +622,8 @@ public sealed class AdminPanel
         }
         catch (Exception ex)
         {
-            string msg = _cfg.AllowLoopbackDev || _project.Config.Dev ? ex.Message : "Internal Server Error";
+            string msg = ShowErrorDetails() ? ex.Message : "Internal Server Error";
+            if (!ShowErrorDetails()) Console.Error.WriteLine("[lyn] admin error: " + ex);
             return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["status"] = 500, ["error"] = msg, ["durationMs"] = Math.Round(sw.Elapsed.TotalMilliseconds, 2) }, 500);
         }
     }
@@ -737,7 +739,7 @@ public sealed class AdminPanel
         if (req.Method != "POST")
             return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = "Method Not Allowed" }, 405);
 
-        if (IsLoginRateLimited(req.RemoteAddr))
+        if (IsLoginRateLimited(req.ClientIp))
             return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = "Too many login attempts; please wait a minute" }, 429);
 
         var body = req.JsonMap();
@@ -771,9 +773,7 @@ public sealed class AdminPanel
             if (found is not null) user = NormalizeUser(found);
             else
             {
-                // Timing mitigation
-                _dummyHash ??= LynAuth.HashPassword("lyn-dummy-timing-password", 10_000);
-                LynAuth.VerifyPassword(password, _dummyHash);
+                // LynAuth.Attempt already ran a dummy check at the default cost for an unknown account
             }
         }
 
@@ -783,9 +783,9 @@ public sealed class AdminPanel
         if (!string.IsNullOrEmpty(_cfg.Ability) && !LynAuth.Can(_cfg.Ability, user))
             return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = "Forbidden" }, 403);
 
-        string token = LynAuth.EncodeSession(user, SessionTtlSeconds);
+        string token = LynAuth.SignToken(LynAuth.AdminPurpose, user, SessionTtlSeconds);
         return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = true, ["user"] = user })
-            .WithCookie(SessionCookie, token, (int)SessionTtlSeconds, "/", httpOnly: true, secure: LynConfig.IsProductionEnv(), sameSite: "Lax");
+            .WithCookie(SessionCookie, token, (int)SessionTtlSeconds, "/", httpOnly: true, secure: LynResponse.SecureCookieFor(req), sameSite: "Lax");
     }
 
     private LynResponse ApiDevLogin(LynRequest req)
@@ -804,18 +804,25 @@ public sealed class AdminPanel
         if (chosen is null)
             return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = "Admin account not found" }, 404);
 
-        string token = LynAuth.EncodeSession(chosen, SessionTtlSeconds);
+        string token = LynAuth.SignToken(LynAuth.AdminPurpose, chosen, SessionTtlSeconds);
         return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = true, ["user"] = chosen })
-            .WithCookie(SessionCookie, token, (int)SessionTtlSeconds, "/", httpOnly: true, secure: false, sameSite: "Lax");
+            .WithCookie(SessionCookie, token, (int)SessionTtlSeconds, "/", httpOnly: true, secure: LynResponse.SecureCookieFor(req), sameSite: "Lax");
     }
 
-    private LynResponse ApiLogout() =>
-        LynResponse.Json(new Dictionary<string, object?> { ["ok"] = true })
-            .WithCookie(SessionCookie, "", 0, "/", httpOnly: true, secure: LynConfig.IsProductionEnv(), sameSite: "Lax");
+    private LynResponse ApiLogout(LynRequest req)
+    {
+        // Ends the session on the server too: a copy of the cookie kept elsewhere no longer signs in
+        LynAuth.RevokeToken(req.Cookie(SessionCookie));
+        return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = true })
+            .WithCookie(SessionCookie, "", 0, "/", httpOnly: true, secure: LynResponse.SecureCookieFor(req), sameSite: "Lax");
+    }
+
+    private bool ShowErrorDetails() => _project.Config.Dev && !LynConfig.IsProductionEnv();
 
     private bool IsLoginRateLimited(string ip)
     {
         long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        if (LoginAttempts.Count > MaxTrackedLoginIps) PruneLoginAttempts(now);
         var q = LoginAttempts.GetOrAdd(ip ?? "unknown", _ => new Queue<long>());
         lock (q)
         {
@@ -823,6 +830,21 @@ public sealed class AdminPanel
             if (q.Count >= LoginRateMax) return true;
             q.Enqueue(now);
             return false;
+        }
+    }
+
+    private const int MaxTrackedLoginIps = 10_000;
+
+    // Drops addresses with no attempt left in the window, so the map can't grow without bound
+    private static void PruneLoginAttempts(long now)
+    {
+        foreach (var kv in LoginAttempts)
+        {
+            lock (kv.Value)
+            {
+                while (kv.Value.Count > 0 && now - kv.Value.Peek() >= LoginRateWindowMs) kv.Value.Dequeue();
+                if (kv.Value.Count == 0) LoginAttempts.TryRemove(kv.Key, out _);
+            }
         }
     }
 

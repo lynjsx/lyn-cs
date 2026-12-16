@@ -236,10 +236,12 @@
       });
     },
     withKey(m, key, value) {
-      const out = isMap(m) ? Object.assign({}, m) : {};
-      const k = cs.str(key);
-      if (k === '__proto__') Object.defineProperty(out, k, { value, writable: true, enumerable: true, configurable: true });
-      else out[k] = value;
+      // Copied key by key as own data properties: Object.assign would turn an own "__proto__" key into the
+      // copy's prototype
+      const out = {};
+      const put = (k, v) => Object.defineProperty(out, k, { value: v, writable: true, enumerable: true, configurable: true });
+      if (isMap(m)) for (const k of Object.keys(m)) put(k, m[k]);
+      put(cs.str(key), value);
       return out;
     },
     without(arr, item) {

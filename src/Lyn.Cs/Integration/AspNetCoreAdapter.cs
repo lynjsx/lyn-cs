@@ -55,13 +55,15 @@ public sealed class AspNetCoreAdapter
         byte[] bodyBytes = Array.Empty<byte>();
         if (reqType.GetProperty("Body")?.GetValue(request) is Stream bodyStream && bodyStream.CanRead)
         {
-            using var ms = new MemoryStream();
-            await bodyStream.CopyToAsync(ms);
-            bodyBytes = ms.ToArray();
+            // Bounded copy: at most the route's limit plus one byte, so LynApp answers 413 without buffering the rest
+            headers.TryGetValue("content-type", out var ctype);
+            long limit = App.Config.BodyLimitFor(path, ctype);
+            bodyBytes = await ReadBoundedAsync(bodyStream, limit > 0 ? limit + 1 : long.MaxValue);
         }
 
         string remoteIp = connection?.GetType().GetProperty("RemoteIpAddress")?.GetValue(connection)?.ToString() ?? "127.0.0.1";
         var lynReq = new LynRequest(method, path, rawQs, headers, bodyBytes, remoteIp, currentUser);
+        if (reqType.GetProperty("IsHttps")?.GetValue(request) is bool https && https) lynReq.IsHttps = true;
         var lynRes = App.Handle(lynReq);
 
         Type resType = response.GetType();
@@ -97,6 +99,20 @@ public sealed class AspNetCoreAdapter
                 await outStream.WriteAsync(lynRes.BodyBytes);
         }
         return true;
+    }
+
+    internal static async Task<byte[]> ReadBoundedAsync(Stream body, long max)
+    {
+        using var ms = new MemoryStream();
+        byte[] buf = new byte[16384];
+        while (ms.Length < max)
+        {
+            int want = (int)Math.Min(buf.Length, max - ms.Length);
+            int n = await body.ReadAsync(buf.AsMemory(0, want));
+            if (n <= 0) break;
+            ms.Write(buf, 0, n);
+        }
+        return ms.ToArray();
     }
 
     public sealed class ViewHelper

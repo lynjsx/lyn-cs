@@ -75,7 +75,9 @@ public sealed class SecurityHeadersMiddleware : ILynMiddleware
         res.HeaderIfAbsent("Permissions-Policy", PermissionsPolicy);
         if (!string.IsNullOrEmpty(ContentSecurityPolicy))
             res.HeaderIfAbsent("Content-Security-Policy", ContentSecurityPolicy);
-        if (!string.IsNullOrEmpty(StrictTransportSecurity))
+        // HSTS means nothing over plain HTTP (browsers ignore it there): only on HTTPS, as seen directly or from a
+        // trusted proxy's X-Forwarded-Proto (lyn.json "trusted_proxies")
+        if (!string.IsNullOrEmpty(StrictTransportSecurity) && req.IsHttps)
             res.HeaderIfAbsent("Strict-Transport-Security", StrictTransportSecurity);
         return res;
     }

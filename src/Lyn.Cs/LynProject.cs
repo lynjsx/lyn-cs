@@ -19,7 +19,7 @@ public sealed class LynProject : IDisposable
     public sealed record CompEntry(
         string Name, object Instance, MethodInfo Method, string Js, JsEmitter.CompMeta? Meta,
         string File, int Line, Analyzer.RouteAnn? Route, Analyzer.AuthAnn? Auth,
-        List<Analyzer.PermissionAnn> Permissions, List<Analyzer.Param> Params);
+        List<Analyzer.PermissionAnn> Permissions, List<Analyzer.Param> Params, Analyzer.RateLimitAnn? RateLimit = null);
 
     public sealed record PageRoute(
         string Pattern, Regex Regex, List<string> ParamNames, string Comp,
@@ -38,7 +38,7 @@ public sealed class LynProject : IDisposable
 
     public sealed record RenderResult(
         string Html, int Status, Dictionary<string, string> Headers,
-        string? RedirectUrl, int RedirectStatus, ComponentContext Context);
+        string? RedirectUrl, int RedirectStatus, ComponentContext Context, bool RedirectExternal = false);
 
     public sealed record CheckResult(int Files, List<Dictionary<string, object?>> Diagnostics, bool Ok);
     public sealed record RouteMatch<T>(T Route, Dictionary<string, string> Params);
@@ -225,7 +225,7 @@ public sealed class LynProject : IDisposable
                     cf.Meta.TryGetValue(cd.Name, out var meta);
                     _components[cd.Name] = new CompEntry(
                         cd.Name, instance, method, js ?? "", meta, path, cd.Line,
-                        cd.Route, cd.Auth, cd.Permissions, cd.Params);
+                        cd.Route, cd.Auth, cd.Permissions, cd.Params, cd.RateLimit);
 
                     if (cd.Route is not null)
                     {
@@ -507,7 +507,7 @@ public sealed class LynProject : IDisposable
 
                 if (pageState.RedirectUrl is not null)
                 {
-                    return new RenderResult("", pageState.RedirectStatus, pageState.Headers, pageState.RedirectUrl, pageState.RedirectStatus, ctx);
+                    return new RenderResult("", pageState.RedirectStatus, pageState.Headers, pageState.RedirectUrl, pageState.RedirectStatus, ctx, pageState.RedirectExternal);
                 }
 
                 string title = pageState.Title ?? Config.Title;

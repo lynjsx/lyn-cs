@@ -52,7 +52,7 @@ public static class LynQueue
             _storageDir = storageDir;
             if (!string.IsNullOrEmpty(_storageDir))
             {
-                Directory.CreateDirectory(_storageDir);
+                Lyn.Util.PrivateFiles.EnsureDir(_storageDir); // 0700: job payloads may be private
                 LoadPersisted();
             }
         }
@@ -263,7 +263,7 @@ public static class LynQueue
             try
             {
                 string file = Path.Combine(_storageDir, rec["id"] + ".json");
-                File.WriteAllText(file, LynJson.Stringify(rec), Encoding.UTF8);
+                Lyn.Util.PrivateFiles.WriteAllText(file, LynJson.Stringify(rec));
             }
             catch { /* ignore */ }
         }

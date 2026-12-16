@@ -14,9 +14,27 @@ public sealed class LynRequest
     public Dictionary<string, string> Headers { get; }
     public byte[] RawBytes { get; }
     public string RemoteAddr { get; set; }
+
+    /// <summary>
+    /// The client's address: the socket peer, or with a trusted proxy in front (lyn.json "trusted_proxies" /
+    /// LYN_TRUSTED_PROXIES) the address that proxy reports in X-Forwarded-For. Rate limits key on this.
+    /// RemoteAddr stays the real peer (Studio and the Admin dev sign-in check that one).
+    /// </summary>
+    public string ClientIp
+    {
+        get => _clientIp ?? RemoteAddr;
+        set => _clientIp = value;
+    }
+
+    /// <summary>True when the request came over HTTPS: set by the host (ASP.NET Core), or from
+    /// X-Forwarded-Proto: https sent by a trusted proxy.</summary>
+    public bool IsHttps { get; set; }
     public Dictionary<string, string> RouteParams { get; set; } = new(StringComparer.Ordinal);
     public object? User { get; set; }
     public bool? ServiceVerified { get; set; }
+
+    /// <summary>Set by DevServer when Content-Length is over the limit and the body was not read (answered 413).</summary>
+    internal bool DeclaredBodyTooLarge { get; set; }
 
     private Dictionary<string, string>? _query;
     private Dictionary<string, string>? _cookies;
@@ -24,6 +42,10 @@ public sealed class LynRequest
     private Dictionary<string, string>? _formFields;
     private Dictionary<string, UploadedFile>? _files;
     private bool _multipartParsed;
+    private string? _clientIp;
+
+    /// <summary>Most multipart parts (fields + files) one request may carry (413 beyond it).</summary>
+    public const int MaxMultipartParts = 1000;
 
     public LynRequest(
         string method,
@@ -186,8 +208,11 @@ public sealed class LynRequest
         int pos = IndexOfBytes(body, sep, 0);
         if (pos < 0) return;
 
+        int parts = 0;
         while (pos >= 0)
         {
+            if (++parts > MaxMultipartParts)
+                throw new LynErrors.HttpError($"Too many multipart parts (max {MaxMultipartParts})", 413);
             pos += sep.Length;
             if (pos + 2 <= body.Length && body[pos] == '-' && body[pos + 1] == '-') break;
             if (pos + 2 <= body.Length && body[pos] == 13 && body[pos + 1] == 10) pos += 2;

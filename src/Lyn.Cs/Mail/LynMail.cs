@@ -38,7 +38,7 @@ public static class LynMail
 
     public sealed class HttpApiDriver : IDriver
     {
-        private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(15) };
+        private static readonly HttpClient Http = Lyn.Util.OutboundHttp.Create(TimeSpan.FromSeconds(15));
         private readonly string _provider;
         private readonly string _apiKey;
         private readonly string _endpoint;
@@ -103,8 +103,7 @@ public static class LynMail
             CheckHeader("to", msg.To);
             CheckHeader("subject", msg.Subject);
 
-            using var client = new TcpClient();
-            client.Connect(_host, _port);
+            using var client = Lyn.Util.OutboundHttp.ConnectTcp(_host, _port);
             client.ReceiveTimeout = 30_000;
             client.SendTimeout = 30_000;
 
@@ -169,8 +168,16 @@ public static class LynMail
             return lt >= 0 && gt > lt ? addr.Substring(lt + 1, gt - lt - 1).Trim() : addr.Trim();
         }
 
-        private static string DotStuff(string body) =>
-            body.Replace("\r\n", "\n").Replace("\n", "\r\n").Replace("\r\n.", "\r\n..");
+        /// <summary>
+        /// The body as SMTP DATA: every line break (CRLF, bare LF, bare CR) becomes CRLF, and every line that starts
+        /// with "." (the first line included) gets a second one, so no input can end DATA early (SMTP smuggling).
+        /// </summary>
+        internal static string DotStuff(string body)
+        {
+            string crlf = body.Replace("\r\n", "\n").Replace('\r', '\n').Replace("\n", "\r\n");
+            if (crlf.StartsWith('.')) crlf = "." + crlf;
+            return crlf.Replace("\r\n.", "\r\n..");
+        }
 
         private static List<string> CmdLines(Stream stream, StreamReader reader, string cmd, string code)
         {

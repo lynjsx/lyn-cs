@@ -55,6 +55,13 @@ public sealed class LynApp
 
     public LynApp(LynConfig config, LynProject project)
     {
+        // Production (LYN_ENV / APP_ENV / ASPNETCORE_ENVIRONMENT / DOTNET_ENVIRONMENT = production) always wins:
+        // no dev error pages, exception text, versions or Studio, however the config was built
+        if (LynConfig.IsProductionEnv())
+        {
+            config.Dev = false;
+            config.Studio = false;
+        }
         Config = config;
         Project = project;
         Studio = new LynStudio(project, Profiler, () => _middlewares.Select(m => m.Method.DeclaringType?.Name ?? m.Method.Name).ToList());
@@ -154,10 +161,13 @@ public sealed class LynApp
             chain = r => mw(r, nextFn);
         }
 
+        TrustedProxies.Apply(req, Config.TrustedProxies);
+
         LynResponse res;
         try
         {
-            if (Config.MaxBodyBytes > 0 && req.RawBytes.LongLength > Config.MaxBodyBytes)
+            long limit = Config.BodyLimitFor(req.Path, req.Header("content-type"));
+            if (limit > 0 && req.RawBytes.LongLength > limit)
             {
                 res = LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = "Request body too large" }, 413);
             }
@@ -171,7 +181,14 @@ public sealed class LynApp
             res = HandleError(err, req);
         }
 
-        res = HardenResponse(res);
+        // Dev tools are never shared cross-origin, whatever app-wide CORS middleware added
+        if (IsDevToolPath(req.Path) && res is not null)
+        {
+            foreach (string k in res.Headers.Keys.Where(k => k.StartsWith("Access-Control-", StringComparison.OrdinalIgnoreCase)).ToList())
+                res.Headers.Remove(k);
+        }
+
+        res = HardenResponse(res, req);
         sw.Stop();
         if (!req.Path.StartsWith("/_lyn/studio", StringComparison.Ordinal)
             && !req.Path.StartsWith("/_lyn/admin", StringComparison.Ordinal)
@@ -183,12 +200,19 @@ public sealed class LynApp
         return res;
     }
 
-    private static LynResponse HardenResponse(LynResponse? res)
+    private bool IsDevToolPath(string path) =>
+        path == "/_lyn/studio" || path.StartsWith("/_lyn/studio/", StringComparison.Ordinal)
+        || (AdminPanel is not null && AdminPanel.Handles(path));
+
+    private LynResponse HardenResponse(LynResponse? res, LynRequest req)
     {
         res ??= LynResponse.Text("", 204);
         res.HeaderIfAbsent("X-Content-Type-Options", "nosniff");
         res.HeaderIfAbsent("X-Frame-Options", "SAMEORIGIN");
         res.HeaderIfAbsent("Referrer-Policy", "strict-origin-when-cross-origin");
+        res.HeaderIfAbsent("Cross-Origin-Opener-Policy", "same-origin");
+        if (Config.HstsMaxAge > 0 && req.IsHttps)
+            res.HeaderIfAbsent("Strict-Transport-Security", $"max-age={Config.HstsMaxAge}; includeSubDomains");
         return res.SanitizeHeaders();
     }
 
@@ -234,7 +258,9 @@ public sealed class LynApp
         if (!Uri.TryCreate(origin, UriKind.Absolute, out var u) || string.IsNullOrEmpty(u.Host)) return true;
         string originHost = u.Host.ToLowerInvariant() + (u.IsDefaultPort ? "" : ":" + u.Port);
         bool sawHost = false;
-        foreach (string? h in new[] { req.Header("x-forwarded-host"), req.Header("host") })
+        // X-Forwarded-Host counts only from a trusted proxy: anyone else could name the attacker's origin
+        string? fwdHost = TrustedProxies.IsTrusted(req.RemoteAddr, Config.TrustedProxies) ? req.Header("x-forwarded-host") : null;
+        foreach (string? h in new[] { fwdHost, req.Header("host") })
         {
             if (h is null) continue;
             sawHost = true;
@@ -260,7 +286,17 @@ public sealed class LynApp
         if (Config.StudioRemote) return true;
         if (!IsLoopback(req.RemoteAddr)) return false;
         foreach (string h in ProxyHeaders) if (req.Header(h) is not null) return false;
-        return IsLocalHostHeader(req.Header("host"), Config.StudioHosts);
+        if (!IsLocalHostHeader(req.Header("host"), Config.StudioHosts)) return false;
+        // Another site's page (a fetch, an <img>, a form) never reaches Studio, GETs included
+        string? site = req.Header("sec-fetch-site");
+        if (site is not null && site.Trim().Equals("cross-site", StringComparison.OrdinalIgnoreCase)) return false;
+        string? origin = req.Header("origin");
+        if (origin is not null)
+        {
+            if (!Uri.TryCreate(origin.Trim(), UriKind.Absolute, out var o) || !IsLocalHostHeader(o.Authority, Config.StudioHosts))
+                return false;
+        }
+        return true;
     }
 
     private LynResponse Dispatch(LynRequest req)
@@ -355,7 +391,7 @@ public sealed class LynApp
                 if (denied is not null) return denied;
                 var rendered = Project.RenderPage(pm.Route, pm.Params, path, req.Query(), activeUser);
                 if (rendered.RedirectUrl is not null)
-                    return LynResponse.Redirect(rendered.RedirectUrl, rendered.RedirectStatus);
+                    return LynResponse.Redirect(SafeRedirectTarget(rendered.RedirectUrl, rendered.RedirectExternal, req), rendered.RedirectStatus);
                 return LynResponse.Html(rendered.Html, rendered.Status, rendered.Headers);
             }
         }
@@ -383,9 +419,37 @@ public sealed class LynApp
         return LynAuth.User();
     }
 
+    /// <summary>
+    /// Where a page's redirect may go: local paths, and absolute URLs for this request's host or a host in
+    /// "redirect_hosts". Any other host (unless Page.redirectExternal) becomes "/", with a log line.
+    /// </summary>
+    private string SafeRedirectTarget(string url, bool external, LynRequest req)
+    {
+        if (external || (url.StartsWith('/') && !url.StartsWith("//", StringComparison.Ordinal))) return url;
+        if (Uri.TryCreate(url, UriKind.Absolute, out var u))
+        {
+            string reqHost = (req.Header("host") ?? "").Trim().ToLowerInvariant();
+            string authority = u.IsDefaultPort ? u.Host.ToLowerInvariant() : u.Authority.ToLowerInvariant();
+            if (authority == reqHost || u.Authority.ToLowerInvariant() == reqHost || Config.RedirectHosts.Contains(u.Host.ToLowerInvariant()))
+                return url;
+            Console.Error.WriteLine($"[lyn] Page.redirect to another host refused ({LynResponse.SanitizeHeaderValue(u.Host)}): use Page.redirectExternal or lyn.json \"redirect_hosts\"");
+            return "/";
+        }
+        return url;
+    }
+
     private LynResponse? CheckPageAuth(LynProject.PageRoute route, LynRequest req, object? activeUser)
     {
         if (!Project.Components.TryGetValue(route.Comp, out var ce)) return null;
+        if (ce.RateLimit is not null)
+        {
+            try { ServerRegistry.CheckRateLimit("page:" + route.Comp, req.ClientIp, ce.RateLimit.Max, ce.RateLimit.PerSeconds); }
+            catch (LynErrors.HttpError he)
+            {
+                return LynResponse.Html($"<!doctype html><title>{he.Status}</title><h1>{he.Status} Too Many Requests</h1>", he.Status,
+                    new Dictionary<string, string> { ["Cache-Control"] = "no-store", ["Retry-After"] = ce.RateLimit.PerSeconds.ToString() });
+            }
+        }
         int status = ce.Auth is not null ? Project.ServerRegistry.AuthStatus(ce.Auth, activeUser) : 0;
         if (status == 0 && ce.Permissions.Count > 0)
         {
@@ -413,7 +477,10 @@ public sealed class LynApp
 
     private LynResponse? CheckServiceSignature(LynRequest req)
     {
-        bool signed = req.Header("x-lyn-service-sig-v2") is not null || req.Header("x-lyn-service-sig") is not null;
+        // V3 signs method, path, timestamp and body. V2 (timestamp + body) is still checked when present on app
+        // nodes for older callers; a service node accepts V3 only. The body-only legacy header proves nothing
+        // (no timestamp, no replay check) and is ignored.
+        bool signed = req.Header(LynService.HeaderV3) is not null || req.Header("x-lyn-service-sig-v2") is not null;
         if (!signed && !Config.ServiceOnly) return null;
         string? secret = LynService.ServiceSecret();
         if (string.IsNullOrEmpty(secret))
@@ -422,9 +489,7 @@ public sealed class LynApp
                 ? LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = "Service node has no LYN_SERVICE_SECRET" }, 503)
                 : null;
         }
-        bool ok = (req.Header("x-lyn-service-sig-v2") is not null || Config.ServiceOnly)
-            ? LynService.VerifyRequest(req, secret, 300)
-            : LynService.VerifySignature(req.RawBody(), req.Header("x-lyn-service-sig"), secret);
+        bool ok = LynService.VerifyRequest(req, secret, 300, allowV2: !Config.ServiceOnly);
         if (!ok)
             return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = "Invalid or replayed service signature" }, 401);
         return null;
@@ -474,7 +539,7 @@ public sealed class LynApp
         try
         {
             object? val = ComponentContext.WithContext(ctx, () =>
-                Project.ServerRegistry.InvokeRpc(fn, args, activeUser, req.RemoteAddr, req));
+                Project.ServerRegistry.InvokeRpc(fn, args, activeUser, req.ClientIp, req));
             var res = new Dictionary<string, object?>(StringComparer.Ordinal) { ["ok"] = true, ["result"] = val };
             long liveAfter = Project.LiveHub.Cursor;
             if (liveAfter > liveBefore) res["liveCursor"] = liveAfter;
@@ -534,7 +599,7 @@ public sealed class LynApp
                 Project.ServerRegistry.InvokeNamed(
                     ep.Name, ep.Instance, ep.Method, ep.FnParams,
                     ep.Auth, ep.Permissions, ep.RateLimit,
-                    merged, activeUser, req.RemoteAddr, req));
+                    merged, activeUser, req.ClientIp, req));
 
             if (res is LynResponse lr) return lr;
             if (res is LynNode node) return LynResponse.Html(node.Html);
@@ -639,15 +704,23 @@ public sealed class LynApp
     {
         if (!Directory.Exists(Config.PublicDir)) return null;
         string rel = path.TrimStart('/');
-        if (rel.Length == 0 || rel.Contains("..", StringComparison.Ordinal) || rel.Contains('\0')) return null;
+        if (rel.Length == 0 || rel.Contains("..", StringComparison.Ordinal) || rel.Contains('\0') || rel.Contains('\\')) return null;
+        // Dotfiles and dot-directories (.env, .git/...) are never served
+        foreach (string seg in rel.Split('/'))
+            if (seg.StartsWith('.')) return null;
 
         string root = Path.GetFullPath(Config.PublicDir);
         string full = Path.GetFullPath(Path.Combine(root, rel.Replace('/', Path.DirectorySeparatorChar)));
         if (!full.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.Ordinal)) return null;
         if (!File.Exists(full)) return null;
 
+        // No symlink on the way: neither the file nor a directory between it and public/ (one could point outside)
+        for (string? cur = full; cur is not null && cur.Length > root.Length; cur = Path.GetDirectoryName(cur))
+        {
+            FileSystemInfo fsi = cur == full ? new FileInfo(cur) : new DirectoryInfo(cur);
+            if (fsi.LinkTarget is not null || (fsi.Attributes & FileAttributes.ReparsePoint) != 0) return null;
+        }
         var info = new FileInfo(full);
-        if (info.LinkTarget is not null) return null; // block symlinks
 
         string ext = info.Extension;
         string ct = MimeTypes.TryGetValue(ext, out var found) ? found : "application/octet-stream";

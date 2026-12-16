@@ -104,6 +104,28 @@ public static class LynCli
 }
 """, Encoding.UTF8);
 
+        // Keep secrets and local data out of the app's repository (LynConfig.Load reads .env from the app root)
+        string gitignore = Path.Combine(dir, ".gitignore");
+        if (!File.Exists(gitignore))
+            File.WriteAllText(gitignore, """
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.sqlite
+*.sqlite-*
+*.db
+*.db-*
+.lyn-cache/
+/storage/
+bin/
+obj/
+node_modules/
+
+""", new UTF8Encoding(false));
+
         File.WriteAllText(Path.Combine(dir, "public", "style.css"), """
 body { font-family: system-ui, sans-serif; max-width: 760px; margin: 48px auto; padding: 0 20px; color: #0f172a; background: #f8fafc; }
 button { padding: 8px 16px; border-radius: 8px; border: 1px solid #cbd5e1; background: #512bd4; color: #fff; font-weight: 600; cursor: pointer; }
@@ -427,8 +449,11 @@ public LynNode {{compName}}() {
     private static int CmdScheduleRun(TextWriter stdout)
     {
         var ran = LynSchedule.RunDue();
-        stdout.WriteLine(ran.Count == 0 ? "No scheduled tasks due." : $"Ran: {string.Join(", ", ran)}");
-        return 0;
+        var failed = LynSchedule.LastFailures;
+        if (ran.Count == 0 && failed.Count == 0) stdout.WriteLine("No scheduled tasks due.");
+        if (ran.Count > 0) stdout.WriteLine($"Ran: {string.Join(", ", ran)}");
+        if (failed.Count > 0) stdout.WriteLine($"Failed: {string.Join(", ", failed)}");
+        return failed.Count > 0 ? 1 : 0;
     }
 
     private static int CmdSplitPlan(string[] args, TextWriter stdout)
