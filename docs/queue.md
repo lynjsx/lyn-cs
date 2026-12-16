@@ -195,7 +195,7 @@ You can also click **Work Queue** and **Retry Failed** visually inside **Lyn Stu
 `LynQueue.Default` is a **property**, not a method! Either call the static shortcuts directly (`LynQueue.Define(...)`, `LynQueue.Dispatch(...)`, `LynQueue.Failed()`, `LynQueue.Retry(...)`) or write `LynQueue.Default.Define(...)` without parentheses.
 
 **Queued jobs vanished when I restarted the server**
-By default `LynQueue` runs in memory. Call `LynQueue.Configure("storage/queue")` at startup so every job is written to disk and reloaded automatically on restart.
+By default `LynQueue` runs in memory. Call `LynQueue.Configure("storage/queue")` at startup so every job is written to disk and reloaded automatically on restart. Job files can hold private data, so Lyn creates a new queue folder readable by your app's user only (`0700`, files `0600` on Linux/macOS); an existing folder keeps its permissions.
 
 **`No queue handler registered for 'generate_report'`**
 Make sure `LynQueue.Define("generate_report", ...)` runs before `WorkNext()` / `WorkAll()` processes the job, and check exact casing of the job name.

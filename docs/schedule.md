@@ -1,6 +1,6 @@
 # Scheduled Tasks & Cron Runner (`LynSchedule`)
 
-**What You'll Learn:** How 5-field cron expressions work in plain English, how to schedule recurring C# callbacks, `LynQueue` background jobs, and shell commands with `Lyn.Schedule.LynSchedule`, how `.PreventOverlap()` prevents pile-ups when a task runs longer than a minute, and how to trigger due tasks from `crontab`, systemd, Kubernetes, or an in-process timer.
+**What You'll Learn:** How 5-field cron expressions work in plain English, how to schedule recurring C# callbacks, `LynQueue` background jobs, and shell commands with `Lyn.Schedule.LynSchedule`, how `.PreventOverlap()` prevents pile-ups when a task runs longer than a minute, which time zone tasks run in (and what happens when the clocks change for daylight-saving time), and how to trigger due tasks from `crontab`, systemd, Kubernetes, or an in-process timer.
 
 ---
 
@@ -15,7 +15,7 @@ A **5-field cron expression** specifies *when* a task is due using five space-se
 │ ┌───────────── hour (0 - 23)
 │ │ ┌───────────── day of month (1 - 31)
 │ │ │ ┌───────────── month (1 - 12)
-│ │ │ │ ┌───────────── day of week (0 - 6, where 0 = Sunday, 1 = Monday, ..., 6 = Saturday)
+│ │ │ │ ┌───────────── day of week (0 - 6, where 0 = Sunday, 1 = Monday, ..., 6 = Saturday; 7 also means Sunday)
 │ │ │ │ │
 * * * * *
 ```
@@ -80,14 +80,17 @@ LynSchedule.Job(
     payload: new Dictionary<string, object?> { ["batch"] = true }
 );
 
-// 5. Run an external CLI command
+// 5. Run an external CLI command (no shell; killed after timeoutSeconds, default 3600)
 LynSchedule.Command(
     name: "vacuum-sqlite",
     expression: "0 4 * * 0",
     fileName: "sqlite3",
-    arguments: "storage/app.sqlite VACUUM;"
+    arguments: "storage/app.sqlite VACUUM;",
+    timeoutSeconds: 600
 ).PreventOverlap();
 ```
+
+A `Command` task **fails** when the program is missing, exits with a non-zero code, or runs past `timeoutSeconds` (Lyn then kills it and everything it started). The error names the task and includes the first part of the program's error output.
 
 > **Best Practice:** For tasks that take more than a few seconds or talk to external APIs (sending emails, generating reports, calling webhooks), use `LynSchedule.Job(...)` to enqueue a durable `LynQueue` job instead of blocking the scheduler loop. That way you automatically get retries, exponential backoff, and dead-letter visibility!
 
@@ -97,15 +100,48 @@ LynSchedule.Command(
 
 ### Programmatically (and in Tests)
 
-Pass an explicit `DateTimeOffset` to `Matches`, `DueTasks`, and `RunDue` so you can unit-test any schedule deterministically without waiting for wall-clock time:
+Pass an explicit `DateTimeOffset` to `IsDue`, `DueTasks`, and `RunDue` so you can unit-test any schedule deterministically without waiting for wall-clock time. `DueTasks` and `RunDue` read the time in `LynSchedule.TimeZone` (your machine's zone unless you set one), so fix the zone in tests to get the same answer on every machine:
 
 ```csharp
+LynSchedule.TimeZone = TimeZoneInfo.Utc;   // tests: same result on a laptop and in CI
+
 var mondayMorning = new DateTimeOffset(2026, 12, 21, 9, 0, 0, TimeSpan.Zero);
 
-bool match = LynSchedule.Matches("0 9 * * 1", mondayMorning); // true
-List<LynSchedule.ScheduledTask> due = LynSchedule.DueTasks(mondayMorning);
+bool due = LynSchedule.IsDue("0 9 * * 1", mondayMorning);     // true (read in LynSchedule.TimeZone)
+bool match = LynSchedule.Matches("0 9 * * 1", mondayMorning); // true (plain fields, no zone or DST rules)
+List<LynSchedule.ScheduledTask> dueTasks = LynSchedule.DueTasks(mondayMorning);
 List<string> ranNames = LynSchedule.RunDue(mondayMorning);
+IReadOnlyList<string> failed = LynSchedule.LastFailures;      // tasks that threw in that RunDue
 ```
+
+`RunDue` keeps going when one task throws: it logs the error to stderr, runs the remaining tasks, and lists the failed names in `LynSchedule.LastFailures`. It returns only the names of tasks that finished.
+
+---
+
+## Time Zones & Daylight-Saving Time
+
+A cron entry like `30 2 * * *` means "02:30 on the clock", so Lyn has to know **which** clock. It uses, in this order:
+
+1. `LynSchedule.UseTimeZone("Europe/Berlin")` or `LynSchedule.TimeZone = ...` in your startup code,
+2. the `LYN_SCHEDULE_TZ` environment variable (for example `LYN_SCHEDULE_TZ=America/New_York`; IANA or Windows zone ids; an unknown id throws),
+3. otherwise the machine's local time zone.
+
+```csharp
+// Startup: run "02:30" and "09:00" entries on New York time, wherever the server is
+LynSchedule.UseTimeZone("America/New_York");
+```
+
+Twice a year, many zones change their clocks. Lyn follows the same rules as classic Unix cron:
+
+| Clock change | Example (New York) | What happens |
+| --- | --- | --- |
+| **Clocks go back** (an hour happens twice) | 1 Nov 2026: 01:00-01:59 happens twice | An entry with a fixed minute and hour (`30 1 * * *`) runs **once**, in the first pass, not again in the repeated hour |
+| **Clocks go forward** (an hour is skipped) | 8 Mar 2026: 02:00-02:59 never happens | An entry whose time was skipped (`30 2 * * *`) runs **late**, in the first minute after the jump (03:00), instead of not at all that day |
+| Entries with `*` in the minute or hour | `*/15 * * * *` | Run on every real minute or hour, as usual (4 times in each pass of a repeated hour) |
+
+`LynSchedule.IsDue(expression, instant, zone)` applies these rules (`DueTasks`, `RunDue` and `lyncs schedule:run` use it). `LynSchedule.Matches(expression, time)` only compares the fields of the time you pass, with no zone or DST rules.
+
+> **Tip:** If your team is spread over several countries, consider `LYN_SCHEDULE_TZ=UTC`: UTC never changes its clocks, so no task is ever skipped or moved.
 
 ### Running in Production
 
@@ -130,6 +166,8 @@ _ = Task.Run(async () => {
 ./bin/lyncs schedule:run
 ```
 
+`schedule:run` prints `Ran: ...` for tasks that finished and `Failed: ...` for tasks that threw, and **exits with code `1` when any task failed**, so your cron log, systemd unit or Kubernetes `CronJob` shows the failure.
+
 Example Linux/macOS `crontab` entry:
 
 ```cron
@@ -144,12 +182,15 @@ Example Linux/macOS `crontab` entry:
 | --- | --- |
 | `Cron(name, expr, action)` / `Call(...)` | Registers a 5-field cron callback |
 | `Job(name, expr, jobName, payload?)` | Registers a cron task that dispatches a `LynQueue` job |
-| `Command(name, expr, fileName, args = "")` | Registers a cron task running an external OS process |
+| `Command(name, expr, fileName, args = "", timeoutSeconds = 3600)` | Registers a cron task running an external OS process (no shell); a missing program, non-zero exit code, or timeout fails the task |
 | `EveryMinute` / `EveryFiveMinutes` / `Hourly` / `DailyAt` / `Weekly` | Readable preset helpers |
 | `.PreventOverlap()` | Chains onto any `ScheduledTask` to acquire an atomic in-process lock |
-| `Matches(expr, time)` | Returns `true` if `time` satisfies the 5-field expression |
-| `DueTasks(time?)` / `RunDue(time?)` | Returns or executes all tasks matching `time` (defaults to `DateTimeOffset.Now`) |
-| `Tasks()` / `Reset()` | Lists registered tasks / clears tasks and locks (for tests) |
+| `IsDue(expr, instant, zone = null)` | Returns `true` if the entry should run in the minute containing `instant`, read in `zone` (default `TimeZone`) with the DST rules above |
+| `Matches(expr, time)` | Returns `true` if the fields of `time` satisfy the 5-field expression (no zone or DST rules) |
+| `DueTasks(time?)` / `RunDue(time?)` | Returns or executes all tasks due at `time` (defaults to now), using `IsDue` |
+| `LastFailures` | Names of the tasks that threw in the last `RunDue` |
+| `TimeZone` / `UseTimeZone(id)` | Gets or sets the zone entries are read in (else `LYN_SCHEDULE_TZ`, else the machine's zone) |
+| `Tasks()` / `Reset()` | Lists registered tasks / clears tasks, locks, the zone set in code, and `LastFailures` (for tests) |
 
 ---
 
@@ -163,6 +204,15 @@ Example Linux/macOS `crontab` entry:
 
 **A 6-field cron expression (with seconds) never triggers**
 `LynSchedule` uses standard 5-field Unix cron (`minute hour day month dow`). Passing 6 fields returns `false` from `Matches(...)`.
+
+**My `02:30` backup ran at `03:00` one Sunday in March**
+That was the night the clocks went forward: 02:30 did not exist, so Lyn ran the task in the first minute after the jump rather than skipping it. Use `LYN_SCHEDULE_TZ=UTC` if you'd rather never have that.
+
+**My task ran at the wrong hour on the server**
+The server's time zone is probably UTC while you meant local time. Set `LYN_SCHEDULE_TZ` (for example `Asia/Manila`) or call `LynSchedule.UseTimeZone(...)` at startup.
+
+**`lyncs schedule:run` exits with code 1**
+A task threw (or a `Command` exited non-zero or timed out). The `Failed: ...` line and the `[lyn] scheduled task '...' failed: ...` line on stderr name it.
 
 **Slow scheduled task runs twice at the same time**
 Chain `.PreventOverlap()` on any long-running task (or dispatch it via `LynSchedule.Job` with a `uniqueKey` in `LynQueue`).

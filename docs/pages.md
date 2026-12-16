@@ -177,11 +177,42 @@ public LynNode InboxPage() {
 | `Page.status(code)` | SSR | Overrides HTTP status code (e.g. `404`, `410`) |
 | `Page.notFound()` | SSR | Sets HTTP `404` and renders `not_found.lyncs` if present |
 | `Page.header(name, value)` | SSR | Adds a custom HTTP response header |
-| `Page.redirect(url, statusCode = 302)` | SSR + Browser | Redirects to a relative path or `http://` / `https://` URL (rejects `javascript:` and CRLF injection with HTTP `400`) |
+| `Page.redirect(url, statusCode = 302)` | SSR + Browser | Redirects **within your site**: a local path (`/inbox`), or an absolute `http://` / `https://` URL for this request's own host or a host in `lyn.json` `"redirect_hosts"`. Any other host sends the user to `/` (with a `[lyn]` log line on the server; the browser refuses another origin too). `javascript:`, a backslash, or control characters (CR, LF, tab...) give HTTP `400` |
+| `Page.redirectExternal(url, statusCode = 302)` | SSR | Redirects to **another site on purpose** (`http://` / `https://` only, otherwise HTTP `400`). Also `Page.RedirectExternal(...)` |
 | `Page.RedirectLocal(target, fallback = "/", statusCode = 302)` | SSR | Open-redirect-safe redirect: allows **only** same-origin paths starting with a single `/` |
 
 > **Security Default (`Page.RedirectLocal`):**
 > After a user logs in from `/login?next=...`, never pass the raw `next` query parameter to `Page.redirect(next)` — an attacker could craft `/login?next=//evil.com` or `/login?next=https://phishing.test`. Always call `Page.RedirectLocal(next, fallback: "/dashboard")` (also available as `Page.redirectLocal(...)`). It strips external hosts, protocol-relative `//` URLs, backslashes, and control characters, falling back safely to `"/dashboard"`.
+
+### Redirecting to Another Site (`Page.redirectExternal`)
+
+`Page.redirect` keeps users on your site, so a bug or a crafted link can't turn your app into a springboard to a phishing page. When you *do* mean to send someone elsewhere, say so:
+
+```csharp
+// ui/pages/checkout/pay.lyncs
+public LynNode PayPage(string orderId = "") {
+    // Fixed, trusted destination: leave the site on purpose
+    Page.redirectExternal($"https://pay.example.com/checkout?order={Uri.EscapeDataString(orderId)}");
+    return rawHtml("");
+}
+```
+
+If you redirect to the same partner host often, you can list it in `lyn.json` instead and keep using `Page.redirect`:
+
+```json
+{ "redirect_hosts": ["pay.example.com"] }
+```
+
+| Call | Result |
+| --- | --- |
+| `Page.redirect("/inbox")` | `302` to `/inbox` |
+| `Page.redirect("https://myapp.example/inbox")` (request host is `myapp.example`) | `302` to that URL |
+| `Page.redirect("https://pay.example.com/x")` with `"redirect_hosts": ["pay.example.com"]` | `302` to that URL |
+| `Page.redirect("https://evil.example/")` | `302` to `/`, plus a server log line naming the host |
+| `Page.redirect("/\\evil.example")` | HTTP `400` (browsers read `\` as `/`, which would make it `//evil.example`) |
+| `Page.redirectExternal("https://evil.example/")` | `302` to that URL (you asked for it, so only pass trusted URLs) |
+
+> Never pass a URL from the query string (`?next=...`, `?return=...`) to `Page.redirectExternal`. Use `Page.RedirectLocal(next, fallback: "/")` for those.
 
 ---
 
@@ -230,6 +261,7 @@ public LynNode ReportsPage() {
 
 - If a guest visits an `[Auth]` page and `"login_path": "/login"` is set in `lyn.json`, Lyn automatically redirects to `/login?next=%2Fadmin_reports`.
 - Without `login_path`, unauthenticated guests receive HTTP `401` and unauthorized signed-in users receive HTTP `403`, both with `Cache-Control: no-store`.
+- `[RateLimit(Max = 30, Per = 60)]` above a page component limits how often one client IP may load it: the 31st request in 60 seconds gets HTTP `429` with a `Retry-After` header. (Builds older than `v0.1.0` ignored `[RateLimit]` on pages.)
 
 ---
 

@@ -1,6 +1,6 @@
 # Auth, OAuth 2.0 PKCE, Validation & Middleware
 
-**What You'll Learn:** How web authentication (`401`) and authorization (`403`) work, how to hash passwords securely with PBKDF2-HMAC-SHA256 (600,000 iterations), how to issue signed HttpOnly session cookies and revocable Bearer API tokens, how to wire OAuth 2.0 PKCE (`S256`) for GitHub/Google/Discord/Microsoft, how to validate untrusted inputs with `validate(...)`, and how to protect pages, RPCs, and endpoints with attributes and global HTTP middleware.
+**What You'll Learn:** How web authentication (`401`) and authorization (`403`) work, how to hash passwords securely with PBKDF2-HMAC-SHA256 (600,000 iterations), how to issue signed HttpOnly session cookies and revocable Bearer API tokens (and why each kind of token only works for its own purpose), how to wire OAuth 2.0 PKCE (`S256`) for GitHub/Google/Discord/Microsoft, how to validate untrusted inputs with `validate(...)`, how to protect pages, RPCs, and endpoints with attributes and global HTTP middleware, and how to run behind a reverse proxy with `trusted_proxies`.
 
 ---
 
@@ -26,7 +26,7 @@ Every cryptographic primitive in `Lyn.Auth.LynAuth` uses .NET's built-in `System
 using Lyn.Auth;
 using Lyn.Env;
 
-// 1. Configure a strong 32+ byte secret (or set LYN_APP_SECRET in .env)
+// 1. Configure a strong secret of at least 32 bytes (or set LYN_APP_SECRET in .env)
 LynAuth.SetSecret(LynEnv.Get("LYN_APP_SECRET"));
 
 // 2. Password hashing: PBKDF2-HMAC-SHA256 (600,000 iterations by default, constant-time verify)
@@ -41,15 +41,19 @@ string sessionToken = LynAuth.EncodeSession(
 );
 Dictionary<string, object?>? claims = LynAuth.DecodeSession(sessionToken); // null if tampered or expired
 
-// 4. Revocable Bearer API tokens (adds random 12-byte jti claim; default TTL: 24 hours)
+// 4. Revocable Bearer API tokens (default TTL: 24 hours)
 LynAuth.SetTokenRevocations(new FileTokenRevocations("storage/revoked-tokens.json"));
 string apiToken = LynAuth.IssueToken(
     new Dictionary<string, object?> { ["sub"] = "42", ["role"] = "member" },
     ttlSeconds: 24 * 3600
 );
 var tokenClaims = LynAuth.VerifyToken(apiToken); // valid dictionary
-LynAuth.RevokeToken(apiToken);                   // persists jti to storage/revoked-tokens.json
+LynAuth.RevokeToken(apiToken);                   // saves the token's random id to storage/revoked-tokens.json
 var afterRevoke = LynAuth.VerifyToken(apiToken); // null immediately!
+
+// Tokens only work for the purpose they were made for:
+LynAuth.DecodeSession(apiToken);      // null: an API token is not a session
+LynAuth.VerifyToken(sessionToken);    // null: a session is not an API token
 
 // 5. Constant-time CSRF tokens
 string csrf = LynAuth.GenerateCsrfToken();
@@ -57,7 +61,41 @@ bool csrfOk = LynAuth.VerifyCsrfToken(csrf, providedToken);
 ```
 
 > **Production Secret Guard:**
-> In development, if `LYN_APP_SECRET` is unset, `LynAuth` generates a temporary random key per process (with a warning to stderr). In **production** (`LYN_ENV=production` or `lyncs serve --prod`), calling `LynAuth.Secret()` without `LYN_APP_SECRET` throws `InvalidOperationException` rather than ever signing cookies with a weak or default key.
+> In development, if `LYN_APP_SECRET` is unset, `LynAuth` generates a temporary random key per process (with a warning to stderr). In **production** (`LYN_ENV=production` or `lyncs serve --prod`), calling `LynAuth.Secret()` without `LYN_APP_SECRET`, **or with one shorter than 32 bytes**, throws `InvalidOperationException` rather than ever signing cookies with a weak or default key. (A short key can be guessed offline from any token you hand out.) Generate one with `openssl rand -hex 32`.
+
+### Token Purposes: Sessions, API Tokens & Admin Are Kept Apart
+
+Every token Lyn signs records **what it is for** (its *purpose*), when it expires, and a random id used for revocation. A token made for one purpose is refused everywhere else:
+
+| Purpose | Made by | Checked by |
+| --- | --- | --- |
+| `session` | `LynAuth.EncodeSession(...)` | `LynAuth.DecodeSession(...)`, `LynApp.SessionMiddleware(...)` |
+| `api` | `LynAuth.IssueToken(...)` | `LynAuth.VerifyToken(token)`, `LynApp.BearerTokenMiddleware()` |
+| `admin` | Lyn Admin's login | The `lyn_admin_session` cookie check |
+| anything you choose | `LynAuth.SignToken(purpose, claims, ttlSeconds)` | `LynAuth.VerifyToken(purpose, token)` |
+
+Why it matters: without purposes, a revoked API token could still be pasted into the session cookie, or a normal user's session into the Admin cookie. Now each one only opens its own door.
+
+Use your own purpose for one-off links such as password resets or email confirmation:
+
+```csharp
+// Make a 30-minute password-reset token
+string resetToken = LynAuth.SignToken("password-reset",
+    new Dictionary<string, object?> { ["user_id"] = 42 }, ttlSeconds: 30 * 60);
+
+// Later, on the reset page
+var claims = LynAuth.VerifyToken("password-reset", resetToken); // null if expired, revoked, tampered, or another purpose
+if (claims is not null) {
+    LynAuth.RevokeToken(resetToken); // single use
+    // ... let user claims["user_id"] choose a new password
+}
+```
+
+- `LynAuth.RevokeToken(token)` works for every kind (session, API, Admin, your own) until the token would have expired anyway.
+- `FileTokenRevocations` creates its folder and file readable by your app's user only (`0700` / `0600` on Linux/macOS).
+- The returned claims never contain Lyn's own bookkeeping keys (`_aud`, `_jti`, `_exp`), and if you pass those keys in yourself they are dropped, so nobody can choose their own purpose or expiry.
+
+> **Upgrading from an older build:** tokens signed before `v0.1.0` have no purpose and are refused, so **every user signs in again** once, API tokens must be re-issued, and Admin users sign in again. See [Upgrading to v0.1.0](limits.md#9-upgrading-to-v010-security-hardening).
 
 ---
 
@@ -106,7 +144,7 @@ LynAuth.DefineGate("billing.refund", u =>
 
 [Route("/api/login", "POST")]
 [RateLimit(Max = 10, Per = 60)]
-public LynResponse apiLogin(string email, string password) {
+public LynResponse apiLogin(string email, string password, LynRequest req) {
     validate(
         dict("email", trim(email), "password", password),
         stringMap("email", "required|email", "password", "required|min:6")
@@ -116,25 +154,21 @@ public LynResponse apiLogin(string email, string password) {
     if (user is null) throw new LynErrors.HttpError("Invalid email or password", 401);
 
     string cookieVal = LynAuth.EncodeSession(user, ttlSeconds: 8 * 3600);
+    // HttpOnly + SameSite=Lax, and Secure in production or when the request came over HTTPS
     return LynResponse.Json(dict("ok", true, "user", user))
-        .WithCookie(
-            "lyn_session",
-            cookieVal,
-            maxAgeSeconds: 8 * 3600,
-            path: "/",
-            httpOnly: true,
-            secure: LynConfig.IsProductionEnv(),
-            sameSite: "Lax"
-        );
+        .WithSessionCookie("lyn_session", cookieVal, 8 * 3600, req);
 }
 
 [Route("/api/logout", "POST")]
-public LynResponse apiLogout() {
+public LynResponse apiLogout(LynRequest req) {
+    LynAuth.RevokeToken(req.Cookie("lyn_session")); // a copied cookie stops working too
     LynAuth.Logout();
     return LynResponse.Json(dict("ok", true))
-        .WithCookie("lyn_session", "", maxAgeSeconds: 0, path: "/", httpOnly: true, sameSite: "Lax");
+        .WithSessionCookie("lyn_session", "", 0, req);
 }
 ```
+
+Adding a `LynRequest req` parameter gives an endpoint the current request; it is filled in by Lyn, not by the client. `LynAuth.Attempt(...)` takes the same time whether or not the email exists (so attackers can't use timing to find accounts), and when a user signs in with a password hashed at an older, weaker cost it quietly stores a fresh hash.
 
 ```csharp
 // ui/pages/login.lyncs
@@ -234,7 +268,7 @@ public Dict exportInvoices(string month = "2026-12") {
 | `[Auth]` | Requires any authenticated user (`req.User != null`) | `401 Unauthorized` (or `302` to `login_path` on pages) |
 | `[Auth("ability")]` | Requires authenticated user AND `LynAuth.Can("ability", user)` | `401` if guest; `403 Forbidden` if denied |
 | `[Permission("key", ...)]` | Enforces `Permissions.Allowed("key", user)` AND registers the key in `/_lyn/admin` RBAC catalog | `401` if guest; `403` if denied (or renders `Fallback` on components) |
-| `[RateLimit(Max = 60, Per = 60)]` | Sliding per-IP window (`Max` requests per `Per` seconds; positional `[RateLimit(60, 60)]` also works) | `429 Too Many Requests` |
+| `[RateLimit(Max = 60, Per = 60)]` | Sliding per-client-IP window (`Max` requests per `Per` seconds; positional `[RateLimit(60, 60)]` also works). Works on pages, RPCs and endpoints. Behind a proxy, set [`trusted_proxies`](#behind-a-proxy-trusted_proxies--the-real-client-ip) or every user shares the proxy's IP | `429 Too Many Requests` |
 | `[Middleware(typeof(MyMw))]` | Attaches a custom `ILynMiddleware` class | Whatever the middleware returns |
 
 ---
@@ -265,7 +299,7 @@ var clean = validate(
 
 ### All 15 Built-In Validation Rules
 
-Combine multiple rules in a single string separated by pipe characters (for example `"required|string|min:2|max:80"`):
+Combine multiple rules in a single string separated by pipe characters (for example `"required|string|min:2|max:80"`). A misspelt rule name (`"requird"`), `min`/`max` without a number (`"min:abc"`), or `regex` without a pattern throws `ArgumentException` the first time it runs: that is a bug in your code, not bad user input, so Lyn fails loudly instead of letting the value through.
 
 | Rule | Validates |
 | --- | --- |
@@ -273,17 +307,25 @@ Combine multiple rules in a single string separated by pipe characters (for exam
 | `nullable` | Allows `null` or whitespace to skip remaining rules for that field |
 | `string` | Value is a `string` |
 | `int` or `integer` | Whole integer value or integer string |
-| `numeric`, `number`, `float`, or `double` | Any finite numeric value or numeric string |
+| `numeric`, `number`, `float`, or `double` | Any finite numeric value or numeric string (`"NaN"` and `"Infinity"` are not numbers) |
 | `bool` or `boolean` | Boolean or `"true"`, `"false"`, `"1"`, `"0"` |
 | `array` or `list` | Value implements `IList` |
 | `email` | Standard email syntax (`local@domain.tld`) |
 | `url` | Valid absolute `http://` or `https://` URL |
-| `min:N` | Minimum string length, collection count, or numeric value `>= N` |
-| `max:N` | Maximum string length, collection count, or numeric value `<= N` |
+| `min:N` | With a number rule (`int`, `integer`, `numeric`, `number`, `float`, `double`) in the same field: the number is `>= N`. Otherwise: string length, collection count, or a plain number `>= N` |
+| `max:N` | With a number rule in the same field: the number is `<= N`. Otherwise: string length, collection count, or a plain number `<= N` |
 | `in:a,b,c` | Value matches one of the comma-separated options |
 | `not_in:a,b` | Value does **not** match any listed option |
 | `regex:PATTERN` | Matches regular expression `PATTERN` |
 | `confirmed` | Matches sibling field `<fieldName>_confirmation` |
+
+**Numbers vs. text length.** Form fields usually arrive as strings, so the number rule decides what `min`/`max` mean:
+
+```csharp
+validate(dict("year", "2026"), stringMap("year", "required|int|min:1450|max:2100")); // OK: 1450 <= 2026 <= 2100
+validate(dict("year", "1200"), stringMap("year", "required|int|min:1450"));          // 422: "The year must be at least 1450."
+validate(dict("code", "2026"), stringMap("code", "required|string|min:4|max:4"));    // OK: exactly 4 characters
+```
 
 ---
 
@@ -294,7 +336,8 @@ Middleware wraps the entire `LynApp.Handle(req)` pipeline in registration order 
 ```csharp
 using Lyn.Http;
 
-// 1. Security headers (X-Content-Type-Options, X-Frame-Options, Referrer-Policy, Permissions-Policy, optional CSP & HSTS)
+// 1. Security headers (X-Content-Type-Options, X-Frame-Options, Referrer-Policy, Permissions-Policy, optional CSP & HSTS;
+//    HSTS is only sent on HTTPS requests)
 app.Use(new SecurityHeadersMiddleware {
     FrameOptions = "DENY",
     ContentSecurityPolicy = "default-src 'self'",
@@ -332,17 +375,63 @@ public sealed class TimingMiddleware : ILynMiddleware {
 // Register: app.Use(new TimingMiddleware());
 ```
 
+Even without any middleware, every `LynApp` response gets `X-Content-Type-Options: nosniff`, `X-Frame-Options: SAMEORIGIN`, `Referrer-Policy: strict-origin-when-cross-origin` and `Cross-Origin-Opener-Policy: same-origin`. To also send HSTS (tell browsers to always use HTTPS for your site), set `"hsts": true` in `lyn.json` (one year) or a number of seconds. It is only sent on HTTPS requests, so it never gets in the way of plain-HTTP local development.
+
+> **CORS and dev tools:** `Access-Control-*` headers added by `CorsMiddleware` are removed from `/_lyn/studio` and `/_lyn/admin` responses, so opening up your API to another site never opens up Studio or Admin.
+
+---
+
+## Behind a Proxy: `trusted_proxies` & the Real Client IP
+
+In production your app often sits behind Nginx, Caddy or a cloud load balancer. Then every request *looks* like it comes from the proxy, and the proxy passes the real details in headers:
+
+- `X-Forwarded-For: 203.0.113.7` — the visitor's IP address
+- `X-Forwarded-Proto: https` — the visitor used HTTPS
+- `X-Forwarded-Host: shop.example.com` — the host name the visitor typed
+
+Anyone can send those headers, so Lyn **ignores them unless the request comes from a proxy you listed**:
+
+```json
+{
+  "trusted_proxies": ["127.0.0.1", "10.0.0.0/8", "fd00::/8"]
+}
+```
+
+(or `LYN_TRUSTED_PROXIES=127.0.0.1,10.0.0.0/8` in the environment). Entries are IP addresses or CIDR ranges, IPv4 or IPv6; host names are not looked up.
+
+With a trusted proxy in front:
+
+| Property | Meaning |
+| --- | --- |
+| `req.ClientIp` | The visitor's IP, read from `X-Forwarded-For` right to left, skipping your own trusted proxies (or `X-Real-IP` if there is no `X-Forwarded-For`). `[RateLimit]` and the Admin login limit use this |
+| `req.IsHttps` | `true` when the proxy says `X-Forwarded-Proto: https` (or ASP.NET Core saw HTTPS directly). Decides `Secure` cookies and HSTS |
+| `req.RemoteAddr` | Always the machine that actually connected (the proxy). Studio and Admin's localhost sign-in check this one |
+
+> **If you skip this step** behind a proxy: all visitors share the proxy's IP, so one busy user can use up everyone's `[RateLimit]`, and Lyn doesn't know the site is on HTTPS. Never list a range that ordinary visitors can connect from.
+
 ---
 
 ## What Reaches the Browser (Security)
 
 - Password hashes (`password`, `password_hash`, `LynAuth.PasswordColumn`) are stripped automatically by `LynAuth.Attempt(...)` and `LynAuth.StripPassword(...)` before encoding sessions or returning account lists.
-- Session cookies use `HttpOnly` (inaccessible to browser `document.cookie` JS) and `SameSite=Lax` (blocks cross-site cookie posts).
+- Session cookies set with `WithSessionCookie(...)` use `HttpOnly` (inaccessible to browser `document.cookie` JS), `SameSite=Lax` (blocks cross-site cookie posts), and `Secure` in production or on HTTPS (`LynResponse.SecureCookieFor(req)` tells you which).
 - Never trust client-hidden UI alone: hiding a button with `permission="invoices.refund"` improves UX, while `[Auth]` / `[Permission]` on the server function guarantees security even against direct `curl` calls.
 
 ---
 
 ## Common Mistakes & Troubleshooting
+
+**All my users were signed out after upgrading Lyn**
+Expected once after moving to `v0.1.0`: tokens from older builds carry no purpose and are refused. Users sign in again; re-issue Bearer tokens with `LynAuth.IssueToken(...)`.
+
+**A Bearer token works with `VerifyToken` but not as the `lyn_session` cookie (or the other way round)**
+That's the purpose check doing its job. Make session cookies with `EncodeSession`, API tokens with `IssueToken`, and your own tokens with `SignToken(purpose, ...)` / `VerifyToken(purpose, ...)` using the same purpose string.
+
+**`ArgumentException: Unknown validation rule: 'requird'`**
+Fix the typo in your rule string. Every rule name and `min`/`max` argument is checked, so a mistake can't silently let bad input through.
+
+**`[RateLimit]` blocks everyone at once in production**
+Your app is behind a proxy and every request seems to come from the proxy's IP. Add the proxy to `"trusted_proxies"` (see [Behind a Proxy](#behind-a-proxy-trusted_proxies--the-real-client-ip)).
 
 **`[RateLimit(Max = 30, WindowSeconds = 60)]` does not set a 60-second window**
 The property name on `RateLimitAttribute` is `Per` (in seconds): write `[RateLimit(Max = 30, Per = 60)]` or `[RateLimit(30, 60)]`.

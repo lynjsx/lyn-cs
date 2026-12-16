@@ -133,7 +133,9 @@ if (driver == "redis") {
 }
 ```
 
-`RedisStore` speaks the Redis RESP2 protocol directly over .NET's built-in `TcpClient` (`AUTH`, `GET`, `SET`, `SETEX`, `INCRBY`, `EXPIRE`, `DEL`, `FLUSHDB`) with 2-second socket timeouts and zero external packages.
+`RedisStore` speaks the Redis RESP2 protocol directly over .NET's built-in `TcpClient` (`AUTH`, `GET`, `SET`, `SETEX`, `INCRBY`, `EXPIRE`, `DEL`, `FLUSHDB`) with 2-second socket timeouts, a 10-second connect timeout, and zero external packages.
+
+`FileStore` creates its folder so that only your app's user can read it (folder `0700`, files `0600` on Linux/macOS), because cached values can be private. A folder that already exists keeps its permissions: tighten it yourself if needed (`chmod 700 .lyn-cache/store`).
 
 ---
 

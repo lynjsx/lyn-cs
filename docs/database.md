@@ -99,6 +99,7 @@ LynDb.Table("tasks").Where("id", newId).Delete();
 `LynDb.Query` integrates seamlessly with [Realtime `live()` Subscriptions](live.md):
 - **On reads (`Get`, `First`, `Find`, `Count`)** inside 1-argument `live(listTasks())`, `LynDb` automatically calls `LiveHub.TrackTable("tasks")` (and `LiveHub.TrackRow("tasks", 42)` for `Where("id", 42)`), subscribing the browser to `"table:tasks"` (and `"table:tasks:42"`).
 - **On writes (`Insert`, `Update`, `Delete`)**, `LynDb` automatically notifies `LiveHub.Global.Notify("table:tasks", ...)` (and `"table:tasks:42"` when targeting an `id`), refreshing subscribed browsers automatically!
+- **Inside a transaction**, those notifications wait until the outermost `COMMIT` and are dropped on `ROLLBACK`, so browsers never refresh to see a row that was rolled back (see section 3).
 
 ---
 
@@ -120,7 +121,26 @@ long orderId = LynDb.Transaction(conn => {
 }, immediate: true);
 ```
 
-When using an ADO.NET `DbConnection`, nested `Transaction(...)` calls automatically use SQL `SAVEPOINT` / `RELEASE SAVEPOINT` / `ROLLBACK TO SAVEPOINT`, and `.LockForUpdate()` appends `FOR UPDATE` inside a transaction.
+What happens, step by step:
+- **Same rules on both drivers**: the built-in `sqlite3` CLI driver and ADO.NET behave the same way. On the CLI driver, one `sqlite3` process stays open for the whole transaction, so it really is one transaction: if the second insert throws, the first one is undone too.
+- **Nested calls use savepoints**: a `Transaction(...)` inside another one becomes `SAVEPOINT` / `RELEASE SAVEPOINT` / `ROLLBACK TO SAVEPOINT`. An exception inside the inner call undoes only the inner work (if you catch it); an exception that escapes the outer call undoes everything.
+- **Live updates wait for `COMMIT`**: table notifications from `Insert`/`Update`/`Delete` and `Model` writes inside the transaction are sent once, after the outermost `COMMIT`, and dropped on `ROLLBACK`.
+- **Raw SQL joins in**: `conn.Execute("BEGIN")` ... `conn.Execute("COMMIT")` is tracked the same way (notifications wait for your `COMMIT`). Prefer `Transaction(...)`, which can't forget the rollback.
+- **Check if you're inside one**: `LynDb.InTransaction()` (or `conn.InTransaction`) is `true` while a transaction is open in the current request.
+- `.LockForUpdate()` appends `FOR UPDATE` inside a transaction (on databases that support it).
+
+```csharp
+try {
+    LynDb.Transaction(conn => {
+        conn.Table("orders").Insert(new Dictionary<string, object?> { ["customer_id"] = 7, ["total_cents"] = 4900 });
+        throw new InvalidOperationException("payment failed");
+    });
+} catch (InvalidOperationException) {
+    // The order insert was rolled back, and no "table:orders" live update was sent
+}
+```
+
+> **Keep transactions short.** While a transaction is open on SQLite, other writers wait (up to 5 seconds on the CLI driver, then fail). Don't call slow web APIs or send emails inside one: do that after it returns.
 
 ---
 
@@ -232,12 +252,12 @@ Users.Delete(alice["id"]!);
 
 | Method | Behavior |
 | --- | --- |
-| `.Fillable(params string[] cols)` | Allowlist of columns permitted in `Create()` and `Update()` |
-| `.Guarded(params string[] cols)` | Denylist of columns blocked in `Create()` and `Update()` (mutually exclusive with `Fillable`) |
+| `.Fillable(params string[] cols)` | Allowlist of columns permitted in `Create()` and `Update()` (names compared ignoring case, spaces and quotes) |
+| `.Guarded(params string[] cols)` | Denylist of columns blocked in `Create()` and `Update()` (mutually exclusive with `Fillable`; `Guarded("is_admin")` also blocks `IS_ADMIN`, because SQLite column names ignore case) |
 | `.Hidden(params string[] cols)` | Strips sensitive columns (like `password_hash`) from all hydrated query results |
 | `.Cast(col, type)` | Casts column on read (`"int"`, `"bool"`, `"double"`, `"float"`, `"json"`) |
 | `.SoftDeletes(true)` | Filters out rows with `deleted_at IS NOT NULL`; `Delete(id)` stamps `deleted_at` |
-| `.LiveChannel(channel)` | Broadcasts `LiveHub.Global.Notify(channel, ...)` on `Create`, `Update`, `Delete` |
+| `.LiveChannel(channel)` | Broadcasts `LiveHub.Global.Notify(channel, ...)` on `Create`, `Update`, `Delete` (after `COMMIT` when inside a transaction) |
 | `.HasMany(name, target, fk, localKey = "id")` | Declares 1-to-many eager-loadable relationship |
 | `.HasOne(name, target, fk, localKey = "id")` | Declares 1-to-1 eager-loadable relationship |
 | `.BelongsTo(name, target, fk, ownerKey = "id")` | Declares inverse foreign-key relationship |
@@ -253,11 +273,14 @@ Users.Delete(alice["id"]!);
 **`Model 'tasks' is closed for mass assignment; call .Fillable(...) or .Guarded(...) first.`**
 `LynDb.Model` is intentionally fail-closed. Chain `.Fillable("title", "status")` on your model definition before calling `.Create(...)` or `.Update(...)`.
 
+**`NUL byte in an SQL text value`**
+On the built-in `sqlite3` CLI driver, a string you tried to save contains the invisible `\0` character. SQLite would silently cut the text at that point, so Lyn refuses it. Strip it first: `value.Replace("\0", "")`.
+
 **`Invalid SQL identifier: tasks.user_id` when calling `.Join(...)` or `.Where(...)`**
 `QuoteIdent` rejects dots so untrusted input cannot inject table qualifiers. Pass plain column names: `.Join("users", "user_id", "id", kind: "LEFT")` (Lyn qualifies both sides automatically: `"tasks"."user_id" = "users"."id"`).
 
 **Data disappears when using `LynDb.Connect(":memory:")` in SQLite CLI mode**
-The zero-dependency `sqlite3` CLI driver spawns `sqlite3` per statement, so `":memory:"` resets between statements. Always pass a real file path like `"storage/app.sqlite"` (or a temp file in tests) when using the CLI driver, or pass an in-memory `Microsoft.Data.Sqlite` `SqliteConnection` to `LynDb.ConnectAdo(...)`.
+Outside a transaction, the zero-dependency `sqlite3` CLI driver spawns `sqlite3` per statement, so `":memory:"` resets between statements. Always pass a real file path like `"storage/app.sqlite"` (or a temp file in tests) when using the CLI driver, or pass an in-memory `Microsoft.Data.Sqlite` `SqliteConnection` to `LynDb.ConnectAdo(...)`.
 
 **`Cast("meta", "json")` returned a string instead of a dictionary**
 Make sure the JSON stored in the column is valid JSON text created via `LynJson.Stringify(...)` when inserting.

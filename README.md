@@ -90,12 +90,12 @@ Try any of the included standard showcase apps right now (each ships with **Lyn 
 - **Scale-Out Realtime `live()` Subscriptions**: write `var tasks = live(listTasks());` or `var tasks = live("tasks", listTasks());` — Lyn auto-tracks queried DB tables & row IDs during SSR, enforces deny-by-default `LiveHub.Allow()` / `LiveHub.Channel()` authorization, serves ETag `304` + native SSE (`/_lyn/live?stream=1`), and scales across nodes via pure-C# TCP **Redis** (`RedisLiveTransport`) or HTTP JWT **Mercure** (`MercureLiveTransport`).
 - **Durable Job Queue & Live Progress**: disk-durable `LynQueue` (`dispatch()`, `Register()`, `Work()`, priority, delayed jobs, `uniqueKey` dedupe, exponential retries, dead-letter `Failed()`/`Retry()`, live progress via `job.Progress()` + `jobProgress(id)` over `LiveHub`, and `lyncs queue:work|status|failed|retry`).
 - **Scheduled Cron Runner**: `LynSchedule` with 5-field cron expressions (`*`, `*/n`, `a-b`, `a,b`), atomic overlap locks, and `lyncs schedule:list|run`.
-- **Microservices `--split` Mode**: annotate functions with `[Service("billing")]`, inspect split topologies via `lyncs split:plan`, run isolated workers (`lyncs serve --service billing`), or route cross-service RPCs over `LynService` with `X-Lyn-Service-Sig-V2` HMAC signing + replay protection and round-robin failover.
+- **Microservices `--split` Mode**: annotate functions with `[Service("billing")]`, inspect split topologies via `lyncs split:plan`, run isolated workers (`LYN_SERVICE=billing lyncs serve --service`), or route cross-service RPCs over `LynService` with `X-Lyn-Service-Sig-V3` HMAC signing (method, path, timestamp and body) + replay protection and round-robin failover.
 
 ### Full-Stack Backend, Security, Admin Console & ASP.NET Core (Zero Dependencies)
 - **Database, Migrations & ActiveRecord ORM**: `LynDb` (SQLite3 + pluggable ADO.NET `DbConnection` for SQL Server, PostgreSQL, MySQL), SQL-injection-guarded `Query` builder, `Schema`, `Migrator`, and ActiveRecord `Model` with fail-closed `Fillable`/`Guarded`, `Hidden`, `Casts`, `SoftDeletes`, and N+1-free `HasOne`/`HasMany`/`BelongsTo` eager loading.
 - **Caching, Uploads, Storage & Mail**: `LynCache` (`MemoryStore`, `FileStore`, pure-C# TCP RESP2 `RedisStore`), `UploadedFile` with magic-byte MIME sniffing, traversal-safe `LocalDisk` + HMAC signed `TemporaryUrl`, pure-C# AWS SigV4 `S3Disk` (S3/R2/MinIO), and `LynMail` (pure-C# TCP `SmtpDriver` with STARTTLS/SSL + `HttpApiDriver` for Resend/Postmark + `.lyncs` component HTML emails + `Fake()`).
-- **Auth, OAuth 2.0 PKCE, Validation & Middleware**: `LynAuth` (PBKDF2-HMAC-SHA256 600k iterations + `NeedsRehash`, HMAC sessions with expiry, revocable Bearer tokens + `FileTokenRevocations`, CSRF, Gates, OAuth 2.0 PKCE `S256` for GitHub/Google/Discord/Microsoft), `Validator.Validate()` (HTTP `422`), `[Auth]`, `[RateLimit]`, `[Middleware]`, `CorsMiddleware`, and `SecurityHeadersMiddleware`.
+- **Auth, OAuth 2.0 PKCE, Validation & Middleware**: `LynAuth` (PBKDF2-HMAC-SHA256 600k iterations + `NeedsRehash`, HMAC sessions with expiry, revocable Bearer tokens + `FileTokenRevocations`, tokens bound to one purpose (`SignToken`/`VerifyToken`), CSRF, Gates, OAuth 2.0 PKCE `S256` for GitHub/Google/Discord/Microsoft), `Validator.Validate()` (HTTP `422`), `[Auth]`, `[RateLimit]`, `[Middleware]`, `CorsMiddleware`, and `SecurityHeadersMiddleware`.
 - **Application Admin Console (`/_lyn/admin`) & Granular RBAC**: enable `app.Admin(...)` (fail-closed in production without an auth guard) to auto-discover `[Admin]` endpoints/RPCs and `AdminGroups`/`AdminRegistry` handlers into grouped tabbed workspaces with 9 renderers (`table`, `stats`, `chart`, `log`, `detail`, `form`, `import` CSV, `action`, `custom`), built-in Login + Localhost Quick Sign-In, interactive CSV Import/Export, and **Granular RBAC Permission Objects** auto-discovered from `<div permission="key">`, `[Permission("key")]`, `isAllowed("key")`, and `Permissions.Define(...)` — with Roles, User Groups, wildcards (`*`, `tasks.*`, `a|b`), SSR stripping (never leaks `permission=` to HTML), and `<meta name="lyn-permissions">` hydration.
 - **Lyn Studio (`/_lyn/studio`) & Dev Error Page**: loopback-protected dev dashboard with Overview, Routes, RPC Playground, Impersonation, RBAC/Permissions Inspector, Queue Monitor, and `.lyncs`-line-mapped error overlays.
 - **Testing & ASP.NET Core / Razor Integration**: `LynAppTester` (`ActingAs`, `Rpc`, `PostMultipart`, fluent assertions), `BrowserSession` (offline headless Node.js DOM hydration + DnD + zero-error assertions), and `AspNetCoreAdapter` (embed `.lyncs` islands into existing ASP.NET Core Minimal APIs, MVC, or Razor Pages with `@Html.Raw(lyn.Render("TaskBoard"))`).
@@ -104,7 +104,7 @@ Try any of the included standard showcase apps right now (each ships with **Lyn 
 
 ## Test Suite Verification
 
-Run all **39 tests (218 assertions)** — including in-process Roslyn compilation, security checks, all 10 backend batteries, Admin/RBAC, LSP 3.17, UI Kit browser hydration, all 4 standard demo apps (`site`, `coop`, `roster`, `kanban`), and live `DevServer` + Node.js E2E Drag-and-Drop:
+Run all **79 tests (357 assertions)** — including the security hardening suite, in-process Roslyn compilation, security checks, all 10 backend batteries, Admin/RBAC, LSP 3.17, UI Kit browser hydration, all 4 standard demo apps (`site`, `coop`, `roster`, `kanban`), and live `DevServer` + Node.js E2E Drag-and-Drop:
 
 ```bash
 dotnet run --project tests/Lyn.Cs.Tests/Lyn.Cs.Tests.csproj -c Release
@@ -139,5 +139,7 @@ Read the full guides in [`docs/`](docs/README.md):
 - [Lyn Studio, LSP 3.17 & Testing](docs/studio-lsp-testing.md)
 - [Editor Setup (`lyncs lsp`)](docs/editors.md)
 - [Limits & Trade-offs](docs/limits.md)
+
+**Upgrading an existing app?** Read [Upgrading to v0.1.0](docs/limits.md#9-upgrading-to-v010-security-hardening): every user signs in again once, `Page.redirect` stays on your site, JSON bodies are capped at 1 MiB, and service-only nodes need V3 signatures (upgrade callers first). To report a vulnerability, see [SECURITY.md](SECURITY.md).
 
 Lyn C# is MIT licensed.

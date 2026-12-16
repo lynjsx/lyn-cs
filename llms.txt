@@ -66,9 +66,14 @@ public LynNode Home() {
 - **Security defaults enforced at compile & runtime**:
   - Lowercase `onclick={expr}` and `srcdoc={expr}` are **compile errors** — always use camelCase `onClick={...}`.
   - `{text}` is always HTML-escaped. Trusted HTML requires `<div html={trustedHtml} />` (empty element, no children).
-  - URL attributes (`href`, `src`, `action`) automatically block `javascript:` / `data:text/html` (`about:invalid#lyn-blocked`).
+  - URL attributes (`href`, `src`, `action`, `srcset`...) automatically block `javascript:` / `data:text/html` (`about:invalid#lyn-blocked`); `data:image/*` is kept only on image-loading attributes (`src`, `srcset`, `poster`), never on `href`/`action`.
   - Every public server RPC is an HTTP endpoint (`POST /_lyn/rpc`) with CSRF header (`X-Lyn-Rpc: 1`), strict JSON type coercion (`400`), and optional `[Auth]`, `[Permission("key")]`, `[RateLimit(Max = 60, Per = 60)]`, `[Middleware(typeof(MyMw))]`.
   - `app.Admin(...)` is **fail-closed in production** (`Config.Dev == false`) unless `guard`, `ability`, `authenticate`, or `LYN_ADMIN_PASSWORD` / `LYN_ADMIN_PASSWORD_HASH` is configured.
+  - `Page.redirect(url)` stays on the site: local paths, the request's own host, or hosts in `lyn.json` `"redirect_hosts"`; any other host goes to `/`. Use `Page.redirectExternal(url)` (http/https) to leave on purpose, and `Page.RedirectLocal(next, fallback)` for `?next=` values.
+  - Validation: with `int`/`integer`/`numeric`/`number`/`float`/`double` in a field's rules, `min`/`max` compare the number (else string length / count). Unknown rules or non-numeric `min`/`max` arguments throw `ArgumentException`.
+  - Limits: RPC and JSON bodies over 1 MiB (`max_json_bytes`) and more RPC arguments than parameters are rejected (413 / 400); `[RateLimit]` applies to pages too (429). Behind a proxy set `"trusted_proxies"` so `req.ClientIp` is the visitor; HSTS is opt-in (`"hsts": true`).
+  - Production (`LYN_ENV`/`APP_ENV`/`ASPNETCORE_ENVIRONMENT`/`DOTNET_ENVIRONMENT=production`) forces `Dev` and `Studio` off for every config and requires a `LYN_APP_SECRET` of at least 32 bytes.
+  - `LynDb.Transaction(...)` is a real transaction on both the sqlite3 CLI and ADO.NET drivers (nested = savepoints); live table notifications are sent after COMMIT. Tests: call `Lyn.Testing.LynReset.All()` between differently configured tests.
 - **Attributes** (C# syntax):
   - `[Route("/api/tasks", Methods = new[] { "GET", "POST" })]` (also `[Route("/custom/{id}")]`)
   - `[Auth]` or `[Auth("admin")]`
@@ -88,11 +93,11 @@ public LynNode Home() {
   - `LynCache` — `MemoryStore`, `FileStore`, pure-C# TCP RESP2 `RedisStore`.
   - `LynStorage` — traversal/symlink-safe `LocalDisk` + HMAC `TemporaryUrl`, pure-C# AWS SigV4 `S3Disk` (S3/R2/MinIO), `UploadedFile` magic-byte MIME validation.
   - `LynMail` — `ArrayDriver`/`Fake()`, `LogDriver`, pure-C# TCP `SmtpDriver` (STARTTLS/Implicit TLS/AUTH), `HttpApiDriver` (Resend/Postmark), `.lyncs` component emails, `Queue`.
-  - `LynAuth` — PBKDF2-HMAC-SHA256 (600k), HMAC sessions with expiry, revocable Bearer tokens + `FileTokenRevocations`, CSRF, Gates delegating to `Permissions`, OAuth 2.0 PKCE `S256` (GitHub/Google/Discord/Microsoft).
+  - `LynAuth` — PBKDF2-HMAC-SHA256 (600k), HMAC sessions with expiry, revocable Bearer tokens + `FileTokenRevocations`, purpose-bound tokens (`EncodeSession` = `session`, `IssueToken` = `api`, Admin cookie = `admin`, custom `SignToken(purpose, claims, ttl)` / `VerifyToken(purpose, token)`; a token is refused for any other purpose), `LynResponse.WithSessionCookie(name, token, maxAge, req)`, CSRF, Gates delegating to `Permissions`, OAuth 2.0 PKCE `S256` (GitHub/Google/Discord/Microsoft).
   - `LynQueue` — disk-durable queue, priority, delay, `uniqueKey` dedupe, exponential retries, dead-letter recovery, live `job.Progress()` -> `jobProgress(id)`.
-  - `LynSchedule` — 5-field cron parser + overlap locks.
+  - `LynSchedule` — 5-field cron parser + overlap locks; due tasks use `LynSchedule.TimeZone` (`UseTimeZone(id)` / `LYN_SCHEDULE_TZ`, default local) with DST rules (`IsDue(expr, instant, zone)`); `Command(..., timeoutSeconds)` fails on non-zero exit; `lyncs schedule:run` exits 1 on failure.
   - `LiveHub` — auto-tracked DB tables/rows, allowlists & authorizers, ETag `304`, SSE, `RedisLiveTransport`, `MercureLiveTransport`.
-  - `LynService` & `LynEvents` — `X-Lyn-Service-Sig-V2` signed cross-service RPCs with replay protection + round-robin failover.
+  - `LynService` & `LynEvents` — `X-Lyn-Service-Sig-V3` signed cross-service RPCs (HMAC over `ts.METHOD.path.body`) with replay protection + round-robin failover. Service-only nodes accept V3 only; app nodes also accept V2 from older callers.
   - `UiKit` (`lyncs ui:add DataTable|VirtualList|Pagination|CrudPanel`) — pre-built zero-JS components + `ui:export` / `ui:install` bundles.
   - `AspNetCoreAdapter` — zero-NuGet reflection bridge for Minimal APIs / MVC / Razor Pages (`ViewHelper.Render`, `TryHandleHttpContextAsync`).
   - `LspServer` (`lyncs lsp`), `LynStudio` (`/_lyn/studio`), `LynAppTester`, `BrowserSession`.
@@ -122,4 +127,4 @@ public LynNode Home() {
 - [ASP.NET Core & Razor Integration](docs/aspnetcore.md)
 - [Lyn Studio, LSP 3.17 & Testing](docs/studio-lsp-testing.md)
 - [Editor Setup](docs/editors.md)
-- [Limits](docs/limits.md)
+- [Limits](docs/limits.md) (includes "Upgrading to v0.1.0" notes)

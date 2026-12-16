@@ -268,7 +268,7 @@ public LynNode TaskTitleEditor(int id = 1, string initial = "Draft spec") {
 What Lyn does automatically for `renameTask(id, title)`:
 1. **No `async`/`await` boilerplate**: The compiler detects the server call and generates `async (s, p, e) => { ... await __lyn.callServer("renameTask", [p.id, s.title]); }`.
 2. **CSRF header protection**: `POST /_lyn/rpc` requires `X-Lyn-Rpc: 1` and rejects cross-site `Sec-Fetch-Site` / mismatched `Origin` headers with HTTP `403`.
-3. **Strict parameter type coercion**: Passing `"not-a-number"` for `int id` fails cleanly with HTTP `400 Bad Request`.
+3. **Strict parameter type coercion**: Passing `"not-a-number"` for `int id` fails cleanly with HTTP `400 Bad Request`, and so does sending more arguments than the function takes (`renameTask(1, "x", "extra")`). Request bodies over 1 MiB get HTTP `413`.
 4. **Structured validation errors**: `validate(...)` throws `LynErrors.ValidationError` -> HTTP `422` with `{ "ok": false, "error": "...", "errors": { "title": "..." } }`, unpacked cleanly in the browser by `fieldErrors(ex)`.
 5. **RPC batching**: `POST /_lyn/rpc` also accepts `{ "batch": [ { "fn": "...", "args": [...] }, ... ] }` (up to 50 calls per request).
 6. **Declarative guards**: Add `[Auth]`, `[Auth("admin")]`, `[Permission("tasks.edit")]`, `[RateLimit(Max = 60, Per = 60)]`, or `[Middleware(typeof(MyMw))]` right above the method.
@@ -342,7 +342,7 @@ public LynNode AvatarUploader() {
 
 1. **Auto-escaping by default**: `{expr}` escapes `&`, `<`, `>`, `"`, and `'` on both server and client.
 2. **Trusted raw HTML**: `<div html={trustedHtml} />` inserts unescaped HTML only on an **empty element** (no children). Never pass untrusted user input to `html={...}` without sanitizing it first.
-3. **URL sanitization**: Dynamic `href`, `src`, `action`, `formaction`, `xlink:href`, `poster`, `cite`, `background`, `data`, `ping`, `manifest`, `codebase`, `longdesc`, `lowsrc`, and `dynsrc` attributes automatically neutralize `javascript:`, `vbscript:`, and non-image `data:` URLs (such as `data:text/html`) to `about:invalid#lyn-blocked`. Safe `http:`, `https:`, `mailto:`, `tel:`, relative paths, and `data:image/*` URLs are preserved.
+3. **URL sanitization**: Dynamic `href`, `src`, `action`, `formaction`, `xlink:href`, `poster`, `cite`, `background`, `data`, `ping`, `manifest`, `codebase`, `longdesc`, `lowsrc`, `dynsrc`, `srcset`, and `imagesrcset` attributes automatically neutralize `javascript:`, `vbscript:`, and non-image `data:` URLs (such as `data:text/html`) to `about:invalid#lyn-blocked`, on the server and in the browser. Safe `http:`, `https:`, `mailto:`, `tel:`, and relative paths are preserved. `data:image/*` URLs are kept only on attributes that load an image (`src`, `poster`, `srcset`, ...), never on `href` or `action`. In a `srcset`, every candidate URL is checked, and one bad URL blanks the whole value.
 4. **Compile-time XSS guards**: Lowercase dynamic event attributes like `<button onclick={x}>` and dynamic `<iframe srcdoc={x}>` are **compile errors**.
 5. **Private method boundary**: Calling a `private` server method from an event handler fails at compile time.
 6. **Granular RBAC in JSX**: `<button permission="tasks.delete">` checks `Permissions.Allowed("tasks.delete")` during SSR (omitting the element completely when denied and **never** writing `permission="..."` to HTML) and re-checks during reactive browser renders via `<meta name="lyn-permissions">`. See [Admin Console & Granular RBAC](admin.md).

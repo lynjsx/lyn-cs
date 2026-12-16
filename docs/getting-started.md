@@ -90,6 +90,7 @@ Here is the exact folder structure created by `./bin/lyncs new hello-lyn`:
 
 ```text
 hello-lyn/
+├── .gitignore              # Keeps .env, keys, *.sqlite, .lyn-cache/ and storage/ out of Git
 ├── lyn.json                # App configuration (title, folders, navigation, studio)
 ├── public/
 │   └── style.css           # Static assets served directly at /style.css
@@ -333,7 +334,7 @@ As your app grows, organize files like this:
 ```text
 my-app/
 ├── .env                    # Local secrets and config (NEVER commit to Git)
-├── .gitignore              # Add .env, .lyn-cache/, and *.sqlite
+├── .gitignore              # Written by lyncs new: .env, keys, *.sqlite, .lyn-cache/, storage/
 ├── lyn.json                # Framework settings
 ├── public/                 # Static assets served as-is (/style.css, /logo.png)
 ├── src/                    # Optional plain C# helper classes compiled alongside ui/
@@ -353,7 +354,7 @@ my-app/
 
 - **Cross-file components**: Any capitalized component in `ui/` (including `ui/components/`) can be used as `<Badge />` from any other `.lyncs` file without extra `using` lines.
 - **Plain C# helper classes**: Any `.cs` file placed under `src/` is compiled automatically by Roslyn alongside your `.lyncs` files — ideal for shared stores, domain models, and services (see `examples/site/src/SiteStore.cs` or `examples/kanban/src/KanbanStore.cs`).
-- **Static files**: Files in `public/` are served at matching paths (`public/style.css` -> `/style.css`). Path traversal (`..`) and symlinks outside `public/` are blocked automatically, and `.svg` files receive `Content-Security-Policy: sandbox`.
+- **Static files**: Files in `public/` are served at matching paths (`public/style.css` -> `/style.css`). Path traversal (`..`), dotfiles and dot-folders (`/.env`, `/.git/config`), and anything reached through a symlink (the file itself or any folder between it and `public/`) return `404`, and `.svg` files receive `Content-Security-Policy: sandbox`.
 
 ---
 
@@ -377,11 +378,27 @@ Every setting below is loaded by `LynConfig.Load(dir)` (all paths are relative t
 | `studio_hosts` | `string[]` | `[]` | Extra allowed `Host` header names for Studio and local dev admin |
 | `csrf` | `bool` | `true` | Enforces same-site `Sec-Fetch-Site`/`Origin` and `X-Lyn-Rpc` CSRF checks |
 | `service_only` | `bool` | `false` | Restricts node to signed microservice RPCs (`LYN_SERVICE_SECRET` required) |
-| `max_body_bytes` | `long` | `10485760` | Maximum HTTP request body size in bytes (default 10 MB; oversized returns HTTP `413`) |
+| `max_body_bytes` | `long` | `10485760` | Maximum HTTP request body size in bytes (default 10 MB; oversized returns HTTP `413`). Applies to uploads and forms |
+| `max_json_bytes` | `long` | `1048576` | Smaller limit for RPC calls and JSON bodies (default 1 MiB; oversized returns HTTP `413`) |
+| `trusted_proxies` | `string[]` | `[]` | IPs or CIDR ranges of your reverse proxies (`["10.0.0.0/8", "::1"]`). Only these may set the client IP (`X-Forwarded-For`), HTTPS (`X-Forwarded-Proto`) and host (`X-Forwarded-Host`). Also `LYN_TRUSTED_PROXIES` (comma-separated) |
+| `redirect_hosts` | `string[]` | `[]` | Other hosts `Page.redirect(...)` may send users to (`["pay.example.com"]`); any other host goes to `/` |
+| `hsts` | `bool` or `long` | off | `true` sends `Strict-Transport-Security: max-age=31536000; includeSubDomains` on HTTPS responses; a number sets the max-age in seconds |
 | `login_path` | `string?` | `null` | Redirect target when an unauthenticated user visits an `[Auth]` page (appends `?next=...`) |
 | `bootstrap` | `string?` | `null` | Optional metadata reference to your startup configuration file |
 
-> **Production Safety:** Whenever `LYN_ENV`, `APP_ENV`, `ASPNETCORE_ENVIRONMENT`, or `DOTNET_ENVIRONMENT` equals `"production"` (case-insensitive) — or when started with `lyncs serve --prod` — `Dev` and `Studio` are forcibly disabled regardless of `lyn.json`.
+> **Production Safety:** Whenever `LYN_ENV`, `APP_ENV`, `ASPNETCORE_ENVIRONMENT`, or `DOTNET_ENVIRONMENT` equals `"production"` (case-insensitive) — or when started with `lyncs serve --prod` — `Dev` and `Studio` are forcibly disabled regardless of `lyn.json`. This holds however the config is made: `LynConfig.Load(dir)`, `new LynConfig(dir)`, or a config you pass to `new LynApp(...)`.
+
+A `lyn.json` for an app running behind Nginx on HTTPS that sends users to a payment page might look like this:
+
+```json
+{
+  "title": "Koto Tea",
+  "trusted_proxies": ["127.0.0.1"],
+  "redirect_hosts": ["pay.example.com"],
+  "hsts": true,
+  "max_json_bytes": 2097152
+}
+```
 
 ---
 
@@ -400,6 +417,16 @@ REDIS_HOST=127.0.0.1
 REDIS_PORT=6379
 ```
 
+Variables Lyn itself reads:
+
+| Variable | What It Does |
+| --- | --- |
+| `LYN_APP_SECRET` | Key that signs sessions, API tokens, the Admin cookie and temporary file URLs. Must be **at least 32 bytes** in production: with a shorter (or missing) one, every sign-in, session check and signed link throws `InvalidOperationException`. Generate one with `openssl rand -hex 32` |
+| `LYN_ENV` / `APP_ENV` / `ASPNETCORE_ENVIRONMENT` / `DOTNET_ENVIRONMENT` | `production` turns off dev mode and Studio |
+| `LYN_TRUSTED_PROXIES` | Same as `lyn.json` `"trusted_proxies"`, comma-separated (`10.0.0.0/8,127.0.0.1`) |
+| `LYN_SCHEDULE_TZ` | Time zone cron entries are read in (`America/New_York`, `UTC`); see [Scheduled Tasks](schedule.md#time-zones--daylight-saving-time) |
+| `LYN_SERVICE` / `LYN_SERVICE_SECRET` | Microservice name and shared signing key; see [Microservices](microservices.md) |
+
 ### `LynEnv` API Reference
 
 | Method | Return Type | Behavior |
@@ -413,7 +440,7 @@ REDIS_PORT=6379
 
 Inside `.lyncs` files you can also read dot-path runtime configuration via `config("app.name", "Lyn")` backed by `LynConfig.Set(...)` and `LynConfig.LoadDict(...)`.
 
-> **Security:** Never commit `.env` to Git, and never place `.env` inside `public/`. Keys containing `SECRET`, `TOKEN`, `PASS`, `KEY`, `CREDENTIAL`, `AUTH`, `PRIVATE`, `DSN`, or `DATABASE_URL` are automatically redacted in **Lyn Studio -> Overview -> Environment**.
+> **Security:** Never commit `.env` to Git (the `.gitignore` written by `lyncs new` already excludes it), and never place `.env` inside `public/` (dotfiles there return `404` anyway). Keys containing `SECRET`, `TOKEN`, `PASS`, `KEY`, `CREDENTIAL`, `AUTH`, `PRIVATE`, `DSN`, or `DATABASE_URL` are automatically redacted in **Lyn Studio -> Overview -> Environment**.
 
 ---
 

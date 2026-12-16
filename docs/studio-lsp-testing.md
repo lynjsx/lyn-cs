@@ -23,7 +23,8 @@ Whenever `Config.Dev == true` and `Config.Studio == true` (the default with `./b
 ### Studio Security Defaults
 
 - **Strictly development-only**: `Config.StudioEnabled()` evaluates `Dev && Studio && !IsProductionEnv()`. Setting `LYN_ENV=production` or passing `--prod` removes `/_lyn/studio` completely.
-- **Loopback-only by default**: Studio rejects non-loopback client IPs (`127.0.0.1` / `::1`) and refuses requests carrying proxy headers (`Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Real-IP`) unless `"studio_remote": true` is explicitly configured.
+- **Loopback-only by default**: Studio rejects non-loopback client IPs (`127.0.0.1` / `::1`) and refuses requests carrying proxy headers (`Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Real-IP`) unless `"studio_remote": true` is explicitly configured. It checks the address that actually connected, not one reported by a proxy, even when `trusted_proxies` is set.
+- **No requests from other sites**: Studio refuses any request (GETs included) marked `Sec-Fetch-Site: cross-site` or carrying an `Origin` that isn't a local host, so a web page you visit can't read or drive Studio. `Access-Control-*` headers added by your app's CORS middleware are removed from Studio responses.
 - **CSRF header guard**: All `POST` Studio API calls require `X-Lyn-Studio: 1` from the same site.
 - **Automatic secret redaction**: Environment keys and JSON body fields matching `SECRET`, `TOKEN`, `PASS`, `PWD`, `KEY`, `CREDENTIAL`, `AUTH`, `PRIVATE`, `DSN`, `DATABASE_URL`, `CONNECTION`, `SALT`, `SIGN`, `COOKIE`, `SESSION`, or `CERT` — plus credentials inside `scheme://user:pass@host` URLs — are masked with `••••••••`.
 
@@ -145,6 +146,7 @@ t.PostMultipart(
 2. Loads Lyn's real minified runtime (`runtime/dist/lyn.js` + modules + tree-shaken `cs.json`) in Node.js via `test/dom_shim.mjs`.
 3. Replays clicks, typing, HTML5 Drag-and-Drop, and mocked RPC responses.
 4. Fails the test if any `console.error` occurs during hydration or interaction!
+5. Gives up after `TimeoutSeconds` (default `60`): a page that keeps Node.js busy (for example endless live polling) is killed with a `TimeoutException` instead of hanging your test run.
 
 ```csharp
 using Lyn.Http;
@@ -163,6 +165,18 @@ var snap = new BrowserSession(app, "/")
     .AssertNoErrors()
     .Run();
 ```
+
+### Resetting Lyn Between Tests (`LynReset.All()`)
+
+Lyn keeps some settings in static, process-wide places: the database connection, cached permissions, rate-limit counters, the live hub, cache, queue, schedule, storage disks, mail driver, auth settings and revoked tokens, and more. If one test sets these up and the next one doesn't, the second test can pass or fail because of the first. Put everything back to a fresh start between tests:
+
+```csharp
+using Lyn.Testing;
+
+LynReset.All();   // like starting a new process: no DB, no grants, empty rate limits, default drivers
+```
+
+The built-in test runner calls `LynReset.All()` between test files.
 
 ### Running the Full Built-In `Lyn.Cs` Test Suite
 
@@ -186,7 +200,10 @@ Studio blocks non-loopback IPs and requests containing `X-Forwarded-For` / `X-Re
 Always use `t.StudioPost(...)` / `t.AdminPost(...)` (or manually pass `X-Lyn-Studio: 1` / `X-Lyn-Admin: 1`) so CSRF header checks succeed.
 
 **Rate-limit test leaks across test cases**
-`ServerRegistry` and `AdminPanel` track rate limits in process-wide buckets. Call `ServerRegistry.ClearRateLimits()` and `AdminPanel.ClearRateLimits()` in your test setup/teardown.
+`ServerRegistry` and `AdminPanel` track rate limits in process-wide buckets. Call `LynReset.All()` in your test setup (it clears those and every other process-wide setting), or just `ServerRegistry.ClearRateLimits()` and `AdminPanel.ClearRateLimits()`.
+
+**A test passes alone but fails when the whole suite runs**
+Another test left Lyn configured differently (a database connection, a cached permission, a mail fake). Call `LynReset.All()` at the start of each test.
 
 ---
 

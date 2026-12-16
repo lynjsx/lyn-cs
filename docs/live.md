@@ -11,7 +11,7 @@ In a normal web app, if Alice creates a task on a shared board, Bob does not see
 With Lyn C#, you replace `state(...)` with **`live(...)`**:
 1. During SSR, Lyn renders the initial data immediately and records the current `LiveHub` cursor plus which channel(s) the component watches.
 2. In the browser, `live.js` listens to `GET /_lyn/live` (via native SSE streaming or efficient ETag `304 Not Modified` polling).
-3. Whenever any server action mutates data and triggers `liveNotify(...)` (or writes through `LynDb`), `LiveHub` advances its cursor and pushes an update.
+3. Whenever any server action mutates data and triggers `liveNotify(...)` (or writes through `LynDb`), `LiveHub` advances its cursor and pushes an update. Writes inside `LynDb.Transaction(...)` notify only after the transaction commits, and not at all if it rolls back, so browsers never show a row that was undone.
 4. Every subscribed browser re-fetches the fresh data via RPC and patches only the changed DOM nodes.
 
 ---

@@ -168,6 +168,12 @@ Check two things: (1) make sure `@Html.Raw(lynView.Scripts())` is called at the 
 **`[Auth]` inside a `.lyncs` RPC returns `401` even though I am signed into ASP.NET Core**
 Make sure `app.Use(async (httpContext, next) => ...)` is registered **after** `app.UseAuthentication()`, and pass a `Dictionary<string, object?>` populated from `httpContext.User` as `currentUser` (not a raw `ClaimsPrincipal` which cannot be JSON-serialized cleanly into sessions or RBAC inspection).
 
+**`[RateLimit]` treats every visitor as the same person behind Nginx or a load balancer**
+Lyn reads `HttpContext.Connection.RemoteIpAddress` and `Request.IsHttps` from ASP.NET Core. If a proxy sits in front, either list it in `lyn.json` `"trusted_proxies"` (then Lyn reads `X-Forwarded-For` / `X-Forwarded-Proto` from it), or turn on ASP.NET Core's own forwarded-headers middleware (`app.UseForwardedHeaders(...)`) before the Lyn handler so `RemoteIpAddress` and `IsHttps` are already the visitor's. See [Behind a Proxy](auth-and-middleware.md#behind-a-proxy-trusted_proxies--the-real-client-ip).
+
+**`413 Request body too large` from `/_lyn/rpc`**
+RPC calls and JSON bodies are limited to 1 MiB (`"max_json_bytes"` in `lyn.json`), separately from Kestrel's own limit. The adapter reads at most the limit plus one byte, so a huge body is refused without being loaded into memory.
+
 **Razor routes are hijacked when `handleOnlyLynPrefix: false`**
 Setting `handleOnlyLynPrefix: false` sends every path into `LynApp` (which returns its own 404 for unknown routes). Keep `handleOnlyLynPrefix: true` when ASP.NET Core owns your page routes and Lyn only powers embedded islands and `/_lyn/*`.
 

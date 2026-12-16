@@ -39,7 +39,7 @@ To inspect your installed version or print help:
 
 | Command | Alias | Purpose |
 | --- | --- | --- |
-| `lyncs new <dir>` | — | Scaffold a new project (`default`, `--minimal`, `--api`, `--saas`) |
+| `lyncs new <dir>` | — | Scaffold a new project (`default`, `--minimal`, `--api`, `--saas`), including a `.gitignore` |
 | `lyncs serve [dir]` | `dev` | Start standalone HTTP server with hot reload, Studio, and optional Admin |
 | `lyncs check [dir]` | — | Parse, analyze, and Roslyn-compile every `.lyncs` file (`text`, `json`, `github`) |
 | `lyncs list [dir]` | `routes` | List discovered pages, `[Route]` endpoints, and server RPCs (`--json`) |
@@ -57,7 +57,7 @@ To inspect your installed version or print help:
 | `lyncs queue:failed` | — | Print JSON list of dead-letter failed jobs |
 | `lyncs queue:retry <id or all>` | — | Re-queue one failed job or all failed jobs |
 | `lyncs schedule:list` | — | Print registered 5-field cron tasks |
-| `lyncs schedule:run` | — | Execute all cron tasks due in the current minute |
+| `lyncs schedule:run` | — | Execute all cron tasks due in the current minute (exits `1` if a task failed) |
 | `lyncs split:plan [dir]` | — | Print JSON topology of `[Service("...")]` RPC groups |
 | `lyncs lsp` | — | Start built-in LSP 3.17 server over stdio |
 | `lyncs version` | `-v`, `--version` | Show `lyn-cs` and `.NET` runtime versions |
@@ -69,7 +69,7 @@ To inspect your installed version or print help:
 
 ### `lyncs new <app-name> [preset]`
 
-Creates a ready-to-run project directory containing `lyn.json`, `public/style.css`, `ui/pages/`, and `ui/api/`:
+Creates a ready-to-run project directory containing `lyn.json`, `public/style.css`, `ui/pages/`, `ui/api/`, and a `.gitignore` that keeps `.env` files, keys (`*.pem`, `*.key`), SQLite databases, `.lyn-cache/`, `storage/`, `bin/` and `obj/` out of Git (an existing `.gitignore` is left alone):
 
 ```bash
 ./bin/lyncs new my-app           # Full-stack starter (layout + interactive index)
@@ -106,7 +106,7 @@ Starts `Lyn.Http.DevServer` (zero-dependency HTTP/1.1 + SSE server built on `Tcp
 | `[dir]` or `--dir <path>` | `.` | Project root containing `lyn.json` |
 | `--host <ip>` | `127.0.0.1` | Bind IP address (use `0.0.0.0` inside containers) |
 | `--port <num>` | `8085` | HTTP port number |
-| `--prod` | `false` | Marks environment production (disables hot reload and Studio; enforces `LYN_APP_SECRET` and fail-closed Admin) |
+| `--prod` | `false` | Marks environment production (disables hot reload and Studio; requires a `LYN_APP_SECRET` of at least 32 bytes and fail-closed Admin) |
 | `--admin` | `false` | Forces `/_lyn/admin` enabled (also enabled automatically in dev when `[Admin]` routes exist) |
 | `--service` | `false` | Service-only microservice node; requires `LYN_SERVICE_SECRET` to verify signed calls |
 | `--split=<name>=<url>,...` | *(none)* | Registers remote microservice targets (e.g. `--split=billing=http://127.0.0.1:8091`) |
@@ -223,7 +223,7 @@ See [Pre-Built UI Components](ui-components.md) for full prop references.
 ./bin/lyncs queue:retry job_a1b2c3d4
 ./bin/lyncs queue:retry all
 
-# Cron scheduler (LynSchedule)
+# Cron scheduler (LynSchedule); schedule:run exits 1 when a task failed
 ./bin/lyncs schedule:list
 ./bin/lyncs schedule:run
 
@@ -245,7 +245,7 @@ See [Pre-Built UI Components](ui-components.md) for full prop references.
 Service-only nodes refuse to start without a shared HMAC secret so nobody on your network can spoof internal service RPCs. Set `LYN_SERVICE_SECRET` in your environment or `.env` before running `lyncs serve --service`.
 
 **`WARNING: LYN_APP_SECRET is not set` when using `--prod`**
-In production mode (`--prod`), `LynAuth` refuses to sign or verify session cookies with a temporary dev key. Generate a 32+ byte random hex string and export `LYN_APP_SECRET`.
+In production mode (`--prod`), `LynAuth` refuses to sign or verify session cookies with a temporary dev key, or with a `LYN_APP_SECRET` shorter than 32 bytes. Generate one with `openssl rand -hex 32` and export `LYN_APP_SECRET`.
 
 **`Unknown command` typo**
 Notice that `queue:*`, `schedule:*`, `split:*`, `ui:*`, and `make:*` use a colon (`:`) separator. Run `./bin/lyncs help` anytime to see the full list.
