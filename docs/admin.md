@@ -254,12 +254,14 @@ When an `AdminType.Table` panel and an `AdminType.Import` panel share the same `
 
 ## 6. Built-In Login, Localhost Quick Sign-In & Security Headers
 
-`/_lyn/admin/login` provides a zero-dependency login UI backed by `POST /_lyn/admin/api/login` (rate-limited at **10 attempts per 60 seconds per IP**) and `POST /_lyn/admin/api/logout` with an `HttpOnly`, `SameSite=Lax` signed cookie (`lyn_admin_session`, 8-hour TTL).
+`/_lyn/admin/login` provides a zero-dependency login UI backed by `POST /_lyn/admin/api/login` (rate-limited at **10 attempts per 60 seconds per client IP**; behind a proxy set [`trusted_proxies`](auth-and-middleware.md#behind-a-proxy-trusted_proxies--the-real-client-ip)) and `POST /_lyn/admin/api/logout` with an `HttpOnly`, `SameSite=Lax` signed cookie (`lyn_admin_session`, 8-hour TTL, `Secure` in production or on HTTPS).
+
+The Admin cookie is signed for the `admin` purpose only: an app session cookie or a Bearer API token pasted into it is refused, and the Admin cookie doesn't work as an app session either. Logging out revokes the token on the server, so a copy of the cookie kept elsewhere stops working too. (After upgrading to `v0.1.0`, Admin users sign in once more.)
 
 Credentials are verified in this priority order:
 1. Custom `Config.Authenticate` callback
 2. Environment variables `LYN_ADMIN_PASSWORD_HASH` (PBKDF2) or `LYN_ADMIN_PASSWORD` + optional `LYN_ADMIN_USER` (defaults to `"admin"`)
-3. Database `users` table / `LynAuth.Attempt(...)` with dummy-hash timing mitigation
+3. Database `users` table / `LynAuth.Attempt(...)` (which takes the same time for unknown accounts, so attackers can't use timing to find usernames)
 
 ### Localhost Dev Quick Admin Sign-In
 
@@ -270,6 +272,8 @@ Strictly on loopback (`127.0.0.1` / `::1`) with no proxy headers and `Dev == tru
 - Every `/_lyn/admin/api/*` request requires `X-Lyn-Admin: 1` and refuses `Sec-Fetch-Site: cross-site` with HTTP `403`.
 - Every Admin response sets `Cache-Control: no-store`, `X-Frame-Options: DENY`, and `Content-Security-Policy: frame-ancestors 'none'`.
 - Underlying target methods' own `[Auth]`, `[Permission]`, and `[RateLimit]` attributes are always enforced on invoke.
+- When an Admin action throws, the exception message is shown only in dev mode; in production the panel shows `Internal Server Error` and the details go to the server log.
+- `Access-Control-*` headers added by app-wide `CorsMiddleware` are removed from Admin responses.
 
 ---
 

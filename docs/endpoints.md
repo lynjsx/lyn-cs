@@ -131,7 +131,12 @@ Return any plain C# value (`Dict`, `List<T>`, `string`, `int`, `bool`) to serial
 | `req.Form()` | `Dictionary<string, string>` | URL-encoded or multipart text fields |
 | `req.File("avatar")` / `req.Files` | `UploadedFile?` / `Dictionary<string, UploadedFile>` | Parsed RFC 7578 multipart files |
 | `req.RouteParams` | `Dictionary<string, string>` | Captured route parameters |
-| `req.User` / `req.RemoteAddr` | `object?` / `string` | Authenticated user (set by middleware) and client IP |
+| `req.User` | `object?` | Authenticated user (set by middleware) |
+| `req.ClientIp` | `string` | The visitor's IP address: the connecting address, or what a [trusted proxy](auth-and-middleware.md#behind-a-proxy-trusted_proxies--the-real-client-ip) reports in `X-Forwarded-For`. Rate limits use this |
+| `req.RemoteAddr` | `string` | The address that actually connected (your proxy, when there is one) |
+| `req.IsHttps` | `bool` | `true` when the request came over HTTPS (directly, or `X-Forwarded-Proto: https` from a trusted proxy) |
+
+Need the request inside a `[Route]` endpoint? Add a `LynRequest req` parameter: Lyn fills it in (clients can't send it).
 
 ### `LynResponse` Quick Reference
 
@@ -145,7 +150,8 @@ Return any plain C# value (`Dict`, `List<T>`, `string`, `int`, `bool`) to serial
 | `LynResponse.Stream(contentType, writerAsync, status: 200)` | Chunked / SSE streaming responses |
 | `res.WithHeader(name, value)` | Sets a response header (automatically strips `\r`, `\n`, `\0` to block header injection) |
 | `res.HeaderIfAbsent(name, value)` | Sets header only if not already present |
-| `res.WithCookie(name, value, maxAgeSeconds, path, httpOnly, secure, sameSite)` | Adds a `Set-Cookie` header (defaults: `path: "/"`, `httpOnly: true`, `sameSite: "Lax"`) |
+| `res.WithCookie(name, value, maxAgeSeconds, path, httpOnly, secure, sameSite)` | Adds a `Set-Cookie` header (defaults: `path: "/"`, `httpOnly: true`, `secure: false`, `sameSite: "Lax"`) |
+| `res.WithSessionCookie(name, token, maxAgeSeconds = 28800, req)` | Sets a session cookie the safe way: `HttpOnly`, `SameSite=Lax`, `Path=/`, and `Secure` in production or when `req` came over HTTPS (`LynResponse.SecureCookieFor(req)`) |
 
 ### Structured Error Responses
 
@@ -192,8 +198,8 @@ See [Uploads & Cloud Storage](uploads-and-storage.md) for signed temporary URLs 
 ## 5. Built-In Security Defaults
 
 - **Cross-site protection on state-changing routes**: Whenever `Config.Csrf == true` (the default), `POST`, `PUT`, `PATCH`, and `DELETE` endpoints reject requests carrying `Sec-Fetch-Site: cross-site` or a mismatched `Origin` header with HTTP `403`. Server-to-server `curl` and mobile clients without cross-site browser headers continue to work cleanly.
-- **Request size cap**: `Config.MaxBodyBytes` defaults to `10 MB` (`10485760` bytes) and rejects oversized payloads with HTTP `413 Payload Too Large`.
-- **Hardened response headers**: Every response from `LynApp` automatically gets `X-Content-Type-Options: nosniff`, `X-Frame-Options: SAMEORIGIN`, and `Referrer-Policy: strict-origin-when-cross-origin` (if not overridden).
+- **Request size caps**: RPC calls and JSON bodies are limited to **1 MiB** (`"max_json_bytes"`, `1048576` bytes); other bodies such as uploads and forms to `10 MB` (`"max_body_bytes"`, `10485760` bytes). Bigger requests get HTTP `413 Payload Too Large`, and when the client announces the size up front (`Content-Length`) Lyn answers without reading the body at all. A multipart request with more than 1,000 parts is also a `413`.
+- **Hardened response headers**: Every response from `LynApp` automatically gets `X-Content-Type-Options: nosniff`, `X-Frame-Options: SAMEORIGIN`, `Referrer-Policy: strict-origin-when-cross-origin`, and `Cross-Origin-Opener-Policy: same-origin` (if not overridden). `Strict-Transport-Security` is added on HTTPS requests when you set `"hsts": true` in `lyn.json`.
 
 ---
 
@@ -201,6 +207,9 @@ See [Uploads & Cloud Storage](uploads-and-storage.md) for signed temporary URLs 
 
 **`res.Header("Cache-Control", "public")` fails to compile**
 `res.Header(name)` is the 1-argument header *getter*. To *set* a header on `LynResponse`, call `res.WithHeader("Cache-Control", "public")` (and `res.WithCookie(...)` for cookies).
+
+**`413 Request body too large` for a JSON request that worked before upgrading**
+JSON bodies now have their own 1 MiB limit. Raise `"max_json_bytes"` in `lyn.json` if you really need bigger JSON, or send large files as `multipart/form-data` uploads instead.
 
 **`[Route("/api/items")]` does not accept `POST` requests**
 The default HTTP method when omitted is `GET` only. Pass `"POST"` or `Methods = new[] { "GET", "POST" }` explicitly.

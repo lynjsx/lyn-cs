@@ -51,7 +51,8 @@ if (driver == "smtp") {
 > **Built-In SMTP Security Guards:**
 > 1. **No plaintext passwords over the network**: `SmtpDriver` refuses to send `AUTH PLAIN` credentials to any non-loopback host unless `.StartTls()` or `.ImplicitTls()` is enabled (throws `IOException`).
 > 2. **Header injection protection**: `From`, `To`, and `Subject` containing `\r` or `\n` are rejected with `ArgumentException` before opening a socket.
-> 3. **RFC 5321 dot-stuffing**: Lines starting with `.` in email bodies are escaped automatically (`..`) so content can never prematurely terminate SMTP `DATA`.
+> 3. **RFC 5321 dot-stuffing**: Every line break (including a lone `\r` or `\n`) is turned into `\r\n` first, then lines starting with `.` (the very first line included) are escaped automatically (`..`), so content can never prematurely terminate SMTP `DATA`.
+> 4. **Timeouts and no redirects**: `SmtpDriver` gives up connecting after 10 seconds, and `HttpApiDriver` never follows an HTTP redirect (that would carry your API key to another server).
 
 ---
 

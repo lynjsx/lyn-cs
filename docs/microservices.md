@@ -1,6 +1,6 @@
 # Microservices, `--split` Mode & Events (`LynService` & `LynEvents`)
 
-**What You'll Learn:** How to build a fast single-process monolith first and later peel heavy domains (`billing`, `reports`, `ai`) into isolated worker services **without rewriting your UI or callers**, how `X-Lyn-Service-Sig-V2` HMAC signing prevents spoofing and replay attacks, how comma-separated replica lists give you automatic round-robin failover, and how to decouple internal domain side effects with `LynEvents`.
+**What You'll Learn:** How to build a fast single-process monolith first and later peel heavy domains (`billing`, `reports`, `ai`) into isolated worker services **without rewriting your UI or callers**, how `X-Lyn-Service-Sig-V3` HMAC signing prevents spoofing and replay attacks (and how to upgrade a fleet that still sends V2), how comma-separated replica lists give you automatic round-robin failover, and how to decouple internal domain side effects with `LynEvents`.
 
 ---
 
@@ -10,7 +10,7 @@ Most teams regret splitting into microservices on Day 1 because local developmen
 
 Lyn C#'s **`[Service("...")]`** attribute gives you both worlds:
 - **In monolith mode (default)**: Calling `chargeInvoice(42, 4900)` runs right inside your main `.NET` process — zero network hops, instant stack traces.
-- **In `--split` mode**: Without changing a single caller in your `.lyncs` pages, `ServerRegistry.InvokeRpc` detects that `"billing"` is registered on remote workers, signs the JSON body with HMAC-SHA256 (`X-Lyn-Service-Sig-V2`), forwards the call over HTTP with round-robin failover, and returns the exact result!
+- **In `--split` mode**: Without changing a single caller in your `.lyncs` pages, `ServerRegistry.InvokeRpc` detects that `"billing"` is registered on remote workers, signs the call with HMAC-SHA256 (`X-Lyn-Service-Sig-V3`), forwards the call over HTTP with round-robin failover, and returns the exact result!
 
 ---
 
@@ -111,20 +111,35 @@ If replica 1 fails with a network timeout or connection error, `LynService.Call`
 
 ---
 
-## 4. Security: `X-Lyn-Service-Sig-V2` & Replay Protection
+## 4. Security: `X-Lyn-Service-Sig-V3` & Replay Protection
 
-Every outbound request sent by `LynService.Call(...)` attaches three headers when a secret is configured:
+Every outbound request sent by `LynService.Call(...)` attaches these headers when a secret is configured:
 - `X-Lyn-Service-Ts`: current Unix timestamp in seconds.
-- `X-Lyn-Service-Sig-V2`: lowercase hex `HMAC-SHA256("{timestamp}.{rawBody}", secret)`.
-- `X-Lyn-Service-Sig`: legacy v1 body HMAC (`HMAC-SHA256(rawBody, secret)`).
+- `X-Lyn-Service-Sig-V3`: lowercase hex `HMAC-SHA256("{timestamp}.{METHOD}.{path}.{rawBody}", secret)`, for example `HMAC("1797000000.POST./_lyn/rpc.{...json...}")`. The path is the receiver's RPC path (`rpcPath`, default `/_lyn/rpc`).
+- `X-Lyn-Service-Sig-V2` (timestamp + body only) and `X-Lyn-Service-Sig` (legacy body-only V1): still sent so nodes running an older Lyn version keep working during an upgrade.
 
-When a service node (`--service` / `"service_only": true`) receives `POST /_lyn/rpc`, `LynApp.CheckServiceSignature` verifies the request via `LynService.VerifyRequest(req, secret, maxSkewSeconds: 300)`:
-1. Rejects missing `X-Lyn-Service-Ts` or `X-Lyn-Service-Sig-V2` with HTTP `401`.
-2. Rejects timestamps skewed more than **5 minutes (300 seconds)** from server UTC time.
-3. Compares the HMAC in constant time (`CryptographicOperations.FixedTimeEquals`).
-4. Records each verified signature in a bounded 100,000-entry replay cache so replaying the exact same captured HTTP request a second time is rejected with HTTP `401`!
+Signing the method and path as well as the body means a captured call can't be re-sent to another path or with another method.
 
----
+When a node receives `POST /_lyn/rpc` with a signature, `LynApp.CheckServiceSignature` verifies it via `LynService.VerifyRequest(req, secret, maxSkewSeconds: 300, allowV2: ...)`:
+1. A **service-only node** (`--service` / `"service_only": true`) accepts **only V3**. Missing `X-Lyn-Service-Ts` or `X-Lyn-Service-Sig-V3` is HTTP `401`.
+2. An **app node** (not service-only) accepts V3, or V2 when no V3 header is sent (so older callers still work).
+3. The body-only V1 header is **ignored** everywhere: it has no timestamp, so a captured copy could be replayed forever.
+4. Timestamps skewed more than **5 minutes (300 seconds)** from server UTC time are rejected.
+5. The HMAC is compared in constant time (`CryptographicOperations.FixedTimeEquals`).
+6. Each verified signature goes into a bounded 100,000-entry replay cache, so replaying the exact same captured HTTP request a second time is rejected with HTTP `401`.
+
+Two more safety rules apply to every forwarded call:
+- **No redirects**: the service client never follows an HTTP redirect (a signed request must not be carried to another server), and it gives up connecting after 10 seconds.
+- **Your own rate limit first**: if the function has `[RateLimit]`, the calling node checks it *before* forwarding the call, so a split service can't be used to get around it.
+
+### Upgrading a Fleet from V2 to V3 (Upgrade Callers First)
+
+Nodes running a Lyn C# build older than the `v0.1.0` tag (before the security hardening) send only V2 + V1. An upgraded **service-only** node refuses those calls (`401 Invalid or replayed service signature`). Roll out in this order:
+
+1. Upgrade the **callers** (the main app and any node that calls `LynService.Call`). They now send V3 and V2, which old *and* new service nodes accept.
+2. Then upgrade the **service-only workers** (or upgrade both at the same time).
+
+App nodes that are not service-only keep accepting V2, so they can be upgraded in any order.
 
 ## 5. In-Process Domain Event Bus (`LynEvents`)
 
@@ -168,7 +183,7 @@ LynEvents.Reset();
 Service nodes refuse to boot without `LYN_SERVICE_SECRET` so internal RPCs can never be called unauthenticated. Generate a 32+ byte secret and provide the identical value to both the gateway and workers.
 
 **Cross-service calls fail with `401 Invalid or replayed service signature`**
-Check three things: (1) both gateway and worker share the exact same `LYN_SERVICE_SECRET`, (2) server clocks are synced via NTP within 300 seconds, and (3) a proxy is not rewriting or re-serializing the raw JSON body before it reaches the worker.
+Check four things: (1) both gateway and worker share the exact same `LYN_SERVICE_SECRET`, (2) server clocks are synced via NTP within 300 seconds, (3) a proxy is not rewriting or re-serializing the raw JSON body (or changing the path) before it reaches the worker, and (4) the caller is upgraded too: a build older than the `v0.1.0` tag sends only V2, which a service-only worker no longer accepts (see [Upgrading a Fleet](#upgrading-a-fleet-from-v2-to-v3-upgrade-callers-first)).
 
 **Circular calls when running a service worker**
 If a worker has `LYN_SERVICE=billing` AND also called `LynService.RegisterService("billing", ...)`, `LynService.IsLocalService("billing")` detects it is the local owner and executes locally rather than looping over HTTP.

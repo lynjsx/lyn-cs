@@ -72,6 +72,8 @@ var profile = state(safeProfile);
 To keep `Lyn.Cs.dll` at **zero external NuGet dependencies**, `RoslynCompiler` loads `Microsoft.CodeAnalysis.CSharp.dll` (falling back to `csc.dll`) directly from the installed .NET SDK (`DOTNET_ROOT/sdk/*/Roslyn/bincore/`).
 
 - **Development & dynamic servers**: Make sure the **.NET 10 or .NET 11 SDK** is installed where `.lyncs` files are compiled at startup or during hot reload (for example use `mcr.microsoft.com/dotnet/sdk:10.0` rather than a runtime-only base image when compiling `.lyncs` files dynamically inside a container).
+- **Which SDK is used**: when several SDKs are installed, Lyn prefers one whose major version matches the .NET runtime it is running on (an app on .NET 11 uses an `11.x` SDK), then the newest. Versions are compared as numbers, so `11.0.101` beats `9.0.300` (older builds compared them as text and could pick the wrong one).
+- **Child processes have time limits**: every outside program Lyn starts (`sqlite3`, `dotnet --list-sdks`, `csc`, `node` for `BrowserSession`, `LynSchedule.Command`) runs with a deadline. If it hangs, Lyn kills it (and anything it started) and throws a `TimeoutException` naming the program, instead of hanging your app or test run. A missing program fails with an error naming its path.
 - **Pre-checking in CI**: Run `./bin/lyncs check` and `./bin/lyncs cache` during CI builds so compile errors fail before deployment.
 
 ---
@@ -79,15 +81,17 @@ To keep `Lyn.Cs.dll` at **zero external NuGet dependencies**, `RoslynCompiler` l
 ## 4. `DevServer` vs. ASP.NET Core / Kestrel in Production
 
 - `Lyn.Http.DevServer` is a zero-dependency cross-platform HTTP/1.1 + SSE server built directly on .NET's `TcpListener` (no Windows `HttpListener` URLACL privilege issues). It is ideal for local development, internal admin tools, classroom projects, and lightweight standalone deployments.
-- For high-concurrency, public internet-facing production workloads needing **HTTP/2, HTTP/3, native Kestrel TLS termination, reverse-proxy forwarded headers, or connection pooling**, host `LynApp` inside ASP.NET Core via [ASP.NET Core & Razor Integration](aspnetcore.md).
+- For high-concurrency, public internet-facing production workloads needing **HTTP/2, HTTP/3, native Kestrel TLS termination, or connection pooling**, host `LynApp` inside ASP.NET Core via [ASP.NET Core & Razor Integration](aspnetcore.md).
+- **Behind a reverse proxy or load balancer** (Nginx, Caddy, a cloud load balancer), either server only sees the proxy's IP address unless you tell Lyn which proxies to believe. List them in `lyn.json` `"trusted_proxies"` (or `LYN_TRUSTED_PROXIES`), as explained in [Auth & Middleware](auth-and-middleware.md#behind-a-proxy-trusted_proxies--the-real-client-ip).
 
 ---
 
 ## 5. Zero-Dependency SQLite3 CLI vs. ADO.NET Providers
 
-- Out of the box (zero NuGet dependencies), `LynDb.Connect("storage/app.sqlite", wal: true)` invokes the system `sqlite3` CLI with `-bail` and `-safe` flags and full identifier/value escaping. It is great for local development, prototypes, and light-traffic apps, and supports atomic single-statement writes cleanly.
-- Because the CLI driver spawns `sqlite3` per statement, `":memory:"` does not persist across queries and multi-statement `Transaction(...)` calls do not hold a single persistent DB lock.
-- For production concurrency, true multi-statement SQL transactions/savepoints, `SELECT ... FOR UPDATE`, or server databases (**PostgreSQL, SQL Server, MySQL**), pass any standard ADO.NET `DbConnection` (`Microsoft.Data.Sqlite`, `Npgsql`, `Microsoft.Data.SqlClient`, `MySqlConnector`) to `LynDb.ConnectAdo(...)`.
+- Out of the box (zero NuGet dependencies), `LynDb.Connect("storage/app.sqlite", wal: true)` invokes the system `sqlite3` CLI with `-bail` and `-safe` flags and full identifier/value escaping. It is great for local development, prototypes, and light-traffic apps.
+- Outside a transaction, the CLI driver starts one `sqlite3` process per statement, so `":memory:"` does not persist across queries. If another process holds the database lock, a statement waits up to 5 seconds before failing.
+- `Transaction(...)` is a **real transaction** on the CLI driver: one `sqlite3` process stays open from `BEGIN` to `COMMIT`/`ROLLBACK`, so a rolled-back insert really is gone, and nested `Transaction(...)` calls use savepoints. (Older builds ran each statement in its own process, so nothing rolled back.) While it is open, other writers wait, so keep transactions short.
+- For high write concurrency, `SELECT ... FOR UPDATE`, or server databases (**PostgreSQL, SQL Server, MySQL**), pass any standard ADO.NET `DbConnection` (`Microsoft.Data.Sqlite`, `Npgsql`, `Microsoft.Data.SqlClient`, `MySqlConnector`) to `LynDb.ConnectAdo(...)`.
 
 ---
 
@@ -118,19 +122,62 @@ To keep `Lyn.Cs.dll` at **zero external NuGet dependencies**, `RoslynCompiler` l
 
 Before deploying any Lyn C# app to public users, verify each item below:
 
-1. **Secrets**: Export a random 32+ byte `LYN_APP_SECRET` (and `LYN_SERVICE_SECRET` if using `--split`). Never commit `.env` to Git.
-2. **Production environment**: Set `LYN_ENV=production` (or `ASPNETCORE_ENVIRONMENT=Production`) so `Dev` and `/_lyn/studio` are forcibly disabled.
+1. **Secrets**: Export a random `LYN_APP_SECRET` of at least 32 bytes (and `LYN_SERVICE_SECRET` if using `--split`). In production a shorter one makes every sign-in and session check throw. Never commit `.env` to Git (`lyncs new` writes a `.gitignore` that keeps it out).
+2. **Production environment**: Set `LYN_ENV=production` (or `APP_ENV`, `ASPNETCORE_ENVIRONMENT`, `DOTNET_ENVIRONMENT`) so `Dev` and `/_lyn/studio` are forcibly disabled, however your `LynConfig` was built.
 3. **Admin guard**: Configure `Ability`, `Guard`, `Authenticate`, or `LYN_ADMIN_PASSWORD_HASH` on `app.Admin(...)` (or call `app.DisableAdmin()` if you do not use `/_lyn/admin`).
 4. **CI verification**: Run `./bin/lyncs check --format github` and `dotnet test` in CI before building container images.
 5. **Runtime base image**: Ensure the .NET SDK is available in your container if `.lyncs` files compile dynamically at startup.
 6. **External state**: Move cache, live events, and uploads to `RedisStore`, `UseRedis`/`UseMercure`, and `S3Disk` if running more than one server instance.
+7. **Proxy & HTTPS**: Behind a reverse proxy, set `"trusted_proxies"` so rate limits see real client IPs and Lyn knows the request came over HTTPS. Turn on `"hsts": true` once the site is HTTPS-only.
+
+---
+
+## 9. Upgrading to v0.1.0 (Security Hardening)
+
+The `v0.1.0` release tightened many defaults. Most apps need no code changes, but some behaviour is different. Read this list before upgrading an app built on an older Lyn C# build.
+
+**Things your users will notice**
+
+- **Everyone signs in again.** Tokens are now tied to one purpose: app sessions (`session`), Bearer API tokens (`api`) and the Admin cookie (`admin`). Tokens signed by older builds don't carry a purpose, so they are refused: users sign in again, API tokens must be issued again, and Admin users sign in again. A session token also no longer works as a Bearer token or Admin cookie (or the other way round). See [Token Purposes](auth-and-middleware.md#token-purposes-sessions-api-tokens--admin-are-kept-apart).
+- **Old temporary storage links stop working.** `LocalDisk.TemporaryUrl` links signed before the upgrade no longer verify (the signed message changed). Hand out fresh links.
+
+**Things that can throw an error or change a response**
+
+- **Short secrets are refused in production.** With a `LYN_APP_SECRET` under 32 bytes, signing or checking any session, token or signed link throws `InvalidOperationException` (it used to only warn).
+- **Production always wins.** With `LYN_ENV`/`APP_ENV`/`ASPNETCORE_ENVIRONMENT`/`DOTNET_ENVIRONMENT=production`, `Dev` and `Studio` are off even for a config made with `new LynConfig(...)` or passed to `new LynApp(...)`, so no dev error pages or exception text.
+- **Redirects stay on your site.** `Page.redirect("https://other.example/...")` now sends the user to `/` (and logs a line). Use `Page.redirectExternal(url)` when leaving on purpose, or list the host in `lyn.json` `"redirect_hosts": ["pay.example.com"]`. A backslash or control character in a redirect URL is a `400`. See [Pages](pages.md#redirecting-to-another-site-pageredirectexternal).
+- **Smaller JSON bodies.** RPC calls and JSON bodies over **1 MiB** get `413` (raise `"max_json_bytes"` if you really send more). Multipart uploads still use `"max_body_bytes"` (10 MB), but more than 1,000 parts is a `413`.
+- **Validation is stricter.** With `int`, `integer`, `numeric`, `number`, `float` or `double` in the rules, `min`/`max` compare the number: `"year": "required|int|min:1450"` now means "the year is at least 1450", not "at least 1450 characters long". A misspelt rule (`"requird"`) or a bad argument (`"min:abc"`) throws `ArgumentException` instead of silently passing.
+- **RPC argument count is checked.** Calling a server function with more positional arguments than it takes is a `400`.
+- **`[RateLimit]` on pages works.** It used to be ignored on page components; now it answers `429`.
+- **Static files.** Dotfiles (`/.env`, `/.git/...`) and anything inside a symlinked folder under `public/` return `404`.
+- **Uploads.** `SafeFilename()` picks the extension from the file's real content: a PNG named `avatar.html` is stored as `.png`, and an HTML page named `photo.png` as `.bin`.
+- **Mass assignment.** `Fillable`/`Guarded` compare column names without caring about upper/lower case (`Guarded("is_admin")` also blocks `IS_ADMIN`).
+
+**Database, scheduler and services**
+
+- **SQLite CLI transactions are real** (see section 5), and live table notifications are sent **after COMMIT** (none after a rollback). On the CLI driver, a NUL character in a string value now throws instead of being cut off silently.
+- **Scheduler time zone and DST.** Due tasks are worked out in `LynSchedule.TimeZone` (`LYN_SCHEDULE_TZ`, default: the machine's zone) with daylight-saving rules. A `LynSchedule.Command` that exits with a non-zero code is a failure, and `lyncs schedule:run` then exits with code `1`. See [Scheduled Tasks](schedule.md#time-zones--daylight-saving-time).
+- **Service mesh signatures.** Calls are signed with `X-Lyn-Service-Sig-V3`. A service-only node accepts only V3, so **upgrade the callers before (or together with) service-only nodes**. See [Microservices](microservices.md#upgrading-a-fleet-from-v2-to-v3-upgrade-callers-first).
+
+**Deployment**
+
+- **Behind a proxy**, set `"trusted_proxies"` (or `LYN_TRUSTED_PROXIES`). Without it, rate limits key on the proxy's address and `X-Forwarded-Proto`/`X-Forwarded-Host` are ignored.
+- **Security headers.** Every response now also gets `Cross-Origin-Opener-Policy: same-origin`. HSTS is opt-in (`"hsts": true`) and is sent only over HTTPS (also by `SecurityHeadersMiddleware`).
+- **Private files.** New cache, queue and token-revocation folders are created readable by your app's user only (folders `0700`, files `0600`). Existing folders are left as they are: tighten them yourself if needed (`chmod 700 storage/queue`).
+- **Outbound calls don't follow redirects.** The service client, mail API driver, `S3Disk` and Mercure no longer follow HTTP redirects, and SMTP/Redis/HTTP connections give up after 10 seconds. Point them at the final URL.
+- **Browser runtime.** `srcset`/`imagesrcset` URLs are checked, `data:image/...` URLs are kept only on attributes that load an image (not on `href`), and `Page.redirect` refuses another origin in the browser too.
+- **Tests.** Call `LynReset.All()` between tests that set Lyn up differently (see [Testing](studio-lsp-testing.md#resetting-lyn-between-tests-lynresetall)).
 
 ---
 
 ## Common Mistakes & Troubleshooting
 
+**Every user was signed out after upgrading**
+That is expected once: tokens from older builds have no purpose and are refused. Users sign in again; re-issue API tokens with `LynAuth.IssueToken(...)`.
+
 **Deploying to production without `LYN_APP_SECRET` or Admin guard**
-Both `LynAuth.Secret()` and `app.Admin()` intentionally **fail closed** when `LYN_ENV=production` / `--prod` is active. Set `LYN_APP_SECRET` and configure `AdminPanel.Config` (`Ability`, `Guard`, `Authenticate`, or `LYN_ADMIN_PASSWORD_HASH`) in your deployment environment variables.
+Both `LynAuth.Secret()` and `app.Admin()` intentionally **fail closed** when `LYN_ENV=production` / `--prod` is active. Set a `LYN_APP_SECRET` of at least 32 bytes (for example the output of `openssl rand -hex 32`) and configure `AdminPanel.Config` (`Ability`, `Guard`, `Authenticate`, or `LYN_ADMIN_PASSWORD_HASH`) in your deployment environment variables.
 
 **Keeping `MemoryStore` when scaling to 2+ web servers**
 Each server has its own RAM, so `MemoryStore` and in-memory `LynQueue` are not shared between replicas. Switch to `RedisStore`, `UseRedis`/`UseMercure`, and `S3Disk` before running multiple web nodes behind a load balancer.

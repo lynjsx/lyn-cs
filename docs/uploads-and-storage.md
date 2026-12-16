@@ -6,13 +6,15 @@
 
 ## Plain-English Security Model for File Uploads
 
-File uploads are one of the highest-risk features in any web app if handled naively. Lyn C# defends against the four classic upload vulnerabilities out of the box:
+File uploads are one of the highest-risk features in any web app if handled naively. Lyn C# defends against the classic upload vulnerabilities out of the box:
 
 | Attack | How Attackers Try It | How Lyn C# Stops It |
 | --- | --- | --- |
 | **Fake `Content-Type`** | Rename `evil.html` or `xss.svg` to `avatar.png` and send `Content-Type: image/png` | `UploadedFile.DetectedType()` inspects the actual **magic bytes** of the file header, ignoring untrusted headers |
 | **Stored XSS via SVG / HTML** | Upload an `.svg` file containing `<script>` and serve it from your domain | `UploadedFile.Validate()` **blocks** `text/html`, `application/xhtml+xml`, `image/svg+xml`, `text/xml`, and `application/xml` by default — even when you allow `"image/*"`! |
-| **Path Traversal** | Upload a filename like `../../appsettings.json` | `SafeName()` / `SafeFilename()` strip directories and unsafe chars; `LocalDisk` rejects `..` and root escapes with `ArgumentException` |
+| **Wrong extension** | Upload an HTML page named `photo.png` (or a PNG named `avatar.html`) so the stored file is served as a page | `SafeFilename()` takes the extension from the **detected content**, not the client's name: HTML, SVG and XML are stored as `.bin` |
+| **Path Traversal** | Upload a filename like `../../appsettings.json` | `SafeName()` / `SafeFilename()` strip directories and unsafe chars; `LocalDisk` rejects `..` and root escapes with `ArgumentException`; `S3Disk` refuses keys like `../tenant-b/x` |
+| **Too many parts** | Send one request with 100,000 tiny form fields to tie up the server | More than 1,000 multipart parts (fields + files) in one request is HTTP `413` |
 | **Symlink Escape** | Trick the server into writing through a symlink pointing outside `storage/` | `LocalDisk` checks `FileAttributes.ReparsePoint` on the file AND every parent directory up to `root` |
 
 ---
@@ -90,8 +92,16 @@ public LynNode DocumentUploader() {
 | `DetectedType()` | `string` | Magic-byte detected MIME (`image/png`, `image/jpeg`, `image/gif`, `image/webp`, `application/pdf`, `application/zip`, `text/html`, `image/svg+xml`, `application/xml`, `application/json`, `text/csv`, `text/plain`, `application/octet-stream`) |
 | `Validate(maxBytes = 10MB, params string[] allowedTypes)` | `UploadedFile` | Throws HTTP `413` if oversized, HTTP `415` if type is disallowed or dangerous |
 | `SafeName()` | `string` | Strips path segments, replaces unsafe chars with `_`, trims leading dots |
-| `SafeFilename()` | `string` | Generates `<unixTimestamp>_<16-char-random-hex><ext>` for collision-free storage |
-| `SaveInto(directory, customName = null)` | `string` | Writes directly into a local directory with path-escape checks, returning the full path |
+| `SafeExtension()` | `string` | The extension that matches the **detected content**: `.png`, `.jpg`, `.gif`, `.webp`, `.pdf`, `.json`, `.csv`; HTML, SVG, XML and unknown types become `.bin`; zip files keep `.docx`/`.xlsx`/`.pptx`/`.odt`/`.epub`... if the client named it so (else `.zip`), and plain text keeps `.txt`/`.md`/`.csv`/`.log`... (else `.txt`) |
+| `SafeFilename()` | `string` | Generates `<unixTimestamp>_<16-char-random-hex><SafeExtension()>` for collision-free storage |
+| `SaveInto(directory, customName = null)` | `string` | Writes directly into a local directory with path-escape checks, returning the full path. A `customName` is cleaned like `SafeName()` (folders, control characters and leading dots removed) |
+
+```csharp
+// The client says "invoice.html", but the bytes are a real PDF:
+file.SafeName();      // "invoice.html"  (cleaned, but still the client's name: only for display)
+file.SafeExtension(); // ".pdf"          (from the content)
+file.SafeFilename();  // "1797000000_3f9a0c1d2b4e5f60.pdf"  (use this to store it)
+```
 
 ---
 
@@ -116,6 +126,8 @@ local.Delete("reports/q4.csv");
 string publicUrl = local.Url("reports/q4.csv");                       // /files/reports/q4.csv
 string tempUrl = local.TemporaryUrl("invoices/2026-01.pdf", 300);     // /files/invoices/2026-01.pdf?exp=...&sig=...
 ```
+
+> **Upgrading from an older build:** temporary URLs signed before `v0.1.0` no longer verify (the signature now covers a message that can't be confused with any other signature made with your secret). Links you already sent out stop working; generate fresh ones.
 
 ### Verifying Signed Temporary URLs on a Download Endpoint
 
@@ -165,7 +177,14 @@ s3.Delete("avatars/alice.png");
 
 // Inspect generated AWS4-HMAC-SHA256 headers directly (great for unit tests)
 Dictionary<string, string> headers = s3.SignHeaders("PUT", "avatars/alice.png", pngBytes);
+
+// The object's full URL (the key is checked first)
+string objectUrl = s3.ObjectUrl("avatars/alice.png");
 ```
+
+**Safe keys.** Before any request, `S3Disk` checks the key with `LynStorage.S3Disk.CheckKey(key)`. A key with an empty, `.` or `..` part (`a//b`, `../tenant-b/x`), a backslash, or a control character throws `ArgumentException`, because the URL would otherwise point outside your bucket (`../tenant-b/x` becomes another bucket). Keys made with `SafeFilename()` always pass.
+
+**No redirects.** `S3Disk` never follows an HTTP redirect (it would carry your signed request to another server) and gives up connecting after 10 seconds. Use the endpoint URL your provider gives you, not one that redirects.
 
 ### `IDisk` / `LocalDisk` / `S3Disk` Summary
 
@@ -178,6 +197,7 @@ Dictionary<string, string> headers = s3.SignHeaders("PUT", "avatars/alice.png", 
 | `List(prefix)` | Yes | — | Recursively lists keys under `prefix` |
 | `Url(key)` / `TemporaryUrl(key, ttl)` / `VerifyTemporaryUrl(key, exp, sig)` | Yes | — | Public URL and HMAC-SHA256 expiring download links |
 | `SignHeaders(method, key, payload, now?)` | — | Yes | Computes `x-amz-date`, `x-amz-content-sha256`, and `Authorization` AWS4 signature |
+| `ObjectUrl(key)` / `CheckKey(key)` | — | Yes | Full object URL / key validation (throws `ArgumentException` for unsafe keys) |
 
 ---
 
@@ -187,7 +207,13 @@ Dictionary<string, string> headers = s3.SignHeaders("PUT", "avatars/alice.png", 
 This is an intentional security defense: SVG files can embed `<script>` tags and execute JavaScript on your origin. `"image/*"` allows PNG, JPEG, GIF, and WebP while blocking SVG. Only allow `"image/svg+xml"` explicitly if you sanitize SVGs and serve them with `Content-Security-Policy: sandbox`.
 
 **`HTTP 413 Request body too large` when uploading a 15 MB video**
-`LynConfig.MaxBodyBytes` defaults to `10485760` (10 MB). Increase `"max_body_bytes"` in `lyn.json` (for example `52428800` for 50 MB) and pass a matching `maxBytes` to `file.Validate(...)`.
+`LynConfig.MaxBodyBytes` defaults to `10485760` (10 MB). Increase `"max_body_bytes"` in `lyn.json` (for example `52428800` for 50 MB) and pass a matching `maxBytes` to `file.Validate(...)`. (JSON bodies and RPC calls have their own, smaller 1 MiB limit, `"max_json_bytes"`; send files as `multipart/form-data`, not base64 inside JSON.)
+
+**My uploaded `notes.html` was stored as `....bin`**
+That is on purpose: `SafeFilename()` never stores a file under an extension a web server would run or render as a page. If you need the original name for display, keep `file.SafeName()` in your database next to the stored key.
+
+**`ArgumentException: Invalid storage key` from `S3Disk`**
+The key has `..`, `.`, an empty part (`//`), a backslash, or a control character. Build keys from fixed folder names plus `file.SafeFilename()`.
 
 **`Storage disk 'local' not registered`**
 Call `LynStorage.Register("local", new LynStorage.LocalDisk("storage/uploads"))` during application startup before calling `LynStorage.Disk("local")`.

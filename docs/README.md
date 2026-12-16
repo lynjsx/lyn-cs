@@ -76,14 +76,14 @@ New to full-stack web development or new to Lyn C#? Read the guides in this orde
 - [Realtime `live()` Subscriptions](live.md) — live server-pushed UI updates with 1-argument auto-tracked DB queries (`live(listTasks())`) or explicit channels (`live("tasks", listTasks())`), `LiveHub` allowlists and per-user guards, ETag `304`, native SSE, and Redis/Mercure scale-out.
 - [Durable Job Queue & Live Progress](queue.md) — offloading slow work to `LynQueue`, disk persistence, priority, delays, `uniqueKey` deduplication, exponential retries, dead-letter recovery, and streaming live progress bars (`job.Progress()` -> `jobProgress()`).
 - [Scheduled Tasks & Cron](schedule.md) — running recurring background work with `LynSchedule`, 5-field cron expressions, overlap prevention locks (`PreventOverlap()`), and `lyncs schedule:list` / `schedule:run`.
-- [Microservices, `--split` Mode & Events](microservices.md) — peeling domains into isolated worker processes with `[Service("billing")]`, `lyncs split:plan`, `X-Lyn-Service-Sig-V2` HMAC signing with replay protection, round-robin failover, and `LynEvents`.
+- [Microservices, `--split` Mode & Events](microservices.md) — peeling domains into isolated worker processes with `[Service("billing")]`, `lyncs split:plan`, `X-Lyn-Service-Sig-V3` HMAC signing with replay protection (and the upgrade order for fleets still on V2), round-robin failover, and `LynEvents`.
 - [ASP.NET Core & Razor Integration](aspnetcore.md) — embedding `.lyncs` islands inside existing ASP.NET Core Minimal APIs, MVC, or Razor Pages with `AspNetCoreAdapter` (`@Html.Raw(lynView.Render(...))`) without adding external NuGet dependencies.
 
 ### Developer Experience
 
 - [Lyn Studio, Hot Reload, LSP 3.17 & Testing](studio-lsp-testing.md) — inspecting live apps in `/_lyn/studio`, how collectible Roslyn hot reloading (HMR) keeps island state across saves, `.lyncs`-line-mapped error overlays, built-in LSP 3.17, in-process `LynAppTester`, and headless DOM `BrowserSession` tests.
 - [Editor Setup (`lyncs lsp`)](editors.md) — configuring syntax highlighting, snippets, and live diagnostics in VS Code, Cursor, JetBrains Rider, Neovim, Zed, and Helix.
-- [Limits & Trade-offs](limits.md) — clear, honest guide to browser-subset boundaries, JSON state serialization, .NET SDK Roslyn discovery, `DevServer` vs. Kestrel, and SQLite CLI vs. ADO.NET choices.
+- [Limits & Trade-offs](limits.md) — clear, honest guide to browser-subset boundaries, JSON state serialization, .NET SDK Roslyn discovery, `DevServer` vs. Kestrel, SQLite CLI vs. ADO.NET choices, a pre-production checklist, and [what changed in v0.1.0 (upgrade notes)](limits.md#9-upgrading-to-v010-security-hardening).
 
 ---
 
@@ -126,10 +126,14 @@ Students and small teams get production-grade guardrails automatically without e
 | Layer | Built-In Protection | Where to Learn More |
 | --- | --- | --- |
 | **Templates & JSX** | Auto HTML-escaping, `javascript:` URL blocking, compile-time `onclick` and `srcdoc` rejection | [Components, State & Server Functions](components.md) |
-| **RPCs & Endpoints** | `X-Lyn-Rpc: 1` CSRF header, same-site `Origin` check, strict type coercion (`400`), `validate()` (`422`) | [JSON & Multipart Endpoints](endpoints.md) |
-| **Database & ORM** | `QuoteIdent` SQL-injection defense, parameterized values, fail-closed `Model.Fillable` | [Database, Migrations & ORM](database.md) |
-| **Files & Storage** | Magic-byte MIME sniffing, SVG/HTML upload blocking, traversal- and symlink-proof `LocalDisk` | [Uploads & Cloud Storage](uploads-and-storage.md) |
-| **Auth & Admin** | PBKDF2 (600k iterations), HMAC sessions, fail-closed production `Admin`, Granular RBAC Permission Objects | [Admin Console & Granular RBAC](admin.md) |
+| **RPCs & Endpoints** | `X-Lyn-Rpc: 1` CSRF header, same-site `Origin` check, strict type coercion and argument count (`400`), `validate()` (`422`), 1 MiB JSON limit (`413`) | [JSON & Multipart Endpoints](endpoints.md) |
+| **Pages** | `Page.redirect` stays on your site (`Page.redirectExternal` to leave on purpose), `[RateLimit]` on pages, dotfiles and symlinks in `public/` never served | [Pages, Layouts & SPA Navigation](pages.md) |
+| **Database & ORM** | `QuoteIdent` SQL-injection defense, parameterized values, fail-closed and case-insensitive `Model.Fillable`, real transactions on every driver | [Database, Migrations & ORM](database.md) |
+| **Files & Storage** | Magic-byte MIME sniffing, SVG/HTML upload blocking, extensions taken from the content, traversal- and symlink-proof `LocalDisk`, safe `S3Disk` keys | [Uploads & Cloud Storage](uploads-and-storage.md) |
+| **Auth & Admin** | PBKDF2 (600k iterations), HMAC tokens bound to one purpose (session, API, Admin), 32-byte secret in production, fail-closed production `Admin`, Granular RBAC Permission Objects | [Auth & Middleware](auth-and-middleware.md), [Admin Console & Granular RBAC](admin.md) |
+| **Deployment** | Production mode always disables dev tools, `trusted_proxies` for real client IPs, opt-in HSTS | [Limits & Trade-offs](limits.md#8-pre-production-deployment-checklist) |
+
+> **Upgrading an existing app?** Read [Upgrading to v0.1.0](limits.md#9-upgrading-to-v010-security-hardening) first: among other things, every user signs in again once, and `Page.redirect` no longer leaves your site.
 
 ---
 
