@@ -108,6 +108,7 @@ public static class ParityTests
         """var m = new Dictionary<int, string>(); m[10] = "a"; m[2] = "b"; return list(keys(m), values(m));""",
         """var rows = list(dict("id", 10, "n", "a"), dict("id", 2, "n", "b")); return map(rows, r => get(r, "n"));""",
         """var m = dict("a", 1); m["a"] = 2; return m;""",
+        """var ids = list("10", "2"); var m = dict("b", 1); m[str(ids[0])] = 2; m[str(ids[1])] = 3; return m;""",
         """var xs = list(1, 2); xs[0] = "z"; return xs;""",
         """var m = dict("b", dict("x", 1)); var inner = (Dict)m["b"]!; inner["7"] = 2; return m;""",
     };

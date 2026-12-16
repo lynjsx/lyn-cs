@@ -52,7 +52,7 @@ public sealed class CSharpToJs
     private static readonly Regex LocalDeclRe = new(
         @"\A(?:var|string\??|int\??|long\??|double\??|decimal\??|bool\??|object\??|Dict\??|List<[^>]+>\??|Dictionary<[^>]+>\??)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)\z",
         RegexOptions.Singleline | RegexOptions.Compiled);
-    private static readonly Regex AssignTargetRe = new(@"\A[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*|\[[^\]]*\])*\z", RegexOptions.Compiled);
+    private static readonly Regex AssignTargetRe = new(@"\A[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*|\[(?:[^\[\]]|\[[^\[\]]*\])*\])*\z", RegexOptions.Compiled); // m["a"][ids[0]]
     private static readonly Regex EventAttrRe = new(@"\Aon[A-Z].*\z", RegexOptions.Compiled);
 
     private static readonly Regex GenericCastRe = new(@"\A[A-Za-z_][A-Za-z0-9_.]*<[A-Za-z0-9_.<>,\s\?\[\]]+>\??(?:\[\])?\z", RegexOptions.Compiled);
@@ -320,7 +320,12 @@ public sealed class CSharpToJs
                 {
                     // m[k] = v: a map keeps its keys in the order they were added, as a Dictionary does (a JS
                     // object lists "10" and "2" before the others)
-                    int open = lhs.IndexOf('[', lhs.LastIndexOf(']', lhs.Length - 2) + 1);
+                    int open = lhs.Length - 1; // the '[' of the last index, past any inside it (m[ids[0]])
+                    for (int depth = 0; open >= 0; open--)
+                    {
+                        if (lhs[open] == ']') depth++;
+                        else if (lhs[open] == '[' && --depth == 0) break;
+                    }
                     _usedCs.Add("put");
                     return $"__pe.cs.put({TranspileTokens(lhs[..open])}, {EmitExpr(lhs[(open + 1)..^1])}, {EmitExpr(code[(asg + 1)..])})";
                 }
