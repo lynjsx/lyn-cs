@@ -13,3 +13,16 @@ node_modules/
 *.suo
 TestResults/
 nupkg/
+
+# Secrets and local data (an app's .env is read by LynConfig.Load)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.db
+*.db-*
+/storage/
+coverage/
