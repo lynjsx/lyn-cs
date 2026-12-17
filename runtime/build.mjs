@@ -88,7 +88,7 @@ async function buildCs(source) {
 }
 
 mkdirSync(dist, { recursive: true });
-const manifest = { version: '0.1.0', sources: {} };
+const manifest = { version: '0.2.0', sources: {} };
 const report = [];
 for (const name of [...FILES, 'cs']) {
   const source = readFileSync(join(here, name + '.js'), 'utf8');
