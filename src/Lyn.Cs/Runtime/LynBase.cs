@@ -96,6 +96,20 @@ public abstract class LynBase
                 .Replace(">", "&gt;");
     }
 
+    /// <summary>A condition the server decides for the browser's code; null when it fails (as it would have when that code ran here).</summary>
+    protected static bool? _decide(Func<bool?> cond)
+    {
+        try { return cond(); }
+        catch (Exception) { return null; }
+    }
+
+    /// <summary>Notes that html, which marks something the browser updates, was rendered.</summary>
+    protected static string _seen(HashSet<string> seen, string mark, string html)
+    {
+        seen.Add(mark);
+        return html;
+    }
+
     protected static string _renderChild(object? val)
     {
         if (val is null or bool) return "";
