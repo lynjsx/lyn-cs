@@ -148,6 +148,8 @@ public static class CommonHardeningTests
                 AssertEqual("/a.png 1x, /b.png 2x", LynBase.SanitizeUrl("/a.png 1x, /b.png 2x", "srcset"));
                 AssertEqual("data:image/png;base64,AA", LynBase.SanitizeUrl("data:image/png;base64,AA", "src"));
                 AssertEqual(LynBase.BlockedUrl, LynBase.SanitizeUrl("data:image/png;base64,AA", "href"));
+                AssertEqual(LynBase.BlockedUrl, LynBase.SanitizeUrl("java\tscript:alert(1)", "data"), "<object data>");
+                AssertEqual("/files/a.pdf", LynBase.SanitizeUrl("/files/a.pdf", "data"));
             });
 
             Test("H-28 SMTP body: a leading dot and bare CR/LF can't end DATA early", () =>

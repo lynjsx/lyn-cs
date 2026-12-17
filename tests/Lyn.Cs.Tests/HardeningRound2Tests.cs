@@ -129,6 +129,8 @@ public static class HardeningRound2Tests
         Suite("Hardening round 2: RPC, rendering, logs, mail, CSV (H-40, H-44, H-48, H-49)", Output);
         LynReset.All();
         Suite("Hardening round 2: files, races, Studio (H-42, H-43, H-47, H-50)", FilesAndRaces);
+        LynReset.All();
+        Suite("Hardening round 2: browser runtime (H-48)", BrowserRuntimeTests);
     }
 
     private static void Hosting()
@@ -768,6 +770,247 @@ public static class HardeningRound2Tests
             string row = lines[1]!.ToString()!;
             foreach (string f in new[] { "\"'=HYPER", "\"'+1+1\"", "\"'-2+3\"", "\"'@SUM", "\"'\t=1\"", "\"-12.5\"", "\"-7\"", "\"plain\"" })
                 AssertContains(row, f);
+        });
+    }
+
+    private const string RuntimeNotes = """
+        public LynNode Notes() {
+            var rows = state(list(dict("id", 1, "body", "<b>one</b>")));
+            var log = state(list());
+            return <div>
+                <ul>{map(rows, r => <li key={get(r, "id")}><div html={get(r, "body")}></div><button onClick={() => { log = concat(log, "deleted " + str(get(r, "id"))); }}>Delete</button></li>)}</ul>
+                <p class="log">{join("|", log)}</p>
+            </div>;
+        }
+        """;
+
+    private const string RuntimeCounter = """
+        public LynNode Counter(string bio = "", string note = "") {
+            int n = state(0);
+            return <div><section html={bio}></section><button class="inc" onClick={() => { n = n + 1; }}>{n}</button><aside class="after" html={note}></aside></div>;
+        }
+        """;
+
+    // What a browser's own closest() and parentElement answer, whatever a form's controls are called. real says where a
+    // form sits whose parentNode a scenario replaced. (As HardeningRound2RuntimeTest of Lyn PHP)
+    private const string NativeDom = """
+        const real = new Map();
+        const up = (el) => { const p = real.has(el) ? real.get(el) : el.parentNode; return p && p.nodeType === 1 ? p : null; };
+        Object.defineProperty(Node.prototype, 'parentElement', { configurable: true, get() { return up(this); } });
+        global.Element = class Element {
+          closest(selector) { for (let el = this; el; el = up(el)) if (el.matches(selector)) return el; return null; }
+        };
+        """;
+
+    /// <summary>Runs a scenario in Node with runtime/dist, in the fake browser of test/js, on the given pages.</summary>
+    private static void InBrowser(Dictionary<string, object?> pages, string scenario, string before = "")
+    {
+        string root = RepoRoot() ?? throw new InvalidOperationException("repository not found");
+        string dir = MakeTempDir("lyncs_rt_");
+        File.WriteAllText(Path.Combine(dir, "pages.json"), LynJson.Stringify(pages));
+        File.WriteAllText(Path.Combine(dir, "run.cjs"), $$"""
+            const assert = require('assert');
+            const fs = require('fs');
+            const { installBrowser, FakeDocument, settle } = require({{LynJson.Quote(Path.Combine(root, "test", "js", "fake-browser.cjs"))}});
+            const dist = {{LynJson.Quote(Path.Combine(root, "runtime", "dist"))}};
+            const b = installBrowser(JSON.parse(fs.readFileSync(__dirname + '/pages.json', 'utf8')), '/');
+            const { $, $$, errors } = b;
+            console.error = () => {};
+            {{before}}
+            (async () => {
+              for (const s of $$('script')) {
+                const src = s.getAttribute('src');
+                if (s.getAttribute('type') === 'application/json' || (src && src.includes('/hmr.js'))) continue;
+                (0, eval)(src ? fs.readFileSync(dist + '/' + src.split('?')[0].split('/').pop(), 'utf8') : s.textContent);
+                if (window.__lyn) { __lyn.parseHtml = (html) => new FakeDocument(html); __lyn.evalScript = (code) => (0, eval)(code); }
+              }
+              await settle();
+              {{scenario}}
+            })().then(() => { console.log('ok'); process.exit(0); }, (e) => { console.log(e && e.stack || String(e)); process.exit(1); });
+            """);
+        // (a walk round in circles is killed after the timeout)
+        var run = ChildProcess.Run(new ProcessStartInfo("node", new[] { Path.Combine(dir, "run.cjs") }), null, TimeSpan.FromSeconds(20));
+        AssertEqual("ok", run.Stdout.Trim(), run.Stdout + run.Stderr);
+    }
+
+    private static Dictionary<string, object?> PageOf(LynApp app, string path, string query = "")
+    {
+        var res = app.Handle(new LynRequest("GET", path, query));
+        AssertEqual(200, res.Status, res.Body());
+        return Map("status", 200, "headers", res.Headers.ToDictionary(h => h.Key, h => (object?)h.Value), "body", res.Body());
+    }
+
+    private static bool HasNode()
+    {
+        try { return ChildProcess.Run(new ProcessStartInfo("node", "--version"), null, TimeSpan.FromSeconds(10)).ExitCode == 0; }
+        catch (InvalidOperationException) { Console.WriteLine("    (node not installed: skipped)"); return false; }
+    }
+
+    private static void BrowserRuntimeTests()
+    {
+        Test("H-48 the server marks html={...} content, so markers inside it aren't taken for Lyn's", () =>
+        {
+            var still = LynApp.FromDir(NewApp("public LynNode Home() => <p class=\"a\" html={\"<b>x</b>\"}></p>;\n"));
+            AssertContains(new LynAppTester(still).Get("/").Raw.Body(), "<p class=\"a\" data-pe-html=\"\"><b>x</b></p>");
+
+            var app = LynApp.FromDir(NewApp(RuntimeCounter));
+            string plain = new LynAppTester(app).Get("/").Raw.Body();
+            string id = Regex.Match(plain, "<button[^>]*data-pe-e=\"([0-9]+)\"").Groups[1].Value;
+            AssertTrue(id.Length > 0, plain);
+            if (!HasNode()) return;
+            // After the button in the page: the last element with an id wins
+            string bio = "<i class=\"bait\" data-pe-e=\"" + id + "\">look</i><div class=\"fake\" data-pe-id=\"x\" data-pe-comp=\"Counter\"></div>";
+            InBrowser(Map("/", PageOf(app, "/", "note=" + Uri.EscapeDataString(bio))), """
+                $('.bait').dispatchEvent({ type: 'click' });
+                await settle();
+                assert.strictEqual($('.inc').textContent, '0', 'a planted data-pe-e got the handler of the button');
+                assert.ok(!$('.fake').__peState, 'a planted data-pe-id became a component');
+                $('.inc').dispatchEvent({ type: 'click' });
+                await settle();
+                assert.strictEqual($('.inc').textContent, '1', 'the real button works');
+                """);
+        });
+
+        // This port compiles a list to one element per row, each with its own listeners. The shared runtime can also clone
+        // rows from a template and send their events through data-pe-re, so the page gets the script other ports emit.
+        Test("H-48 html={...} content can't run the handlers of the row it is in", () =>
+        {
+            if (!HasNode()) return;
+            var page = PageOf(LynApp.FromDir(NewApp(RuntimeNotes)), "/");
+            string body = page["body"]!.ToString()!;
+            int start = body.IndexOf("__lyn.register(\"Notes\"", StringComparison.Ordinal);
+            AssertTrue(start > 0, "the page has the component's script");
+            AssertNotContains("data-pe-re", body);
+            page["body"] = body[..start] + """
+                __lyn.register("Notes", {
+                  texts: { "1": (s, p) => s.log.join("|") },
+                  blocks: { "1": (s, p) => __pe.l('{"tree":["li",{},0,["button",{},"Delete"]],"parts":[[[0],2,""]],"events":[[[1],"click"]]}',
+                    s.rows, (r) => r.id, (r, v, o) => { v[o] = __pe.h("div", { html: r.body }); },
+                    [(s, p, e, r) => { s.log = s.log.concat(["deleted " + r.id]); }]) }
+                });
+                """ + body[body.IndexOf("</script>", start, StringComparison.Ordinal)..];
+            InBrowser(Map("/", page), """
+                const S = $$('[data-pe-comp]').map((el) => el.__peState).find(Boolean);
+                S.rows = [{ id: 3, body: '<b>note</b><form><input name="parentElement"></form><div data-pe-html=""><u>nested</u></div>' }];
+                await settle();
+                const button = $('button');
+                const steer = button.getAttribute('data-pe-re');
+                assert.ok(/^click:/.test(steer), 'rows share one listener, which data-pe-re steers');
+                for (const el of [$('b'), $('u'), $('u').parentNode]) el.setAttribute('data-pe-re', steer);
+                $('b').dispatchEvent({ type: 'click' });
+                $('u').dispatchEvent({ type: 'click' });
+                await settle();
+                assert.strictEqual($('.log').textContent, '', 'a click in the note ran a handler of the row');
+                button.dispatchEvent({ type: 'click' });
+                await settle();
+                assert.strictEqual($('.log').textContent, 'deleted 3', 'the real button works');
+                // <form><input name="parentNode">: a walk up by that property never ends
+                const form = $('form');
+                const input = form.querySelector('input');
+                const ul = $('ul');
+                real.set(form, form.parentNode);
+                form.parentNode = input;
+                for (const fn of ul.listeners.get('click')) fn({ type: 'click', target: input, currentTarget: ul });
+                assert.strictEqual(errors.length, 0);
+                """, NativeDom);
+        });
+
+        Test("H-48 an HTML comment in a prop leaves the component's state readable", () =>
+        {
+            string body = PageOf(LynApp.FromDir(NewApp(RuntimeCounter)), "/", "note=" + Uri.EscapeDataString("<!-- x --></script><b>"))["body"]!.ToString()!;
+            string json = Regex.Match(body, "<script type=\"application/json\" data-pe-state=\"[^\"]*\">(.*?)</script>").Groups[1].Value;
+            AssertNotContains("<", json);
+            var state = (Dictionary<string, object?>)LynJson.Parse(json)!;
+            AssertEqual("<!-- x --></script><b>", ((Dictionary<string, object?>)state["props"]!)["note"]);
+            if (!HasNode()) return;
+            InBrowser(Map("/", PageOf(LynApp.FromDir(NewApp(RuntimeCounter)), "/", "note=" + Uri.EscapeDataString("<!-- x -->"))), """
+                $('.inc').dispatchEvent({ type: 'click' });
+                await settle();
+                assert.strictEqual($('.inc').textContent, '1', 'the component hydrated');
+                """);
+        });
+
+        Test("H-48 a form in html={...} whose controls are named like DOM properties doesn't stop hydration", () =>
+        {
+            if (!HasNode()) return;
+            string bio = "<form data-pe-id=\"x\" data-pe-comp=\"y\"><input name=\"getAttribute\"><i data-pe-e=\"9\"></i><!--c--></form>"
+                + "<form data-pe-e=\"8\"><input name=\"closest\"></form>";
+            InBrowser(Map("/", PageOf(LynApp.FromDir(NewApp(RuntimeCounter)), "/", "bio=" + Uri.EscapeDataString(bio))), """
+                $('.inc').dispatchEvent({ type: 'click' });
+                await settle();
+                assert.strictEqual($('.inc').textContent, '1', 'the component around it hydrated');
+                assert.strictEqual(errors.length, 0);
+                """, """
+                for (const form of $$('form')) for (const input of form.querySelectorAll('input')) form[input.getAttribute('name')] = input;
+                """ + "\n" + NativeDom);
+        });
+
+        Test("H-48 an element with id=\"__lynZ\" isn't taken for the z-index store", () =>
+        {
+            if (!HasNode()) return;
+            string cs = LynJson.Quote(Path.Combine(RepoRoot()!, "runtime", "cs.js"));
+            InBrowser(Map("/", PageOf(LynApp.FromDir(NewApp(RuntimeCounter)), "/")), $$"""
+                class HTMLElement {}
+                const planted = new HTMLElement();
+                planted.modal = new HTMLElement(); // <form id="__lynZ"><input name="modal"></form>
+                global.__lynZ = planted;
+                const cs = (0, eval)(fs.readFileSync({{cs}}, 'utf8'))({ php: __pe.php, global });
+                assert.strictEqual(cs.zIndexNext('modal'), 1301);
+                assert.strictEqual(cs.zIndexNext('modal'), 1302);
+                global.__lynZ = planted;
+                cs.zIndexRelease('modal', 1302);
+                assert.strictEqual(cs.zIndexNext('modal'), 1301);
+                assert.ok(fs.readFileSync(dist + '/cs.json', 'utf8').includes('"zStore"'), 'runtime/dist was not rebuilt');
+                """);
+        });
+
+        Test("H-48 navigation swaps in pages only, and runs the scripts their own policy allows", () =>
+        {
+            if (!HasNode()) return;
+            string dir = NewApp("public LynNode Home() => <h1>Home</h1>;\n");
+            string pagesDir = Path.Combine(dir, "ui", "pages");
+            File.WriteAllText(Path.Combine(dir, "lyn.json"), "{\"navigation\":\"spa\"}");
+            File.WriteAllText(Path.Combine(pagesDir, "layout.lyncs"), "public LynNode Layout(LynNode children) {\n int o = state(0);\n return <div><button onClick={() => { o = o + 1; }}>{o}</button><main>{children}</main></div>;\n}\n");
+            File.WriteAllText(Path.Combine(pagesDir, "about.lyncs"), "public LynNode About() => <h1>About</h1>;\n");
+            var app = LynApp.FromDir(dir);
+
+            // A file someone uploaded: a copy of a page, with a script of its own
+            Dictionary<string, object?> Evil(string header, string value, Func<string, string>? edit = null)
+            {
+                var page = PageOf(app, "/about");
+                string html = ((string)page["body"]!).Replace("</body>", "<script data-lyn-components>global.pwned = true;</script></body>");
+                page["body"] = edit is null ? html : edit(html);
+                ((Dictionary<string, object?>)page["headers"]!)[header] = value;
+                return page;
+            }
+            var home = PageOf(app, "/");
+            home["body"] = ((string)home["body"]!).Replace(" data-lyn-runtime", " data-lyn-runtime nonce=\"here\"");
+            InBrowser(Map("/", home, "/about", PageOf(app, "/about"),
+                "/upload", Evil("Content-Disposition", "attachment; filename=\"cv.html\""),
+                "/sandboxed", Evil("Content-Security-Policy", "default-src 'none'; sandbox"),
+                "/injected", Evil("Content-Security-Policy", "script-src 'self' 'nonce-r4nd0m'", html => html
+                    .Replace("</head>", "<script>global.pwned = true;</script><script src=\"/plain.js\"></script></head>")
+                    .Replace("</body>", "<script data-lyn-components nonce=\"guess\">global.pwned = true;</script><script data-lyn-components nonce=\"r4nd0m\">global.allowed = true;</script></body>"))), """
+                for (const path of ['/upload', '/sandboxed']) {
+                  await __lyn.navigate(path);
+                  await settle();
+                  assert.strictEqual(global.pwned, undefined, path + ' ran a script');
+                  assert.deepStrictEqual(b.fullLoads, ['https://app.test' + path], path + ' is left to the browser');
+                  b.fullLoads.length = 0;
+                }
+                await __lyn.navigate('/injected');
+                await settle();
+                assert.strictEqual(location.pathname, '/injected');
+                assert.strictEqual(global.pwned, undefined, 'a script without the nonce of its page ran');
+                assert.strictEqual(global.allowed, true, 'one with it runs');
+                const added = $('script[src="/plain.js"]');
+                assert.ok(added && added.getAttribute('nonce') === null, 'a script file got this page\'s nonce');
+                await __lyn.navigate('/about');
+                await settle();
+                assert.strictEqual(location.pathname, '/about');
+                assert.strictEqual($('h1').textContent, 'About');
+                assert.strictEqual(b.fullLoads.length, 0, 'pages are swapped in as before');
+                """);
         });
     }
 
