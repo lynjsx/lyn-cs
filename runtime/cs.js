@@ -7,10 +7,12 @@
     return v !== null && typeof v === 'object' && !Array.isArray(v);
   }
   // As LynBase.str (Convert.ToString(v, InvariantCulture)): True and False, and numbers as .NET writes them
+  // A list or map is written as JSON, keys in their order (as LynBase.str; .NET itself would write its type's name)
   function toStr(v) {
     if (v === null || v === undefined) return '';
     if (typeof v === 'boolean') return v ? 'True' : 'False';
     if (typeof v === 'number') return numStr(v);
+    if (Array.isArray(v) || (isMap(v) && (Object.getPrototypeOf(v) === Object.prototype || Object.getPrototypeOf(v) === null))) return php.json(v);
     return String(v);
   }
   // A double as .NET writes one: the shortest digits that read back the same (as JS), in exponent form ("1.5E-07",
@@ -239,6 +241,26 @@
     ceil(v) {
       return Math.ceil(toNum(v));
     },
+    // Math.Round(v) and Math.Round(v, digits): a half goes to the even digit (2.5 is 2), on v's exact binary value
+    roundEven(v, digits) {
+      const n = toNum(v);
+      const d = digits === undefined || digits === null ? 0 : Math.trunc(toNum(digits));
+      if (!Number.isFinite(n) || Math.abs(n) >= 1e16 || d < 0 || d > 15) return n;
+      const r = Number(fixedDigits(n, d, false));
+      return n < 0 ? -r : r;
+    },
+    // v.ToString("F" + decimals): no grouping, a tie to the even digit as ToString("N") (2.5 is "2")
+    formatFixed(v, decimals) {
+      const d = Math.min(100, Math.max(0, Math.trunc(toNum(decimals))));
+      const n = toNum(v);
+      if (!Number.isFinite(n)) return Number.isNaN(n) ? 'NaN' : (n > 0 ? 'Infinity' : '-Infinity');
+      return (n < 0 ? '-' : '') + fixedDigits(n, d, false);
+    },
+    // n.ToString("D" + digits): an integer, zero-padded to digits
+    formatInt(v, digits) {
+      const n = Math.trunc(toNum(v));
+      return (n < 0 ? '-' : '') + String(Math.abs(n)).padStart(Math.trunc(toNum(digits)), '0');
+    },
     formatNumber(v, decimals) {
       // As ToString("N" + decimals, InvariantCulture): "1,234.50", a tie to the even digit (2.5 is "2")
       const d = decimals === undefined || decimals === null ? 2 : Math.min(100, Math.max(0, Math.trunc(toNum(decimals))));
@@ -323,6 +345,65 @@
       if (proto === Object.prototype || proto === null) php.setKey(obj, key, value);
       else obj[key] = value; // a list, or a browser object (e.target.dataset[k] = v)
       return value;
+    },
+    // foreach (var x in v): a list's items, a string's chars (UTF-16 units, as C#'s), a map's entries as
+    // { Key, Value } in their order
+    each(v) {
+      if (Array.isArray(v)) return v.slice();
+      if (typeof v === 'string') return v.split('');
+      if (v === null || v === undefined) throw new TypeError('foreach over null');
+      if (typeof v[Symbol.iterator] === 'function') return Array.from(v);
+      if (isMap(v)) return php.ownKeys(v).map((k) => ({ Key: k, Value: v[k] }));
+      throw new TypeError('foreach over a value that is no collection');
+    },
+    // list.Add(x)
+    add(list, item) {
+      if (Array.isArray(list)) list.push(item);
+      else if (list && typeof list.add === 'function') list.add(item);
+      else throw new TypeError('Add on a value that is no list');
+    },
+    // map.ContainsKey(k)
+    hasKey(m, key) {
+      return isMap(m) && Object.prototype.hasOwnProperty.call(m, toStr(key));
+    },
+    // list.Remove(x) (the first item equal to x) or map.Remove(key): whether something was removed
+    remove(c, x) {
+      if (Array.isArray(c)) {
+        const i = c.findIndex((v) => cs.eq(v, x));
+        if (i >= 0) c.splice(i, 1);
+        return i >= 0;
+      }
+      if (cs.hasKey(c, x)) return php.delKey(c, toStr(x));
+      return false;
+    },
+    clear(c) {
+      if (Array.isArray(c)) c.length = 0;
+      else if (isMap(c)) for (const k of php.ownKeys(c)) php.delKey(c, k);
+    },
+    // s.IndexOf(x) (UTF-16 units) or list.IndexOf(x)
+    indexOf(c, x) {
+      if (typeof c === 'string') return c.indexOf(toStr(x));
+      return Array.isArray(c) ? c.findIndex((v) => cs.eq(v, x)) : -1;
+    },
+    // .ToList() / .ToArray(): a copy
+    toList(c) {
+      return cs.each(c);
+    },
+    // new FormatException(message) in browser code: an Error that knows its C# type, for catch (FormatException)
+    error(type, message) {
+      const err = new Error(message === undefined || message === null ? '' : toStr(message));
+      err.name = type;
+      return err;
+    },
+    // Whether a catch (Type) clause takes err: its own type or one it derives from. A failed server call is an
+    // HttpError (a 422 a ValidationError), as LynErrors on the server; JavaScript's TypeError (null.x) a NullReferenceException.
+    isError(err, type) {
+      if (!err) return false;
+      let name = err.name === 'LynServerError' ? (err.status === 422 ? 'ValidationError' : 'HttpError') : err.name;
+      if (name === 'TypeError') name = 'NullReferenceException';
+      const base = { ArgumentNullException: 'ArgumentException', ArgumentOutOfRangeException: 'ArgumentException' };
+      for (let n = name; n; n = base[n]) if (n === type) return true;
+      return false;
     },
     without(arr, item) {
       return Array.isArray(arr) ? arr.filter((v) => !cs.eq(v, item)) : [];

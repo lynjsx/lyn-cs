@@ -19,6 +19,9 @@ __lyn.extend('blocks', ({ global, lyn, php, report, runHandler, applyAttr, isPla
   let activeContext = null;
   // Set when non-template elements or html= are created/patched so hydrateAll() only runs when needed
   let sawNewDom = false;
+  // While an island hydrates with the state the server rendered: its text and attributes stay as the server wrote
+  // them (C# and the browser can write a value differently: 1E+17, 0.1m), until the value they show changes
+  let keepServer = false;
 
   /**
    * An element (tag), a text (tag null, text), an existing DOM node (tag '#node', el) or a component with state
@@ -427,7 +430,7 @@ __lyn.extend('blocks', ({ global, lyn, php, report, runHandler, applyAttr, isPla
     }
     v.el = node;
     if (v.tag === null) {
-      if (node.nodeValue !== v.text) node.nodeValue = v.text;
+      if (node.nodeValue !== v.text && !keepServer) node.nodeValue = v.text;
       return;
     }
     const attrs = v.attrs || {};
@@ -448,6 +451,8 @@ __lyn.extend('blocks', ({ global, lyn, php, report, runHandler, applyAttr, isPla
       } else {
         // The server writes value and checked as attributes: keep those in step on later patches too
         if ((name === 'value' || name === 'checked') && node.hasAttribute(name)) node['__lynAttr_' + name] = true;
+        else if (keepServer && (typeof val === 'string' || typeof val === 'number')
+          && node.hasAttribute(name === 'className' ? 'class' : name === 'htmlFor' ? 'for' : name)) continue;
         applyAttr(node, name, val);
       }
     }
@@ -1509,8 +1514,9 @@ __lyn.extend('blocks', ({ global, lyn, php, report, runHandler, applyAttr, isPla
    * Renders an island's blocks again. state is what handlers get (it records changes); view, the same values
    * read without that bookkeeping, is what the markup reads.
    */
-  function update(defs, slots, state, props, compName, view) {
+  function update(defs, slots, state, props, compName, view, hydrating) {
     const prevCtx = activeContext;
+    const prevKeep = keepServer;
     activeContext = { state, props, component: compName };
     sawNewDom = false;
     try {
@@ -1564,7 +1570,12 @@ __lyn.extend('blocks', ({ global, lyn, php, report, runHandler, applyAttr, isPla
           const vnodes = [];
           add(vnodes, res);
           if (slot.vnodes === undefined) {
-            adoptChildren(parent, slot.start, slot.end, vnodes, mounts);
+            keepServer = !!hydrating;
+            try {
+              adoptChildren(parent, slot.start, slot.end, vnodes, mounts);
+            } finally {
+              keepServer = prevKeep;
+            }
           } else {
             patchChildren(parent, slot.vnodes, vnodes, slot.start, slot.end, mounts);
           }
@@ -1575,6 +1586,7 @@ __lyn.extend('blocks', ({ global, lyn, php, report, runHandler, applyAttr, isPla
       return sawNewDom;
     } finally {
       activeContext = prevCtx;
+      keepServer = prevKeep;
     }
   }
 

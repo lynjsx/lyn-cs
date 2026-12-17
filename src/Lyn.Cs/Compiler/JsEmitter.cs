@@ -15,16 +15,26 @@ public sealed class JsEmitter
 
     private readonly Analyzer.Analysis _analysis;
     private readonly Dictionary<string, CSharpEmitter.BindingPlan> _plans;
+    private readonly IReadOnlySet<string>? _projectServerFns;
 
-    public JsEmitter(Analyzer.Analysis analysis, Dictionary<string, CSharpEmitter.BindingPlan> plans)
+    /// <param name="projectServerFns">The public server functions of the project's other files (RPC names are global)</param>
+    public JsEmitter(Analyzer.Analysis analysis, Dictionary<string, CSharpEmitter.BindingPlan> plans, IReadOnlySet<string>? projectServerFns = null)
     {
         _analysis = analysis;
         _plans = plans;
+        _projectServerFns = projectServerFns;
     }
+
+    /// <summary>The functions of a file that browser code calls over RPC: public ones that are no [Route] endpoint.</summary>
+    public static IEnumerable<string> RpcFunctions(Analyzer.Analysis analysis) =>
+        analysis.Functions.Where(f => !f.IsPrivate && f.Route is null).Select(f => f.Name);
 
     public JsResult Emit()
     {
-        var serverFns = new HashSet<string>(_analysis.Functions.Select(f => f.Name), StringComparer.Ordinal);
+        var serverFns = new HashSet<string>(RpcFunctions(_analysis), StringComparer.Ordinal);
+        if (_projectServerFns is not null) serverFns.UnionWith(_projectServerFns);
+        var serverOnlyFns = new HashSet<string>(_analysis.Functions.Where(f => f.IsPrivate || f.Route is not null).Select(f => f.Name), StringComparer.Ordinal);
+        serverOnlyFns.ExceptWith(serverFns);
         var compJs = new Dictionary<string, string>(StringComparer.Ordinal);
         var compMeta = new Dictionary<string, CompMeta>(StringComparer.Ordinal);
 
@@ -32,7 +42,7 @@ public sealed class JsEmitter
         {
             try
             {
-                EmitComponent(comp, serverFns, compJs, compMeta);
+                EmitComponent(comp, serverFns, serverOnlyFns, compJs, compMeta);
             }
             catch (CSharpToJs.UnsupportedCodeException u)
             {
@@ -47,12 +57,17 @@ public sealed class JsEmitter
     {
         string[] lines = (_analysis.RawSource ?? "").Split('\n');
         int from = Math.Max(0, comp.Line - 1);
+        // A name is found as a word of its own (the needle "s" is not the s of "class")
+        var re = new System.Text.RegularExpressions.Regex(
+            (char.IsLetterOrDigit(u.Needle.FirstOrDefault()) || u.Needle.StartsWith('_') ? @"(?<![A-Za-z0-9_.])" : "")
+            + System.Text.RegularExpressions.Regex.Escape(u.Needle)
+            + (char.IsLetterOrDigit(u.Needle.LastOrDefault()) || u.Needle.EndsWith('_') ? @"(?![A-Za-z0-9_])" : ""));
         for (int pass = 0; pass < 2; pass++)
         {
             for (int l = pass == 0 ? from : 0; l < lines.Length; l++)
             {
-                int col = lines[l].IndexOf(u.Needle, StringComparison.Ordinal);
-                if (col >= 0) return new LynErrors.CompileError(u.Message, _analysis.File, l + 1, col + 1);
+                var m = re.Match(lines[l]);
+                if (m.Success) return new LynErrors.CompileError(u.Message, _analysis.File, l + 1, m.Index + 1);
             }
         }
         return new LynErrors.CompileError(u.Message, _analysis.File, Math.Max(1, comp.Line), 1);
@@ -61,6 +76,7 @@ public sealed class JsEmitter
     private void EmitComponent(
         Analyzer.CompDef comp,
         HashSet<string> serverFns,
+        HashSet<string> serverOnlyFns,
         Dictionary<string, string> compJs,
         Dictionary<string, CompMeta> compMeta)
     {
@@ -77,7 +93,8 @@ public sealed class JsEmitter
             plan.DerivedVars,
             plan.PropVars,
             plan.CallVars,
-            serverFns);
+            serverFns,
+            serverOnlyFns);
 
         var modules = new SortedSet<string>(StringComparer.Ordinal);
         var defParts = new List<string>();

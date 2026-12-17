@@ -2,7 +2,7 @@
  "params": "{php,global}",
  "helpers": {
   "isMap": "function isMap(r){return null!==r&&\"object\"==typeof r&&!Array.isArray(r)}",
-  "toStr": "function toStr(n){return null==n?\"\":\"boolean\"==typeof n?n?\"True\":\"False\":\"number\"==typeof n?numStr(n):String(n)}",
+  "toStr": "function toStr(t){return null==t?\"\":\"boolean\"==typeof t?t?\"True\":\"False\":\"number\"==typeof t?numStr(t):Array.isArray(t)||isMap(t)&&(Object.getPrototypeOf(t)===Object.prototype||null===Object.getPrototypeOf(t))?php.json(t):String(t)}",
   "numStr": "function numStr(t){if(Number.isNaN(t))return\"NaN\";if(t===1/0)return\"Infinity\";if(t===-1/0)return\"-Infinity\";if(Number.isInteger(t)&&Math.abs(t)<1e21)return String(t);const n=t.toExponential().split(\"e\"),r=Number(n[1]);return r>=-4&&r<17?String(t):n[0]+\"E\"+(r<0?\"-\":\"+\")+String(Math.abs(r)).padStart(2,\"0\")}",
   "toNum": "function toNum(t){if(\"number\"==typeof t)return Number.isNaN(t)?0:t;if(\"boolean\"==typeof t)return t?1:0;if(\"string\"!=typeof t)return 0;const e=t.replace(/^[\\t-\\r ]+|[\\t-\\r ]+$/g,\"\");return/^[+-]?(?:(?:\\d+\\.?\\d*|\\.\\d+)(?:[eE][+-]?\\d+)?|Infinity)$/.test(e)?Number(e):0}",
   "fixedDigits": "function fixedDigits(n,t,i){const e=new DataView(new ArrayBuffer(8));e.setFloat64(0,Math.abs(n));const s=e.getUint32(0),g=s>>>20&2047;let a=BigInt(1048575&s)<<32n|BigInt(e.getUint32(4));g&&(a|=1n<<52n);const c=(g||1)-1075;let o=a*10n**BigInt(t);if(c>=0)o<<=BigInt(c);else{const n=1n<<BigInt(-c),t=o%n*2n;o/=n,(t>n||t===n&&(i||o%2n==1n))&&(o+=1n)}const r=o.toString().padStart(t+1,\"0\");return 0===t?r:r.slice(0,-t)+\".\"+r.slice(-t)}",
@@ -51,6 +51,9 @@
   "round": "round(t,r){const u=toNum(t),n=null==r?0:Math.trunc(toNum(r));if(!Number.isFinite(u)||Math.abs(u)>=1e16||n<0||n>15)return u;const e=Number(fixedDigits(u,n,!0));return u<0?-e:e}",
   "floor": "floor:o=>Math.floor(toNum(o))",
   "ceil": "ceil:a=>Math.ceil(toNum(a))",
+  "roundEven": "roundEven(t,n){const r=toNum(t),u=null==n?0:Math.trunc(toNum(n));if(!Number.isFinite(r)||Math.abs(r)>=1e16||u<0||u>15)return r;const e=Number(fixedDigits(r,u,!1));return r<0?-e:e}",
+  "formatFixed": "formatFixed(i,t){const n=Math.min(100,Math.max(0,Math.trunc(toNum(t)))),a=toNum(i);return Number.isFinite(a)?(a<0?\"-\":\"\")+fixedDigits(a,n,!1):Number.isNaN(a)?\"NaN\":a>0?\"Infinity\":\"-Infinity\"}",
+  "formatInt": "formatInt(t,a){const r=Math.trunc(toNum(t));return(r<0?\"-\":\"\")+String(Math.abs(r)).padStart(Math.trunc(toNum(a)),\"0\")}",
   "formatNumber": "formatNumber(t,i){const n=null==i?2:Math.min(100,Math.max(0,Math.trunc(toNum(i)))),r=toNum(t);if(!Number.isFinite(r))return r>0?\"Infinity\":\"-Infinity\";const e=fixedDigits(r,n,!1).split(\".\");return(r<0?\"-\":\"\")+e[0].replace(/\\B(?=(\\d{3})+$)/g,\",\")+(e.length>1?\".\"+e[1]:\"\")}",
   "range": "range(t,r){const u=Math.trunc(toNum(t)),n=Math.trunc(toNum(r)),o=[];for(let t=u;t<=n;t++)o.push(t);return o}",
   "slice": "slice(t,a,r){if(!Array.isArray(t))return[];const n=t.length,h=Math.max(0,Math.min(n,Math.trunc(toNum(a)))),u=null==r?n:Math.max(h,Math.min(n,Math.trunc(toNum(r))));return t.slice(h,u)}",
@@ -62,6 +65,15 @@
   "dict": "dict(...t){const e={};for(let r=0;r+1<t.length;r+=2)php.setKey(e,toStr(t[r]),t[r+1]);return e}",
   "copyMap": "copyMap(o){const p={};if(isMap(o))for(const s of php.ownKeys(o))php.setKey(p,s,o[s]);return p}",
   "put": "put(t,e,o){const r=null===t||\"object\"!=typeof t||Array.isArray(t)?void 0:Object.getPrototypeOf(t);return r===Object.prototype||null===r?php.setKey(t,e,o):t[e]=o,o}",
+  "each": "each(r){if(Array.isArray(r))return r.slice();if(\"string\"==typeof r)return r.split(\"\");if(null==r)throw new TypeError(\"foreach over null\");if(\"function\"==typeof r[Symbol.iterator])return Array.from(r);if(isMap(r))return php.ownKeys(r).map(e=>({Key:e,Value:r[e]}));throw new TypeError(\"foreach over a value that is no collection\")}",
+  "add": "add(a,r){if(Array.isArray(a))a.push(r);else{if(!a||\"function\"!=typeof a.add)throw new TypeError(\"Add on a value that is no list\");a.add(r)}}",
+  "hasKey": "hasKey:(t,a)=>isMap(t)&&Object.prototype.hasOwnProperty.call(t,toStr(a))",
+  "remove": "remove(r,e){if(Array.isArray(r)){const s=r.findIndex(r=>cs.eq(r,e));return s>=0&&r.splice(s,1),s>=0}return!!cs.hasKey(r,e)&&php.delKey(r,toStr(e))}",
+  "clear": "clear(e){if(Array.isArray(e))e.length=0;else if(isMap(e))for(const r of php.ownKeys(e))php.delKey(e,r)}",
+  "indexOf": "indexOf:(r,e)=>\"string\"==typeof r?r.indexOf(toStr(e)):Array.isArray(r)?r.findIndex(r=>cs.eq(r,e)):-1",
+  "toList": "toList:a=>cs.each(a)",
+  "error": "error(r,n){const o=new Error(null==n?\"\":toStr(n));return o.name=r,o}",
+  "isError": "isError(r,e){if(!r)return!1;let t=\"LynServerError\"===r.name?422===r.status?\"ValidationError\":\"HttpError\":r.name;\"TypeError\"===t&&(t=\"NullReferenceException\");const n={ArgumentNullException:\"ArgumentException\",ArgumentOutOfRangeException:\"ArgumentException\"};for(let r=t;r;r=n[r])if(r===e)return!0;return!1}",
   "without": "without:(r,a)=>Array.isArray(r)?r.filter(r=>!cs.eq(r,a)):[]",
   "fieldErrors": "fieldErrors(r){const o=r&&r.data&&r.data.errors,s={};if(!isMap(o))return s;for(const r of php.ownKeys(o)){const t=o[r];php.setKey(s,r,Array.isArray(t)?t.length?t[0]:\"\":t)}return s}",
   "zIndex": "zIndex:(o,t)=>(({base:0,dropdown:1e3,sticky:1100,overlay:1200,modal:1300,popover:1400,toast:1500,tooltip:1600}[cs.str(o||\"base\")]??0)+toNum(t))",
@@ -73,6 +85,7 @@
  "needs": {
   "isMap": [],
   "toStr": [
+   "isMap",
    "numStr"
   ],
   "numStr": [],
@@ -200,6 +213,17 @@
   "ceil": [
    "toNum"
   ],
+  "roundEven": [
+   "toNum",
+   "fixedDigits"
+  ],
+  "formatFixed": [
+   "toNum",
+   "fixedDigits"
+  ],
+  "formatInt": [
+   "toNum"
+  ],
   "formatNumber": [
    "toNum",
    "fixedDigits"
@@ -232,6 +256,33 @@
    "isMap"
   ],
   "put": [],
+  "each": [
+   "isMap"
+  ],
+  "add": [],
+  "hasKey": [
+   "isMap",
+   "toStr"
+  ],
+  "remove": [
+   "eq",
+   "hasKey",
+   "toStr"
+  ],
+  "clear": [
+   "isMap"
+  ],
+  "indexOf": [
+   "eq",
+   "toStr"
+  ],
+  "toList": [
+   "each"
+  ],
+  "error": [
+   "toStr"
+  ],
+  "isError": [],
   "without": [
    "eq"
   ],

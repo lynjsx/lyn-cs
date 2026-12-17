@@ -575,21 +575,18 @@
     return phpKey(String(k));
   }
 
+  // A number in text and attributes as C# writes a double (as str() of runtime/cs.js and LynBase.str): the shortest
+  // digits that read back the same, in exponent form ("1.5E-07", "1E+21") below 0.0001 and past 17 digits. A whole
+  // number is written as an int: JSON gives the browser the same number for C#'s 2 and 2.0 (so -0 is "0").
   function formatFloat(v) {
-    if (Number.isNaN(v)) return 'NAN';
-    if (v === Infinity) return 'INF';
-    if (v === -Infinity) return '-INF';
-    // A whole number is written as an int: JSON gives the browser the same number for PHP's 2 and 2.0. One no int
-    // can be (-0, or past PHP_INT_MAX) is a float, written as PHP writes one.
-    if (Number.isInteger(v) && Math.abs(v) < 9223372036854775808 && !Object.is(v, -0)) return String(v);
-    if (Object.is(v, -0)) return '-0';
-    // Other numbers as PHP writes a float (its precision setting, 14): 14 significant digits, so 0.1 + 0.2 is
-    // "0.3", in exponent form below 0.0001 and from 1e14 on ("1.5E-7")
-    const [mant, e] = v.toExponential(13).split('e');
-    const exp = Number(e);
-    if (exp >= -4 && exp < 14) return String(Number(mant + 'e' + exp));
-    const digits = mant.replace(/\.?0+$/, '');
-    return (digits.includes('.') ? digits : digits + '.0') + 'E' + (exp < 0 ? '-' : '+') + Math.abs(exp);
+    if (Number.isNaN(v)) return 'NaN';
+    if (v === Infinity) return 'Infinity';
+    if (v === -Infinity) return '-Infinity';
+    if (Number.isInteger(v) && Math.abs(v) < 1e21) return String(v);
+    const parts = v.toExponential().split('e');
+    const exp = Number(parts[1]);
+    if (exp >= -4 && exp < 17) return String(v);
+    return parts[0] + 'E' + (exp < 0 ? '-' : '+') + String(Math.abs(exp)).padStart(2, '0');
   }
 
   function utf8Length(s) {
@@ -1189,8 +1186,8 @@
     }
 
     const blocks = def.blocks && Object.keys(def.blocks).length > 0 ? need('blocks', compName) : null;
-    function updateBlocks() {
-      return blocks ? blocks.update(def.blocks, blockSlots, state, props, compName, target) : false;
+    function updateBlocks(hydrating) {
+      return blocks ? blocks.update(def.blocks, blockSlots, state, props, compName, target, hydrating) : false;
     }
 
     const pageSlots = (def.page || []).map(() => ({ nodes: [] }));
@@ -1254,8 +1251,12 @@
 
     rootEl.__peUpdate = update;
 
-    // Blocks are rendered by the browser on mount so their elements get event handlers
-    rendering(updateBlocks);
+    // Blocks are rendered by the browser on mount so their elements get event handlers. With the state the server
+    // rendered (no context() value of this browser took its place), what they show stays as the server wrote it
+    // until it changes: C# and JavaScript can write the same value differently (1E+17, a decimal's 1.10)
+    const serverState = initial.state || {};
+    const pristine = !def.context || Object.keys(def.context).every((k) => toJson(raw(target[k])) === toJson(serverState[k]));
+    rendering(() => updateBlocks(pristine));
     if (def.page) {
       for (let i = 0; i < def.page.length; i++) {
         if (def.page[i].kind === 'head') {

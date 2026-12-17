@@ -151,8 +151,8 @@ for (const step of cfg.steps) {
 }
 
 if (cfg.checkNoErrors && errors.length > 0) throw new Error('Browser runtime errors: ' + errors.join('; '));
-console.log(JSON.stringify({ url: dom.window.location.href, title: dom.document.title || '', errors, bodyText: dom.document.body.textContent }));
-process.exit(0);
+// Exits once the answer is written: a pipe takes 64 KB at a time, and process.exit() right after a bigger write cuts it
+process.stdout.write(JSON.stringify({ url: dom.window.location.href, title: dom.document.title || '', errors, bodyText: dom.document.body.textContent }) + '\n', () => process.exit(0));
 """, new UTF8Encoding(false));
 
             var psi = new ProcessStartInfo("node");
