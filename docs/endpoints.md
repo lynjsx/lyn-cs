@@ -198,7 +198,9 @@ See [Uploads & Cloud Storage](uploads-and-storage.md) for signed temporary URLs 
 ## 5. Built-In Security Defaults
 
 - **Cross-site protection on state-changing routes**: Whenever `Config.Csrf == true` (the default), `POST`, `PUT`, `PATCH`, and `DELETE` endpoints reject requests carrying `Sec-Fetch-Site: cross-site` or a mismatched `Origin` header with HTTP `403`. Server-to-server `curl` and mobile clients without cross-site browser headers continue to work cleanly.
-- **Request size caps**: RPC calls and JSON bodies are limited to **1 MiB** (`"max_json_bytes"`, `1048576` bytes); other bodies such as uploads and forms to `10 MB` (`"max_body_bytes"`, `10485760` bytes). Bigger requests get HTTP `413 Payload Too Large`, and when the client announces the size up front (`Content-Length`) Lyn answers without reading the body at all. A multipart request with more than 1,000 parts is also a `413`.
+- **Request size caps**: RPC calls and JSON bodies are limited to **1 MiB** (`"max_json_bytes"`, `1048576` bytes); other bodies such as uploads and forms to `10 MB` (`"max_body_bytes"`, `10485760` bytes). Bigger requests get HTTP `413 Payload Too Large`, and when the client announces the size up front (`Content-Length`) Lyn answers without reading the body at all. A multipart request with more than 1,000 parts, or a form with more than 10,000 fields, is also a `413`.
+- **Numbers**: `NaN`, `Infinity`, `1e999` and values outside the parameter's type are HTTP `400`.
+- **Caching**: responses get `Cache-Control: private, no-cache` unless you set your own.
 - **Hardened response headers**: Every response from `LynApp` automatically gets `X-Content-Type-Options: nosniff`, `X-Frame-Options: SAMEORIGIN`, `Referrer-Policy: strict-origin-when-cross-origin`, and `Cross-Origin-Opener-Policy: same-origin` (if not overridden). `Strict-Transport-Security` is added on HTTPS requests when you set `"hsts": true` in `lyn.json`.
 
 ---

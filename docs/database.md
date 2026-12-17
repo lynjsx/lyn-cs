@@ -46,6 +46,8 @@ using Lyn.Db;
 
 Inside `.lyncs` files, `db("tasks")` is a built-in shortcut for `LynDb.Table("tasks")`. To query a secondary connection, pass `connName`: `LynDb.Table("events", connName: "analytics")`.
 
+All requests share the connection you pass in, and a `DbConnection` can only do one thing at a time, so Lyn runs statements on it one after another. A `Transaction(...)` keeps the connection until it ends: other requests wait for it (up to 30 seconds, then `TimeoutException`), and their writes are never part of it. Use the connection only through `LynDb`, not from your own code at the same time.
+
 ---
 
 ## 2. SQL-Injection-Hardened `Query` Builder
