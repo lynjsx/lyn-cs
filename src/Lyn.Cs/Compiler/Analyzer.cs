@@ -486,8 +486,11 @@ public sealed class Analyzer
             }
         }
 
-        cd.UsesPagePath = body.Contains("Page.path", StringComparison.Ordinal) || body.Contains("Page.Path", StringComparison.Ordinal);
-        cd.UsesNav = cd.UsesPagePath || body.Contains("navigate(", StringComparison.Ordinal);
+        // In the body or in its JSX ({Page.path}, class={eq(Page.path, "/a") ? ...}): the island then re-renders on navigation
+        static bool ReadsPath(string code) => code.Contains("Page.path", StringComparison.Ordinal) || code.Contains("Page.Path", StringComparison.Ordinal);
+        cd.UsesPagePath = ReadsPath(body) || BodyMentions(body, jsx, ReadsPath);
+        cd.UsesNav = cd.UsesPagePath || body.Contains("navigate(", StringComparison.Ordinal)
+            || BodyMentions(body, jsx, c => c.Contains("navigate(", StringComparison.Ordinal));
         bool hasEvents = BodyHasEvents(body, jsx);
         cd.IsInteractive = cd.StateVars.Count > 0 || cd.ContextVars.Count > 0 || cd.LiveVars.Count > 0
             || cd.CallSpecs.Count > 0 || cd.PageBindings.Count > 0 || hasEvents || cd.UsesPagePath;
@@ -503,6 +506,25 @@ public sealed class Analyzer
         ReadParens(rhs, i, out int end);
         return end == rhs.Length;
     }
+
+    /// <summary>Whether the code of a JSX node in code ({expressions}, attribute values) passes test.</summary>
+    private static bool BodyMentions(string code, List<JsxNode> jsx, Func<string, bool> test)
+    {
+        foreach (Match m in JsxRefRe.Matches(code))
+            if (JsxMentions(jsx[int.Parse(m.Groups[1].Value)], jsx, test)) return true;
+        return false;
+    }
+
+    private static bool JsxMentions(JsxNode node, List<JsxNode> jsx, Func<string, bool> test) => node switch
+    {
+        JsxElement el => el.Attrs.Any(a => a.Kind == "expr" && (test(a.Value) || BodyMentions(a.Value, jsx, test)))
+            || el.Children.Any(c => JsxMentions(c, jsx, test)),
+        JsxComponent cp => cp.Attrs.Any(a => a.Kind == "expr" && (test(a.Value) || BodyMentions(a.Value, jsx, test)))
+            || cp.Children.Any(c => JsxMentions(c, jsx, test)),
+        JsxFragment fr => fr.Children.Any(c => JsxMentions(c, jsx, test)),
+        JsxExpr ex => test(ex.Code) || BodyMentions(ex.Code, jsx, test),
+        _ => false
+    };
 
     private bool BodyHasEvents(string code, List<JsxNode> jsx)
     {
@@ -1032,6 +1054,14 @@ public sealed class Analyzer
             i++;
         }
         return -1;
+    }
+
+    /// <summary>The index of the ')' that closes the '(' at openPos, or -1.</summary>
+    public static int FindMatchingParen(string s, int openPos)
+    {
+        if (openPos >= s.Length || s[openPos] != '(') return -1;
+        ReadParens(s, openPos, out int end);
+        return end <= s.Length && end > openPos && s[end - 1] == ')' ? end - 1 : -1;
     }
 
     public static int FindMatchingBracket(string s, int openPos)

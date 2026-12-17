@@ -76,7 +76,9 @@ __lyn.extend('server', ({ lyn, php, rpcUrl, report }) => {
     } else {
       message = name + '() failed (HTTP ' + status + ')';
     }
-    return serverError(message, status, name, undefined, data ? data.data : undefined);
+    // err.data: what the error carries (an HttpError's data); a 422's field errors as { errors } (fieldErrors(err))
+    const extra = !data ? undefined : data.data !== undefined ? data.data : (data.errors && typeof data.errors === 'object' ? { errors: data.errors } : undefined);
+    return serverError(message, status, name, undefined, extra);
   }
 
   lyn.callServer = async function (name, args) {

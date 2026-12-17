@@ -385,7 +385,7 @@ Every setting below is loaded by `LynConfig.Load(dir)` (all paths are relative t
 | `redirect_hosts` | `string[]` | `[]` | Other hosts `Page.redirect(...)` may send users to (`["pay.example.com"]`); any other host goes to `/` |
 | `hsts` | `bool` or `long` | off | `true` sends `Strict-Transport-Security: max-age=31536000; includeSubDomains` on HTTPS responses; a number sets the max-age in seconds |
 | `login_path` | `string?` | `null` | Redirect target when an unauthenticated user visits an `[Auth]` page (appends `?next=...`) |
-| `bootstrap` | `string?` | `null` | Optional metadata reference to your startup configuration file |
+| `bootstrap` | `string?` | `null` | The startup class `lyncs serve` runs (default `LynStartup`): a class in `src/**/*.cs` with `public static void Configure(LynApp app)`. A file name (`"src/Startup.cs"`) names the class `Startup`. If you set it and no such class exists, `serve` stops with an error. See [Startup code](auth-and-middleware.md#startup-setup-programcs-or-startup-hook) |
 
 > **Production Safety:** Whenever `LYN_ENV`, `APP_ENV`, `ASPNETCORE_ENVIRONMENT`, or `DOTNET_ENVIRONMENT` equals `"production"` (case-insensitive) — or when started with `lyncs serve --prod` — `Dev` and `Studio` are forcibly disabled regardless of `lyn.json`. This holds however the config is made: `LynConfig.Load(dir)`, `new LynConfig(dir)`, or a config you pass to `new LynApp(...)`.
 

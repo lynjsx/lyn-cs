@@ -1,5 +1,6 @@
 using System.Collections;
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
@@ -162,6 +163,62 @@ public static class LynJson
         return ConvertElement(doc.RootElement);
     }
 
+    private static readonly ConditionalWeakTable<object, string> RawNumbers = new();
+
+    /// <summary>
+    /// The text a parsed JSON number was written as ("1.10"), when it says more than the double it became; null
+    /// otherwise. Lets a decimal parameter take the exact value.
+    /// </summary>
+    public static string? NumberText(object? parsed) =>
+        parsed is not null && RawNumbers.TryGetValue(parsed, out string? raw) ? raw : null;
+
+    /// <summary>The JSON string literal at the start of raw text ("\"a\": 1" gives "\"a\"").</summary>
+    private static string LeadingString(string raw)
+    {
+        int i = 1;
+        while (i < raw.Length && raw[i] != '"') i += raw[i] == '\\' ? 2 : 1;
+        return raw[..Math.Min(raw.Length, i + 1)];
+    }
+
+    /// <summary>
+    /// Decodes a JSON string literal whose \u escapes leave a lone surrogate half (System.Text.Json refuses to
+    /// make a string of it): each lone half becomes U+FFFD, as in the browser's TextDecoder and PHP's json_decode
+    /// with JSON_INVALID_UTF8_SUBSTITUTE.
+    /// </summary>
+    private static string DecodeLenient(string literal)
+    {
+        var sb = new StringBuilder(literal.Length);
+        for (int i = 1; i < literal.Length - 1; i++)
+        {
+            char c = literal[i];
+            if (c != '\\') { sb.Append(c); continue; }
+            char e = literal[++i];
+            switch (e)
+            {
+                case 'b': sb.Append('\b'); break;
+                case 'f': sb.Append('\f'); break;
+                case 'n': sb.Append('\n'); break;
+                case 'r': sb.Append('\r'); break;
+                case 't': sb.Append('\t'); break;
+                case 'u':
+                    sb.Append((char)int.Parse(literal.AsSpan(i + 1, 4), NumberStyles.HexNumber, CultureInfo.InvariantCulture));
+                    i += 4;
+                    break;
+                default: sb.Append(e); break;
+            }
+        }
+        // Pair up surrogates; a half without its partner is U+FFFD
+        var outSb = new StringBuilder(sb.Length);
+        for (int i = 0; i < sb.Length; i++)
+        {
+            char c = sb[i];
+            if (char.IsHighSurrogate(c) && i + 1 < sb.Length && char.IsLowSurrogate(sb[i + 1])) { outSb.Append(c).Append(sb[++i]); }
+            else if (char.IsSurrogate(c)) outSb.Append('\uFFFD');
+            else outSb.Append(c);
+        }
+        return outSb.ToString();
+    }
+
     public static Dictionary<string, object?> ParseObject(string? json)
     {
         var parsed = Parse(json);
@@ -188,20 +245,31 @@ public static class LynJson
             case JsonValueKind.False:
                 return false;
             case JsonValueKind.String:
-                return el.GetString();
+                try { return el.GetString(); }
+                catch (InvalidOperationException) { return DecodeLenient(el.GetRawText()); }
             case JsonValueKind.Number:
                 if (el.TryGetInt64(out long l))
                 {
                     return (l >= int.MinValue && l <= int.MaxValue) ? (object)(int)l : l;
                 }
-                if (el.TryGetDouble(out double d)) return d;
+                if (el.TryGetDouble(out double d))
+                {
+                    object boxed = d;
+                    string raw = el.GetRawText();
+                    // Kept for decimal parameters: 1.10 binds as 1.10m, not as the double nearest to it
+                    if (raw != d.ToString("R", CultureInfo.InvariantCulture)) RawNumbers.AddOrUpdate(boxed, raw);
+                    return boxed;
+                }
                 return el.GetDecimal();
             case JsonValueKind.Object:
             {
                 var map = new Dictionary<string, object?>(StringComparer.Ordinal);
                 foreach (var prop in el.EnumerateObject())
                 {
-                    map[prop.Name] = ConvertElement(prop.Value);
+                    string name;
+                    try { name = prop.Name; }
+                    catch (InvalidOperationException) { name = DecodeLenient(LeadingString(prop.ToString())); }
+                    map[name] = ConvertElement(prop.Value);
                 }
                 return map;
             }

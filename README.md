@@ -79,8 +79,8 @@ Try any of the included standard showcase apps right now (each ships with **Lyn 
 ## Key Features
 
 ### Frontend, Reactivity & Pre-Built UI Kit
-- **Reactive `.lyncs` Components & C# Idioms**: `state()`, `context()`, `live()`, `call()`, derived locals, `=>` lambdas, `$"..."` interpolated strings, `??`, `?.`, `is null`/`is not null`, HTML5 Drag-and-Drop (`onDragStart`/`onDragOver`/`onDrop`/`onDragEnd`), `onMount` with automatic cleanup, and ~55 tree-shaken `__pe.cs.*` helpers.
-- **Reactive `call()` Wrapper**: `var upload = call("/api/upload", dict("method", "POST", "lazy", true));` exposes `upload.data`, `upload.status`, `upload.error`, `upload.loading`, `upload.progress` (0–100%), and `upload.run(body)` with automatic race protection and abort on unmount.
+- **Reactive `.lyncs` Components & C# Idioms**: `state()`, `context()`, `live()`, `call()`, derived locals, `=>` lambdas, `$"..."` interpolated strings (with `:N2`/`:F1`/`:D3`), `??`, `?.`, `is null`/`is not null`, loops, `switch`, `try/catch` and typed locals in handlers (code the browser compiler can't translate is a compile error with its line, never broken JavaScript), HTML5 Drag-and-Drop (`onDragStart`/`onDragOver`/`onDrop`/`onDragEnd`), `onMount` with automatic cleanup, and ~55 tree-shaken `__pe.cs.*` helpers.
+- **Reactive `call()` Wrapper**: `var upload = call("/api/upload", dict("method", "POST", "lazy", true));` exposes `upload.data`, `upload.status` (`"idle"`/`"loading"`/`"success"`/`"error"`), `upload.error`, `upload.loading`, `upload.progress` (0–100%), and `upload.run(body)` with automatic race protection and abort on unmount.
 - **Pre-built Zero-JS UI Kit (`lyncs ui:add`)**: drop-in `DataTable` (live search, sort, selection, per-page & pagination), `VirtualList` (10,000+ rows windowed at 60fps), `Pagination`, and `CrudPanel` (search, create, inline edit, delete) plus `ui:export` / `ui:install` portable JSON component bundles.
 - **File-Based Pages & SPA Navigation**: `ui/pages/products/[id].lyncs` → `/products/{id}`, catch-all `[...slug].lyncs`, nested `layout.lyncs`, `not_found.lyncs`, `[Route("/...")]`, reactive `Page.title()` / `Page.meta()` / `Page.head()` / `Page.path`, `Page.RedirectLocal()` open-redirect protection, and `navigate(url, dict("shallow", true))` SPA routing.
 - **Z-Index Layer Manager**: semantic stacking layers (`zIndex()`, `zIndexNext()`, `zIndexRelease()`) with SSR + browser parity.
@@ -104,7 +104,7 @@ Try any of the included standard showcase apps right now (each ships with **Lyn 
 
 ## Test Suite Verification
 
-Run all **145 tests (1203 assertions)** — including the security hardening suite, in-process Roslyn compilation, security checks, all 10 backend batteries, Admin/RBAC, LSP 3.17, UI Kit browser hydration, all 4 standard demo apps (`site`, `coop`, `roster`, `kanban`), and live `DevServer` + Node.js E2E Drag-and-Drop:
+Run all **172 tests (1438 assertions)** — including the security hardening suite, in-process Roslyn compilation, security checks, all 10 backend batteries, Admin/RBAC, LSP 3.17, UI Kit browser hydration, all 4 standard demo apps (`site`, `coop`, `roster`, `kanban`), and live `DevServer` + Node.js E2E Drag-and-Drop:
 
 ```bash
 dotnet run --project tests/Lyn.Cs.Tests/Lyn.Cs.Tests.csproj -c Release

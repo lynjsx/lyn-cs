@@ -149,7 +149,8 @@ public sealed class LspServer
         var diags = new List<Dictionary<string, object?>>();
         try
         {
-            FileCompiler.CompileSource(text, UriToPath(uri));
+            string path = UriToPath(uri);
+            FileCompiler.CompileSource(text, path, null, FileCompiler.ProjectServerFunctionsAround(path));
         }
         catch (LynErrors.CompileError ce)
         {

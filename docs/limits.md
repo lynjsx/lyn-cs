@@ -10,10 +10,10 @@ Read this page before starting a large production system so you never hit surpri
 
 Code that runs **on the server** (lowercase server functions, `[Route]` endpoints, `src/*.cs` helpers, SSR initialization before `return`) has access to the **entire .NET BCL and any NuGet package** you add to your host project.
 
-Code that compiles to **browser JavaScript** (reactive JSX expressions, derived locals, and `on*` event handlers) supports a focused, clean C# subset:
-- `=>` lambdas, `$"..."` interpolated strings, `@"..."` verbatim strings, `??`, `?.`, `is null` / `is not null`, `==` / `!=`, `if / else`, `try / catch`, `Math.*`, string/collection member shortcuts (`.Count`, `.Length`, `.ToUpper()`, `.Trim()`, `.Contains()`, etc.), `dict(...)`, `list(...)`, `new List<T>()`, `new Dict()`, browser DOM constructors (`FormData`, `URL`, `Date`, `WebSocket`, etc.), and all ~55 tree-shaken `__pe.cs.*` helpers in [browser-stdlib.md](browser-stdlib.md).
-- Arbitrary .NET server classes (`new SqlConnection()`, `new FileStream()`, `new HttpClient()`, custom C# domain classes) **cannot** run in the browser. Trying to instantiate them inside an event handler is caught immediately as a compile error by `./bin/lyncs check` — move that logic into a lowercase `public` server function and call it from the handler.
-- Complex C# LINQ query expressions (`from x in list where ... select ...`) and `foreach` loops are not translated inside browser handlers; use `map(...)`, `filter(...)`, `find(...)`, `any(...)`, `all(...)`, `count(...)`, and `sortBy(...)` instead.
+Code that compiles to **browser JavaScript** (reactive JSX expressions, derived locals, and `on*` event handlers) supports a focused C# subset, listed in [browser-stdlib.md](browser-stdlib.md#1-c-syntax-supported-in-browser-code):
+- `=>` lambdas, `$"..."` (with `:N2`, `:F1`, `:D3` formats), `@"..."`, `??`, `?.`, `is null` / `is not null`, `==` / `!=`, statements (`if`, `while`, `do`, `for`, `foreach`, `switch`, `try / catch / finally`, `throw`, local functions), typed locals, casts, tuple swaps, `Math.*`, string/collection members (`.Count`, `.Length`, `.Add()`, `.Contains()`, `.Select()`, ...), `dict(...)`, `list(...)`, `new List<T> { ... }`, `new Dict { ... }`, browser DOM constructors (`FormData`, `URL`, `Date`, `WebSocket`, etc.), calls to public server functions of any `.lyncs` file (as RPCs), and the tree-shaken `__pe.cs.*` helpers.
+- **Anything else is a compile error** with the file and line (`lyncs check`, `compile`, `serve` and the language server), never JavaScript that fails when clicked. That includes arbitrary .NET classes (`new SqlConnection()`, `new FileStream()`, `new HttpClient()`, your own C# classes): move that logic into a lowercase `public` server function and call it from the handler. LINQ query syntax (`from x in ...`) and LINQ methods other than `Select`, `Where`, `Any`, `All`, `Count`, `Sum`, `Min` and `Max` are compile errors too; use `map(...)`, `filter(...)`, `find(...)`, `sortBy(...)` instead.
+- A local named like a JavaScript reserved word or the generated code's own names (`s`, `p`, `e`, `el`, `default`, ...) is renamed in the JavaScript, so it can't clash.
 
 ### Example: Moving Server-Only Code Out of an Event Handler
 
@@ -86,8 +86,29 @@ Browser code is JavaScript, so a few C# details don't carry over. `tests/Lyn.Cs.
 | `SortedDictionary` / `SortedSet` | sorted | insertion order | Sort on the server, or `sort(...)` / `sortBy(...)` the list |
 | `find(listOf(1, 2), x => x > 5)` | `0` (`default(int)`) | `null` | `find(list(...), ...)` (an `object?` list) is `null` on both |
 | `upper("ß")` | `"ß"` | `"SS"` | |
+| `lower("İ")` | `"İ"` | `"i̇"` (`i` and a combining dot) | |
+| `str(round(-0.4))` | `"-0"` | `"0"` | The whole-number `double` row above |
+| `substring("a😀b", 1, 1)` (half an emoji) | a lone UTF-16 half; written to the page as `U+FFFD` | the same half in the string; the browser shows it as `U+FFFD` | Cut strings at whole characters |
 
-`str()`, `num()`, `eq()`, `truthy()`, `round()`, `formatNumber()`, `sort()`, `min()`/`max()`, and `split()` match the server; see [browser-stdlib.md](browser-stdlib.md).
+`str()`, `num()`, `eq()`, `truthy()`, `round()`, `formatNumber()`, `sort()`, `min()`/`max()`, and `split()` match the server; see [browser-stdlib.md](browser-stdlib.md). A few more points that hold on both sides:
+
+- **Doubles** are written as .NET writes them, the shortest digits that read back the same: `0.3333333333333333`, `4.8999999999999995`, `1E+21`, `1.5E-07`, in text, attributes and `str()`, on the server and after a browser update.
+- **`str()` of a list or dict** is its JSON (`str(list(1, 2))` is `"[1,2]"`, `str(dict("a", 1))` is `{"a":1}`), never a .NET type name.
+- **Hydration doesn't change the page.** Right after load, the browser keeps the text and attributes the server rendered (the server's `"1E+17"` stays, even though the browser would write `100000000000000000`); it renders them itself once state changes. The exception is an island whose `context()` values changed in the browser since the server rendered them (on another page of an SPA): it renders at once.
+- **`NaN` and `±Infinity`** in JSON output (state, RPC results, `LynJson.Stringify`) are written as `null`. A request with `NaN`, `Infinity` or `1e999` in it is a `400`.
+- **Integers past 2^53** (`long` IDs over 9,007,199,254,740,991) lose digits in the browser, which reads JSON numbers as doubles; the server keeps them as `long`. Send them as strings.
+
+### Request and rendering limits
+
+| Limit | Value | What happens past it |
+| --- | --- | --- |
+| JSON nesting (request bodies, RPC arguments) | 64 levels of objects and arrays | `400` `{"ok": false, "error": "JSON body nested deeper than 64 levels"}` |
+| A body sent as JSON that isn't valid JSON or isn't an object | | `400` `{"ok": false, "error": "Invalid JSON body (line 1, byte 9)"}` or `"JSON body must be an object"` |
+| A lone UTF-16 surrogate in a JSON string (`"\ud800"`) | | Read as `U+FFFD`, as browsers and PHP do |
+| Components nested in one render (a component rendering itself for each level of a tree counts one each) | 256 (`LynProject.MaxComponentDepth`) | That request gets a `500` and the error is logged; the server keeps running |
+| Recursion in your own server code | .NET's stack (about 1 MB per request thread) | .NET can't recover from a stack overflow: the process ends. Bound recursion on user input yourself (a depth parameter), or use a loop |
+
+Render deep trees (nested comments, org charts) with a depth check of your own, or flatten them into a list with an indent level.
 
 ---
 
@@ -243,6 +264,25 @@ Nothing here changes your `.lyncs` code for most apps. Check these points first:
 - Studio impersonation applies only to the browser that started it. Read-only queries refuse several statements and most `PRAGMA` writes.
 - UI bundles install completely or not at all, with at most 500 files of 1 MiB each.
 - In production, the browser runtime isn't looked up in the working directory or its parents; use the files built into the assembly or `BrowserRuntime.SetDistDir(...)`.
+
+---
+
+## 11. Upgrading: Docs Challenge Fixes (2026-12-17)
+
+Most apps need no changes. Check these points:
+
+- **Browser code that the compiler used to pass through is now a compile error.** A handler with code the compiler can't translate (a LINQ method like `.OrderBy`, `typeof`, an object initializer, a call to a function that is neither a helper nor a server function) used to compile to JavaScript that failed when clicked; now `lyncs check` names the line. Loops, typed locals, `switch`, `foreach` and multi-clause `try/catch` now work. Fix what `lyncs check` reports.
+- **`(int)x` truncates in the browser** (it was dropped, so `(int)7.9` was `7.9`), and `Math.Round(2.5)` is `2` there too (it was `3`), as on the server.
+- **A malformed, too deep or non-object JSON body is a `400`** on `[Route]` endpoints and in `req.JsonMap()`. It used to be read as an empty map, so the endpoint ran with defaults.
+- **RPC and endpoint parameters are stricter.** A missing or `null` argument for a non-nullable parameter (`string text`) is a `400` (use `string? text` or a default to make it optional). `"args"` that isn't a list is a `400`. `null` elements in a `List<Dict>` or `List<int>` are a `400`. A `decimal` takes the JSON number as written (`1.10` is `1.10m`).
+- **RPC `422` answers have no `data` member**: they are `{ "ok": false, "error": ..., "errors": {...} }` as documented. `fieldErrors(ex)` works as before.
+- **A wrong method on a `[Route]` path is a JSON `405`** with an `Allow` header (it was an HTML `404`), and an RPC `[RateLimit]` `429` has `Retry-After`.
+- **`str()` of a list or dict is JSON** on the server (it was the .NET type name), as in the browser.
+- **`call()`'s `.status` is a string** on the server too: `"idle"` before the call runs (it was the `int` `0`).
+- **A `LynRequest` parameter on a page** is the request being answered (it was `null`). It is not sent to the browser.
+- **`lyncs serve` runs a startup class** if `src/**/*.cs` has a `LynStartup` with `public static void Configure(LynApp app)` (or the class `"bootstrap"` names in `lyn.json`). If you have such a class for another purpose, rename it.
+- **Components nested deeper than 256 levels** get a `500` for that request instead of ending the process.
+- **A component that reads `Page.path` only in its markup** (`{Page.path}`, `class={eq(Page.path, "/") ? "active" : ""}`) is now an island that re-renders on SPA navigation, as documented; it used to stay static. SPA navigation also brings the runtime modules the new page needs.
 
 ---
 

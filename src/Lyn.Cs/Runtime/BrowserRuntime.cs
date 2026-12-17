@@ -197,16 +197,21 @@ public static class BrowserRuntime
         if (spa || dev) mods.Add("nav");
         if (dev) mods.Add("hmr");
 
+        // nav and hmr are files of their own. The other modules come inline, in front of the components that use them:
+        // a page swapped in by SPA navigation brings the ones it needs with its components (its <script src> tags
+        // would never run), and a module already on the page is kept (__lyn.extend)
+        var inlineModules = new StringBuilder();
         foreach (string m in ModuleOrder)
         {
-            if (mods.Contains(m))
-            {
+            if (!mods.Contains(m)) continue;
+            if (m is "nav" or "hmr")
                 sb.Append($"<script src=\"{baseUrl}/{m}.js?v={v}\"></script>\n");
-            }
+            else if (!string.IsNullOrEmpty(compJs))
+                inlineModules.Append(AssetJs(m).TrimEnd()).Append('\n');
         }
 
         string csBundle = EmitCsHelpers(usedCs);
-        string inline = csBundle + (compJs ?? "");
+        string inline = inlineModules + csBundle + (compJs ?? "");
         if (!string.IsNullOrEmpty(inline))
         {
             inline = EscapeInlineScript(inline);

@@ -39,7 +39,8 @@ public static class FileCompiler
             generatedLine > 0 && generatedLine < LineMap.Length ? LineMap[generatedLine] : 0;
     }
 
-    public static CompiledFile CompileSource(string source, string file = "<eval>", string? className = null)
+    /// <param name="projectServerFns">The public server functions of the project's other files, which browser code can call too</param>
+    public static CompiledFile CompileSource(string source, string file = "<eval>", string? className = null, IReadOnlySet<string>? projectServerFns = null)
     {
         string hash = Sha1Hex(source);
         string cls = !string.IsNullOrWhiteSpace(className)
@@ -48,7 +49,7 @@ public static class FileCompiler
 
         var analysis = new Analyzer(source, file).Analyze();
         var emitted = new CSharpEmitter(analysis, cls).Emit();
-        var js = new JsEmitter(analysis, emitted.Plans).Emit();
+        var js = new JsEmitter(analysis, emitted.Plans, projectServerFns).Emit();
 
         string metaBlock = EmitMetaMethods(js.Meta);
         string csCode = emitted.CSharpCode.Replace("    // __LYN_META_SLOT__", metaBlock, StringComparison.Ordinal);
@@ -59,11 +60,30 @@ public static class FileCompiler
         return cf;
     }
 
-    public static CompiledFile CompileFile(string path, string? className = null)
+    public static CompiledFile CompileFile(string path, string? className = null, IReadOnlySet<string>? projectServerFns = null)
     {
         string abs = Path.GetFullPath(path);
         string src = File.ReadAllText(abs, Encoding.UTF8);
-        return CompileSource(src, abs, className);
+        return CompileSource(src, abs, className, projectServerFns);
+    }
+
+    /// <summary>
+    /// The public server functions of these files: RPC names are global, so browser code in one file can call a
+    /// function of another. A file that doesn't parse is left out (compiling it reports the error).
+    /// </summary>
+    public static HashSet<string> ProjectServerFunctions(IEnumerable<string> paths)
+    {
+        var names = new HashSet<string>(StringComparer.Ordinal);
+        foreach (string p in paths)
+        {
+            try
+            {
+                string abs = Path.GetFullPath(p);
+                names.UnionWith(JsEmitter.RpcFunctions(new Analyzer(File.ReadAllText(abs, Encoding.UTF8), abs).Analyze()));
+            }
+            catch (LynErrors.CompileError) { /* reported when the file compiles */ }
+        }
+        return names;
     }
 
     public static int[] BuildLineMap(List<CSharpEmitter.LineMark> marks, string csCode)
@@ -81,6 +101,25 @@ public static class FileCompiler
             }
         }
         return map;
+    }
+
+    /// <summary>
+    /// The public server functions of the project a file is in (the .lyncs files under the nearest ui/ folder above
+    /// it), for compiling one file on its own (lyncs compile, the language server).
+    /// </summary>
+    public static HashSet<string> ProjectServerFunctionsAround(string file)
+    {
+        try
+        {
+            for (string? dir = Path.GetDirectoryName(Path.GetFullPath(file)); dir is not null; dir = Path.GetDirectoryName(dir))
+            {
+                if (Path.GetFileName(dir).Equals("ui", StringComparison.OrdinalIgnoreCase))
+                    return ProjectServerFunctions(Directory.EnumerateFiles(dir, "*.lyncs", SearchOption.AllDirectories));
+            }
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+        return new HashSet<string>(StringComparer.Ordinal);
     }
 
     private static string EmitMetaMethods(Dictionary<string, JsEmitter.CompMeta> meta)

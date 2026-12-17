@@ -263,6 +263,7 @@ public sealed class ServerRegistry
                 hasVal = true;
             }
 
+            string? typeText = i < declared.Count ? declared[i].Type : null;
             if (!hasVal)
             {
                 if (pi.HasDefaultValue)
@@ -275,7 +276,8 @@ public sealed class ServerRegistry
                     bound[i] = Coerce(ParseDefaultLiteral(declared[i].DefaultExpr!), pt, pName);
                     continue;
                 }
-                if (!pt.IsValueType || Nullable.GetUnderlyingType(pt) is not null)
+                // Only a parameter that can be null may be left out (string? or int?): string and Dict can't
+                if (AllowsNull(pt, typeText))
                 {
                     bound[i] = null;
                     continue;
@@ -283,26 +285,21 @@ public sealed class ServerRegistry
                 throw new LynErrors.HttpError($"Missing required parameter '{pName}'", 400);
             }
 
-            bound[i] = Coerce(raw, pt, pName);
+            bound[i] = Coerce(raw, pt, pName, typeText);
         }
 
-        try
+        // The function's own exception comes through as it is, with its stack trace (the .lyncs frames the error
+        // page and the log map); a TargetInvocationException caught and rethrown would start the trace here
+        object? res = method.Invoke(target, BindingFlags.DoNotWrapExceptions, null, bound, null);
+        if (res is Task task)
         {
-            object? res = method.Invoke(target, bound);
-            if (res is Task task)
-            {
-                task.GetAwaiter().GetResult();
-                var tType = task.GetType();
-                if (tType.IsGenericType)
-                    return tType.GetProperty("Result")?.GetValue(task);
-                return null;
-            }
-            return res;
+            task.GetAwaiter().GetResult();
+            var tType = task.GetType();
+            if (tType.IsGenericType)
+                return tType.GetProperty("Result")?.GetValue(task);
+            return null;
         }
-        catch (TargetInvocationException tie) when (tie.InnerException is not null)
-        {
-            throw tie.InnerException;
-        }
+        return res;
     }
 
     public static void CheckRateLimit(string key, string remoteAddr, int max, int perSeconds)
@@ -322,13 +319,17 @@ public sealed class ServerRegistry
                 var q = b.Hits;
                 while (q.Count > 0 && now - q.Peek() >= windowMs) q.Dequeue();
                 if (q.Count >= max)
-                    throw new LynErrors.HttpError("Too many requests", 429);
+                {
+                    // When the oldest hit leaves the window
+                    int wait = (int)Math.Max(1, Math.Ceiling((q.Peek() + windowMs - now) / 1000.0));
+                    throw new LynErrors.HttpError("Too many requests", 429) { RetryAfter = wait };
+                }
                 q.Enqueue(now);
                 break;
             }
         }
         if (Cache.SharedCounters.Over(bucketKey, max, perSeconds))
-            throw new LynErrors.HttpError("Too many requests", 429);
+            throw new LynErrors.HttpError("Too many requests", 429) { RetryAfter = Math.Max(1, perSeconds) };
     }
 
     /// <summary>Drops buckets whose every hit has left its window, so one entry per client IP doesn't pile up forever.</summary>
@@ -348,15 +349,46 @@ public sealed class ServerRegistry
         }
     }
 
-    public static object? Coerce(object? raw, Type targetType, string paramName)
+    /// <summary>
+    /// Whether a parameter of this type takes null: a nullable value type (int?), object, or a reference type written
+    /// with ? (string?, Dict?). Without the type as written (typeText null), any reference type does.
+    /// </summary>
+    internal static bool AllowsNull(Type type, string? typeText)
+    {
+        if (Nullable.GetUnderlyingType(type) is not null || type == typeof(object)) return true;
+        if (type.IsValueType) return false;
+        return typeText is null || typeText.TrimEnd().EndsWith('?');
+    }
+
+    /// <summary>The element type as written in List&lt;T&gt; (typeText), or null.</summary>
+    private static string? ElementTypeText(string? typeText)
+    {
+        if (typeText is null) return null;
+        string t = typeText.Trim().TrimEnd('?');
+        int lt = t.IndexOf('<');
+        return lt > 0 && t.EndsWith('>') ? t[(lt + 1)..^1].Trim() : null;
+    }
+
+    /// <summary>A C# type's name as a client reads it (List`1 is list of int).</summary>
+    private static string FriendlyName(Type t)
+    {
+        if (t == typeof(Dictionary<string, object?>)) return "object";
+        if (t.IsGenericType && t.GetGenericTypeDefinition() == typeof(List<>)) return "list of " + FriendlyName(t.GetGenericArguments()[0]);
+        if (t.IsArray) return "list of " + FriendlyName(t.GetElementType()!);
+        return t == typeof(int) ? "int" : t == typeof(long) ? "long" : t == typeof(double) ? "double" : t == typeof(decimal) ? "decimal"
+            : t == typeof(bool) ? "bool" : t == typeof(string) ? "string" : t.Name;
+    }
+
+    /// <param name="typeText">The parameter's type as written (string? or string): without it, null is taken by every reference type</param>
+    public static object? Coerce(object? raw, Type targetType, string paramName, string? typeText = null)
     {
         Type? underlying = Nullable.GetUnderlyingType(targetType);
         Type effective = underlying ?? targetType;
 
         if (raw is null)
         {
-            if (!targetType.IsValueType || underlying is not null) return null;
-            throw new LynErrors.HttpError($"Invalid parameter '{paramName}': expected {effective.Name}", 400);
+            if (AllowsNull(targetType, typeText)) return null;
+            throw new LynErrors.HttpError($"Invalid parameter '{paramName}': expected {FriendlyName(effective)}", 400);
         }
 
         if (effective.IsInstanceOfType(raw)) return raw;
@@ -400,10 +432,15 @@ public sealed class ServerRegistry
 
         if (effective == typeof(decimal))
         {
+            // A JSON number as it was written (1.10 is 1.10m, not the double nearest to it)
+            if (raw is double && Json.LynJson.NumberText(raw) is string text
+                && decimal.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out decimal exact)) return exact;
             try
             {
-                if (raw is int or long or float or double or decimal) return Convert.ToDecimal(raw, CultureInfo.InvariantCulture);
+                if (raw is double dd) return decimal.Parse(dd.ToString("R", CultureInfo.InvariantCulture), NumberStyles.Float, CultureInfo.InvariantCulture);
+                if (raw is int or long or float or decimal) return Convert.ToDecimal(raw, CultureInfo.InvariantCulture);
             }
+            catch (FormatException) { /* refused below */ }
             catch (OverflowException) { /* refused below */ }
             if (raw is string s && decimal.TryParse(s.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out decimal pm)) return pm;
             throw new LynErrors.HttpError($"Invalid parameter '{paramName}': expected decimal", 400);
@@ -442,16 +479,19 @@ public sealed class ServerRegistry
         if (effective.IsGenericType && effective.GetGenericTypeDefinition() == typeof(List<>))
         {
             Type elemType = effective.GetGenericArguments()[0];
-            if (raw is System.Collections.IEnumerable en && raw is not string)
+            string? elemText = ElementTypeText(typeText);
+            if (raw is System.Collections.IEnumerable en && raw is not string && raw is not Dictionary<string, object?>)
             {
                 var typedList = (System.Collections.IList)Activator.CreateInstance(effective)!;
+                int n = 0;
                 foreach (object? item in en)
-                    typedList.Add(Coerce(item, elemType, paramName));
+                    typedList.Add(Coerce(item, elemType, $"{paramName}.{n++}", elemText ?? (elemType.IsValueType ? null : "?")));
                 return typedList;
             }
+            throw new LynErrors.HttpError($"Invalid parameter '{paramName}': expected {FriendlyName(effective)}", 400);
         }
 
-        throw new LynErrors.HttpError($"Invalid parameter '{paramName}': cannot convert to {effective.Name}", 400);
+        throw new LynErrors.HttpError($"Invalid parameter '{paramName}': expected {FriendlyName(effective)}", 400);
     }
 
     private static object? TryJson(Func<object?> parse)

@@ -105,7 +105,34 @@ if (claims is not null) {
 
 ### Startup Setup (`Program.cs` or Startup Hook)
 
-Register session and Bearer token middleware on `LynApp` so every incoming request automatically populates `req.User`:
+Startup code (session middleware, users, gates, `LiveHub.Allow`, storage disks, `LynDb.Connect`) runs in one of two places:
+
+- **Under `lyncs serve`**: put it in a class `LynStartup` in your project's `src/` folder, with a `public static void Configure(LynApp app)`. `lyncs serve` compiles `src/**/*.cs` with your `.lyncs` files and calls `Configure` once, before the first request (it prints `Startup: Configure(app) ran`). To use another class, name it in `lyn.json`: `"bootstrap": "MyStartup"`. Hot reload keeps what it set up: restart `serve` after changing it. Studio and hot reload keep working.
+- **In your own host** (`Program.cs` with `LynApp.FromDir(...)` and `DevServer`, or [ASP.NET Core](aspnetcore.md)): write the same lines after creating the app, or call `app.RunStartup()` to run the `LynStartup` class.
+
+```csharp
+// src/LynStartup.cs: run by `lyncs serve` (tested in tests/Lyn.Cs.Tests/DocChallengeTests.cs)
+using System.Collections.Generic;
+using Lyn.Auth;
+using Lyn.Http;
+
+public static class LynStartup
+{
+    public static void Configure(LynApp app)
+    {
+        app.Use(LynApp.SessionMiddleware("lyn_session"));
+        app.Use(LynApp.BearerTokenMiddleware());
+        LynAuth.RegisterUsers(new[] {
+            new Dictionary<string, object?> {
+                ["id"] = 1, ["name"] = "Ada Lovelace", ["email"] = "ada@example.com",
+                ["password_hash"] = LynAuth.HashPassword("secret123"), ["role"] = "admin"
+            }
+        });
+    }
+}
+```
+
+Register session and Bearer token middleware on `LynApp` so every incoming request automatically populates `req.User`. In a `Program.cs` of your own:
 
 ```csharp
 using Lyn.Auth;

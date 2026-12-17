@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
@@ -79,6 +80,35 @@ public sealed class LynApp
     }
 
     public static LynApp FromDir(string dir) => new(LynConfig.Load(dir));
+
+    /// <summary>
+    /// Runs the project's startup class: the public static Configure(LynApp app) of the class lyn.json "bootstrap"
+    /// names (default LynStartup), in the project's src/**/*.cs. lyncs serve calls it once, before the first request,
+    /// so session middleware, LynAuth users and gates, LiveHub.Allow and storage disks are set up as they would be in
+    /// a Program.cs. Returns whether there was one. A "bootstrap" naming no such class is an error.
+    /// </summary>
+    public bool RunStartup()
+    {
+        string? named = string.IsNullOrWhiteSpace(Config.Bootstrap) ? null : Config.Bootstrap.Trim();
+        string cls = named is null ? "LynStartup"
+            : named.EndsWith(".cs", StringComparison.OrdinalIgnoreCase) ? Path.GetFileNameWithoutExtension(named) : named;
+        Type? type = Project.FindCompiledType(cls);
+        var configure = type?.GetMethod("Configure", System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static,
+            null, new[] { typeof(LynApp) }, null);
+        if (configure is null)
+        {
+            if (named is null) return false;
+            throw new InvalidOperationException(
+                $"lyn.json \"bootstrap\": \"{named}\" names no class {cls} with a public static void Configure(LynApp app) in src/");
+        }
+        try { configure.Invoke(null, new object?[] { this }); }
+        catch (System.Reflection.TargetInvocationException tie) when (tie.InnerException is not null)
+        {
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(tie.InnerException);
+            throw;
+        }
+        return true;
+    }
 
     public LynApp Admin(AdminPanel.Config? cfg = null)
     {
@@ -419,9 +449,9 @@ public sealed class LynApp
                 object? activeUser = EffectiveUser(req);
                 var denied = CheckPageAuth(pm.Route, req, activeUser);
                 if (denied is not null) return denied;
-                return (LynResponse)ServerRegistry.Wrap(PageMiddlewares(pm.Route), req, _ =>
+                return (LynResponse)ServerRegistry.Wrap(PageMiddlewares(pm.Route), req, r =>
                 {
-                    var rendered = Project.RenderPage(pm.Route, pm.Params, path, req.Query(), activeUser);
+                    var rendered = Project.RenderPage(pm.Route, pm.Params, path, req.Query(), activeUser, r ?? req);
                     if (rendered.RedirectUrl is not null)
                         return LynResponse.Redirect(SafeRedirectTarget(rendered.RedirectUrl, rendered.RedirectExternal, req), rendered.RedirectStatus);
                     return LynResponse.Html(rendered.Html, rendered.Status, rendered.Headers);
@@ -429,12 +459,21 @@ public sealed class LynApp
             }
         }
 
+        // A [Route] endpoint's path with a method it doesn't take: 405 and the methods it does, as JSON (as /_lyn/rpc)
+        var allowed = Project.EndpointMethodsAt(path);
+        if (allowed.Count > 0 && !allowed.Contains("*"))
+        {
+            if (allowed.Contains("GET")) allowed.Add("HEAD");
+            return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = $"Method {method} not allowed: {path} takes {string.Join(", ", allowed)}" }, 405,
+                new Dictionary<string, string> { ["Allow"] = string.Join(", ", allowed), ["Cache-Control"] = "no-store" });
+        }
+
         if (Project.NotFoundRoute is not null)
         {
             var rendered = Project.RenderPage(
                 Project.NotFoundRoute,
                 new Dictionary<string, string> { ["path"] = path },
-                path, req.Query(), EffectiveUser(req));
+                path, req.Query(), EffectiveUser(req), req);
             return LynResponse.Html(rendered.Html, 404, rendered.Headers);
         }
 
@@ -501,7 +540,7 @@ public sealed class LynApp
             catch (LynErrors.HttpError he)
             {
                 return LynResponse.Html($"<!doctype html><title>{he.Status}</title><h1>{he.Status} Too Many Requests</h1>", he.Status,
-                    new Dictionary<string, string> { ["Cache-Control"] = "no-store", ["Retry-After"] = ce.RateLimit.PerSeconds.ToString() });
+                    new Dictionary<string, string> { ["Cache-Control"] = "no-store", ["Retry-After"] = (he.RetryAfter ?? ce.RateLimit.PerSeconds).ToString(CultureInfo.InvariantCulture) });
             }
         }
         int status = ce.Auth is not null ? Project.ServerRegistry.AuthStatus(ce.Auth, activeUser) : 0;
@@ -551,11 +590,20 @@ public sealed class LynApp
 
     private LynResponse HandleRpc(LynRequest req, object? activeUser)
     {
-        var payload = req.JsonMap();
+        Dictionary<string, object?> payload;
+        try { payload = req.JsonMap(); }
+        catch (LynErrors.HttpError he)
+        {
+            // Not JSON, or nested too deep: said as such (not as a wrong envelope)
+            return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = he.Message }, he.Status);
+        }
         if (payload.Count == 0 || (!payload.ContainsKey("fn") && payload.GetValueOrDefault("batch") is not List<object?>))
         {
             return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = "Expected JSON {\"fn\": ..., \"args\": [...]}" }, 400);
         }
+        // args is a list when it is there ({"args": {...}} would call the function with nothing)
+        if (payload.TryGetValue("args", out var argsVal) && argsVal is not null and not List<object?>)
+            return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = "Expected JSON {\"fn\": ..., \"args\": [...]}: args must be a list" }, 400);
 
         if (payload.TryGetValue("batch", out var batchObj) && batchObj is List<object?> batch)
         {
@@ -571,8 +619,15 @@ public sealed class LynApp
                     continue;
                 }
                 string fn = call.TryGetValue("fn", out var fnv) ? fnv?.ToString() ?? "" : "";
-                var args = call.TryGetValue("args", out var av) && av is List<object?> al ? al : new List<object?>();
-                results.Add(ExecuteSingleRpc(fn, args, activeUser, req));
+                if (call.TryGetValue("args", out var rawArgs) && rawArgs is not null and not List<object?>)
+                {
+                    results.Add(new Dictionary<string, object?> { ["ok"] = false, ["error"] = "args must be a list", ["_status"] = 400 });
+                    continue;
+                }
+                var args = rawArgs as List<object?> ?? new List<object?>();
+                var one = ExecuteSingleRpc(fn, args, activeUser, req);
+                one.Remove("_retryAfter");
+                results.Add(one);
             }
             return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = true, ["results"] = results }, 200,
                 new Dictionary<string, string> { ["Cache-Control"] = "no-store" });
@@ -583,12 +638,15 @@ public sealed class LynApp
         var result = ExecuteSingleRpc(singleFn, singleArgs, activeUser, req);
         int status = result.TryGetValue("_status", out var st) && st is int si ? si : 200;
         result.Remove("_status");
-        return LynResponse.Json(result, status, new Dictionary<string, string> { ["Cache-Control"] = "no-store" });
+        var headers = new Dictionary<string, string> { ["Cache-Control"] = "no-store" };
+        // A [RateLimit] says when to come back, as on pages
+        if (result.Remove("_retryAfter", out var retry) && retry is int secs) headers["Retry-After"] = secs.ToString(CultureInfo.InvariantCulture);
+        return LynResponse.Json(result, status, headers);
     }
 
     private Dictionary<string, object?> ExecuteSingleRpc(string fn, List<object?> args, object? activeUser, LynRequest req)
     {
-        var ctx = new ComponentContext(new ContextStore(), Project.LiveHub, activeUser);
+        var ctx = new ComponentContext(new ContextStore(), Project.LiveHub, activeUser) { Request = req };
         long liveBefore = Project.LiveHub.Cursor;
         try
         {
@@ -606,7 +664,6 @@ public sealed class LynApp
                 ["ok"] = false,
                 ["error"] = ve.Message,
                 ["errors"] = ve.Errors,
-                ["data"] = new Dictionary<string, object?> { ["errors"] = ve.Errors },
                 ["_status"] = 422
             };
         }
@@ -619,6 +676,7 @@ public sealed class LynApp
                 ["_status"] = he.Status
             };
             if (he.Data is not null) err["data"] = he.Data;
+            if (he.RetryAfter is int ra) err["_retryAfter"] = ra;
             return err;
         }
         catch (Exception ex)
@@ -642,11 +700,26 @@ public sealed class LynApp
     {
         var merged = new Dictionary<string, object?>(StringComparer.Ordinal);
         foreach (var kv in req.Query()) merged[kv.Key] = kv.Value;
+        // A list parameter takes every value of a query key given more than once (?tag=a&tag=b)
+        foreach (var p in ep.FnParams)
+        {
+            string t = p.Type.Trim().TrimEnd('?');
+            if ((t.StartsWith("List<", StringComparison.Ordinal) || t.EndsWith("[]", StringComparison.Ordinal)) && req.QueryAll(p.Name) is { Count: > 0 } all)
+                merged[p.Name] = all.Cast<object?>().ToList();
+        }
         foreach (var kv in req.Form()) merged[kv.Key] = kv.Value;
-        foreach (var kv in req.JsonMap()) merged[kv.Key] = kv.Value;
+        Dictionary<string, object?> json;
+        try { json = req.JsonMap(); }
+        catch (LynErrors.HttpError he)
+        {
+            // A body that isn't JSON (or is nested too deep) is no empty one: the endpoint doesn't run
+            return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = he.Message }, he.Status,
+                new Dictionary<string, string> { ["Cache-Control"] = "no-store" });
+        }
+        foreach (var kv in json) merged[kv.Key] = kv.Value;
         foreach (var kv in routeParams) merged[kv.Key] = kv.Value;
 
-        var ctx = new ComponentContext(new ContextStore(), Project.LiveHub, activeUser);
+        var ctx = new ComponentContext(new ContextStore(), Project.LiveHub, activeUser) { Request = req };
         try
         {
             object? res = ComponentContext.WithContext(ctx, () =>

@@ -59,8 +59,10 @@ public LynNode Home() {
   - `var x = state(init);` — reactive component state (JSON-serializable scalars, lists, `Dict`).
   - `var theme = context("theme", "light");` — shared reactive state across islands.
   - `var items = live(listItems());` or `live("channel", listItems())` — realtime auto-refreshed state.
-  - `var req = call("/api/upload", dict("method", "POST", "lazy", true));` — external/upload call exposing `.data`, `.status`, `.error`, `.loading`, `.progress`, and `.run(...)`.
-- **No `async`/`await` in event handlers**: calling a lowercase server function from `onClick={...}` automatically compiles to `await __lyn.callServer(...)`. Never call `private` server functions from browser handlers (compile error).
+  - `var req = call("/api/upload", dict("method", "POST", "lazy", true));` — external/upload call exposing `.data`, `.status` (`"idle"`, `"loading"`, `"success"`, `"error"`; not the HTTP code), `.error`, `.loading`, `.progress`, and `.run(...)`.
+- **No `async`/`await` in event handlers**: calling a lowercase public server function (of any `.lyncs` file) from `onClick={...}` automatically compiles to `await __lyn.callServer(...)`. Never call `private` server functions from browser handlers (compile error).
+- **Browser code is a C# subset; the rest is a compile error with file:line** (never JS that fails when clicked): statements (`if`, `for`, `foreach`, `while`, `do`, `switch`, `try/catch/finally`, `throw`, local functions), typed locals, `(int)x` (truncates), tuple swaps, `$"{x:N2}"`/`F`/`D` formats, `.Add`/`.Remove`/`.ContainsKey`, `.Select`/`.Where`/`.Any`/`.Sum`. Not translated: other LINQ, `typeof`, `default`, `this`, object initializers, `goto`, `lock`. See docs/browser-stdlib.md.
+- **Nested data in JSX**: `(List<object?>)get(row, "tags")` or `List<Dict> cart = context("cart", new List<Dict>())` before `map(...)`; `cond ? <p/> : null`, never `cond && <p/>` (C# needs bools).
 - **Use C# interpolated strings `$"..."`** (NOT JS backtick template literals) inside `.lyncs` files — the compiler emits JS template literals automatically in browser code.
 - **Use `dict(k1, v1, ...)` / `list(a, b, ...)` / `new List<Dict> { ... }`** and `__pe.cs.*` helpers (`get`, `size`, `str`, `toInt`, `eq`, `ne`, `truthy`, `upper`, `lower`, `trim`, `contains`, `map`, `filter`, `sortBy`, `slice`, `concat`, `withKey`, `without`, `ceilDiv`, `range`, `formatNumber`, `zIndex`, `isAllowed`) in reactive expressions and handlers. Server-only classes (`new SqlConnection()`, `new FileStream()`) in browser handlers are compile-time errors.
 - **Security defaults enforced at compile & runtime**:
@@ -71,7 +73,8 @@ public LynNode Home() {
   - `app.Admin(...)` is **fail-closed in production** (`Config.Dev == false`) unless `guard`, `ability`, `authenticate`, or `LYN_ADMIN_PASSWORD` / `LYN_ADMIN_PASSWORD_HASH` is configured.
   - `Page.redirect(url)` stays on the site: local paths, the request's own host, or hosts in `lyn.json` `"redirect_hosts"`; any other host goes to `/`. Use `Page.redirectExternal(url)` (http/https) to leave on purpose, and `Page.RedirectLocal(next, fallback)` for `?next=` values.
   - Validation: with `int`/`integer`/`numeric`/`number`/`float`/`double` in a field's rules, `min`/`max` compare the number (else string length / count). Unknown rules or non-numeric `min`/`max` arguments throw `ArgumentException`.
-  - Limits: RPC and JSON bodies over 1 MiB (`max_json_bytes`) and more RPC arguments than parameters are rejected (413 / 400); `[RateLimit]` applies to pages too (429). Behind a proxy set `"trusted_proxies"` so `req.ClientIp` is the visitor; HSTS is opt-in (`"hsts": true`).
+  - Limits: RPC and JSON bodies over 1 MiB (`max_json_bytes`) and more RPC arguments than parameters are rejected (413 / 400); a body that isn't valid JSON, is nested deeper than 64 levels or isn't an object is a 400 with `{"ok": false, "error": ...}`; a missing/`null` argument of a non-nullable parameter (`string text`) is a 400; a wrong method on a `[Route]` path is a JSON 405 with `Allow`; `[RateLimit]` applies to pages too (429 with `Retry-After`). Components nest at most 256 levels deep (500 for that request). Behind a proxy set `"trusted_proxies"` so `req.ClientIp` is the visitor; HSTS is opt-in (`"hsts": true`).
+  - Startup code under `lyncs serve`: `src/LynStartup.cs` with `public static void Configure(LynApp app)` (session middleware, `LynAuth.RegisterUsers`, `LiveHub.Allow`, disks), or the class `"bootstrap"` names in lyn.json. A `LynRequest req` parameter works on pages, server functions and endpoints; `req.QueryAll("tag")` reads repeated query keys.
   - Production (`LYN_ENV`/`APP_ENV`/`ASPNETCORE_ENVIRONMENT`/`DOTNET_ENVIRONMENT=production`) forces `Dev` and `Studio` off for every config and requires a `LYN_APP_SECRET` of at least 32 bytes.
   - `LynDb.Transaction(...)` is a real transaction on both the sqlite3 CLI and ADO.NET drivers (nested = savepoints); live table notifications are sent after COMMIT. Tests: call `Lyn.Testing.LynReset.All()` between differently configured tests.
 - **Attributes** (C# syntax):
@@ -127,4 +130,4 @@ public LynNode Home() {
 - [ASP.NET Core & Razor Integration](docs/aspnetcore.md)
 - [Lyn Studio, LSP 3.17 & Testing](docs/studio-lsp-testing.md)
 - [Editor Setup](docs/editors.md)
-- [Limits](docs/limits.md) (includes "Upgrading to v0.1.0" notes)
+- [Limits](docs/limits.md) (includes "Upgrading to v0.1.0" notes and the 2026-12-17 docs challenge upgrade notes)

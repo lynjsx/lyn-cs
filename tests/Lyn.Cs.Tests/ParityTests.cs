@@ -46,6 +46,8 @@ public static class ParityTests
         """list(formatNumber(-2.5, 0), formatNumber(0.375, 2), formatNumber(2.675, 2), formatNumber(-0.4, 0), formatNumber(1e21, 0), formatNumber("x"))""",
         // Strings: str() as Convert.ToString(v, InvariantCulture)
         """list(str(null), str("x"), str(42), str(1.5), str(true), str(false))""",
+        // A list or dict is its JSON (DC-16)
+        """list(str(list(1, 2, 3)), str(dict("a", 1, "b", list("x", null))), str(list()), str(dict()))""",
         """list(str(0.1 + 0.2), str(1.5e-7), str(0.0001), str(0.00001234), str(1e21), str(123456.789))""",
         """($"n={1.5} b={true} z={null} i={2}")""",
         """list(upper("abc"), lower("ABC"), trim("  x  "), substring("abcdef", 2, 3), substring("abc", 5), replace("banana", "a", "o"))""",
@@ -111,6 +113,30 @@ public static class ParityTests
         """var ids = list("10", "2"); var m = dict("b", 1); m[str(ids[0])] = 2; m[str(ids[1])] = 3; return m;""",
         """var xs = list(1, 2); xs[0] = "z"; return xs;""",
         """var m = dict("b", dict("x", 1)); var inner = (Dict)m["b"]!; inner["7"] = 2; return m;""",
+        // Statements the browser compiler translates (DC-02, DC-03, DC-04 and the subset in docs/browser-stdlib.md)
+        """var t = 0; for (int i = 0; i < 5; i++) { t += i; } return t;""",
+        """int t = 0; int i = 0; while (i < 4) { int sq = i * i; t += sq; i++; } return t;""",
+        """var r = ""; for (int i = 0, j = 10; i < 3; i++, j--) { r += i + ":" + j + ","; } return r;""",
+        """var n = 0; do { n++; } while (n < 3); return n;""",
+        """var s = "x"; var p = 2; var e = 3; var el = 4; var @default = 5; return s + p + e + el + @default;""",
+        """var acc = new List<int>(); foreach (var x in listOf(3, 1, 2, 9)) { if (x == 1) continue; if (x == 9) break; acc.Add(x * 2); } return acc;""",
+        """var m = dict("b", 1, "a", 2); var r = new List<object?>(); foreach (var (k, v) in m) { r.Add(k); r.Add(v); } return r;""",
+        """var m = dict("b", 1); foreach (var kv in m) { return list(kv.Key, kv.Value); } return null;""",
+        """var r = new List<string>(); foreach (var k in list(1, 2, 3, 7)) { switch (k) { case 1: r.Add("one"); break; case 2: case 3: r.Add("two-three"); break; default: r.Add("other"); break; } } return r;""",
+        """try { throw new ArgumentException("bad"); } catch (InvalidOperationException) { return "ioe"; } catch (ArgumentException ex) { return "arg:" + ex.Message; }""",
+        """var log = new List<string>(); try { log.Add("a"); throw new FormatException("f"); } catch (Exception ex) when (ex.Message == "f") { log.Add("caught"); } finally { log.Add("fin"); } return log;""",
+        """var a = 1; var b = 2; (a, b) = (b, a); return list(a, b);""",
+        """var (x, y) = (3, "q"); return list(x, y);""",
+        """int a, b; a = b = 5; return a + b;""",
+        """double d = 7.9; int i = (int)d; int j = (int)-2.7; long k = (long)(d * 2); return list(i, j, k, (double)i / 2);""",
+        """int Sq(int x) => x * x; int Twice(int x) { return x * 2; } return Sq(4) + Twice(3);""",
+        """var x = 1234.567; return list($"{x:N2}", $"{x:F1}", $"{7:D3}", $"{-7:D3}", x.ToString("N0"), $"{2.5:F0}", $"{0.125:F2}", $"{-0.4:F0}");""",
+        """var xs = new List<int> { 3, 1, 2 }; xs.Remove(1); return list(xs.Count, xs.Contains(2), xs.IndexOf(2), xs.Sum(), xs.Max(), xs.Any(v => v > 2));""",
+        """var m = new Dictionary<string, int> { ["a"] = 1, ["b"] = 2 }; m.Remove("a"); return list(m.ContainsKey("a"), m.ContainsKey("b"), m.Count);""",
+        """var m = new Dictionary<string, object?> { { "k", 1 } }; m.Add("j", 2); return m;""",
+        """int? n = null; n ??= 4; n += 1; var s = "abc"; return list(n, s.Substring(1), s.Contains("b"), "a,b".Split(","), string.Join("-", list(1, 2)), string.IsNullOrEmpty(""));""",
+        """return list(Math.Round(2.5), Math.Round(3.5), Math.Round(-2.5), Math.Round(2.345, 2), Math.Clamp(15, 0, 10), Math.Max(2, 3));""",
+        """return "\uD83D\uDE00".Length;""",
     };
 
     /// <summary>
@@ -138,6 +164,10 @@ public static class ParityTests
         ("""return find(listOf(1, 2, 3), x => x > 5);""", "null", false),
         // ToUpperInvariant keeps ß; JS's toUpperCase writes SS
         ("""return upper("ß");""", "str:\"SS\"", false),
+        // ToLowerInvariant keeps İ; JS's toLowerCase writes i and a combining dot
+        ("""return lower("İ");""", "str:\"i\\u0307\"", false),
+        // round(-0.4) is -0 on both sides; JS writes it as "0" (as str(-0.0))
+        ("""return str(round(-0.4));""", "str:\"0\"", false),
     };
 
     /// <summary>Values only the server makes (state, RPC results): checked as JSON read in the browser.</summary>

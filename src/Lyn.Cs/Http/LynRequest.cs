@@ -101,6 +101,25 @@ public sealed class LynRequest
 
     public string? Query(string name) => Query().TryGetValue(name, out string? v) ? v : null;
 
+    /// <summary>
+    /// Every value of a query key, in order: ?tag=a&amp;tag=b gives ["a", "b"] (Query() keeps the last one). Empty
+    /// when the key isn't there.
+    /// </summary>
+    public List<string> QueryAll(string name)
+    {
+        var values = new List<string>();
+        if (string.IsNullOrEmpty(QueryString)) return values;
+        foreach (string pair in QueryString.Split('&', StringSplitOptions.RemoveEmptyEntries))
+        {
+            int eq = pair.IndexOf('=');
+            string key = DecodeQueryPart(eq < 0 ? pair : pair[..eq]);
+            if (key == name || key == name + "[]") values.Add(eq < 0 ? "" : DecodeQueryPart(pair[(eq + 1)..]));
+        }
+        return values;
+    }
+
+    private static string DecodeQueryPart(string s) => Uri.UnescapeDataString(s.Replace('+', ' '));
+
     public Dictionary<string, string> Cookies()
     {
         if (_cookies is not null) return _cookies;
@@ -122,23 +141,43 @@ public sealed class LynRequest
 
     public string? Cookie(string name) => Cookies().TryGetValue(name, out string? v) ? v : null;
 
+    /// <summary>The deepest JSON body (objects and arrays inside each other) a request may send.</summary>
+    public const int MaxJsonDepth = 64;
+
+    /// <summary>
+    /// The JSON body as a map. An empty body, or a form or multipart body, is an empty map. A body that is sent as
+    /// JSON (a JSON content type, or text starting with { or [) and isn't valid JSON, is nested deeper than
+    /// MaxJsonDepth, holds a number out of range or isn't an object throws HttpError 400, which answers the request
+    /// with that status.
+    /// </summary>
     public Dictionary<string, object?> JsonMap()
     {
         if (_jsonMap is not null) return _jsonMap;
-        string body = RawBody().Trim();
-        if (body.Length == 0 || !body.StartsWith('{'))
+        string body = RawBody().TrimStart('\uFEFF').Trim();
+        string ct = Header("content-type") ?? "";
+        bool jsonType = ct.Contains("json", StringComparison.OrdinalIgnoreCase);
+        bool formType = ct.Contains("application/x-www-form-urlencoded", StringComparison.OrdinalIgnoreCase)
+            || ct.Contains("multipart/form-data", StringComparison.OrdinalIgnoreCase);
+        if (body.Length == 0 || formType || (!jsonType && !body.StartsWith('{') && !body.StartsWith('[')))
         {
             _jsonMap = new Dictionary<string, object?>(StringComparer.Ordinal);
             return _jsonMap;
         }
-        try { _jsonMap = LynJson.ParseObject(body); }
-        catch { _jsonMap = new Dictionary<string, object?>(StringComparer.Ordinal); }
-        // 1e999 parses as Infinity, which passes most checks of an amount
-        if (!AllFinite(_jsonMap))
+        object? parsed;
+        try { parsed = LynJson.Parse(body); }
+        catch (System.Text.Json.JsonException ex)
         {
-            _jsonMap = null;
-            throw new LynErrors.HttpError("Number out of range in the JSON body", 400);
+            if (ex.Message.Contains("maximum configured depth", StringComparison.OrdinalIgnoreCase))
+                throw new LynErrors.HttpError($"JSON body nested deeper than {MaxJsonDepth} levels", 400);
+            throw new LynErrors.HttpError(
+                $"Invalid JSON body (line {(ex.LineNumber ?? 0) + 1}, byte {(ex.BytePositionInLine ?? 0) + 1})", 400);
         }
+        if (parsed is not Dictionary<string, object?> map)
+            throw new LynErrors.HttpError("JSON body must be an object", 400);
+        // 1e999 parses as Infinity, which passes most checks of an amount
+        if (!AllFinite(map))
+            throw new LynErrors.HttpError("Number out of range in the JSON body", 400);
+        _jsonMap = map;
         return _jsonMap;
     }
 

@@ -18,28 +18,62 @@ Instead of shipping a giant 100 KB JavaScript runtime to mimic .NET, Lyn keeps e
 
 ## 1. C# Syntax Supported in Browser Code
 
-Every syntax feature below compiles cleanly in both Roslyn (server SSR) and `CSharpToJs` (browser JS):
+Every syntax feature below compiles in both Roslyn (server SSR) and `CSharpToJs` (browser JS). **Anything else is a compile error** with the `.lyncs` file and line, reported by `lyncs check`, `lyncs compile`, `lyncs serve` and the language server: the compiler never emits code it could not translate.
 
 | C# Syntax in `.lyncs` | Compiled Browser JavaScript | Notes |
 | --- | --- | --- |
 | `$"Hello {name}!"` | `` `Hello ${__pe.cs.str(s.name)}!` `` | Always use `$"..."` (never JS backticks); `{{` and `}}` escape literal braces. Values are written as C# writes them (`null` is `""`, `true` is `True`) |
+| `$"{x:N2}"`, `$"{x:F1}"`, `$"{n:D3}"`, `x.ToString("N0")` | `__pe.cs.formatNumber`, `formatFixed`, `formatInt` | The `N`, `F` and `D` formats, as .NET writes them (`N` groups with `,`; `N` and `F` take a half to the even digit: `$"{2.5:F0}"` is `"2"`). Other formats and alignment (`{x,8}`) are compile errors |
 | `@"literal text"` | `"literal text"` | Verbatim string literals |
-| `x => x * 2`, `(a, b) => { ... }` | `(x) => (x * 2)`, `(a, b) => { ... }` | Expression and block lambdas; C# parameter type annotations are stripped cleanly |
-| `a ?? b` and `a?.b` | `a ?? b` and `a?.b` | Native ES2020 null-coalescing and optional chaining |
-| `x is null` / `x is not null` | `x === null` / `x !== null` | Clean null pattern checks |
+| `x => x * 2`, `(a, b) => { ... }` | `(x) => (x * 2)`, `(a, b) => { ... }` | Expression and block lambdas; C# parameter type annotations are stripped |
+| `a ?? b`, `a ??= b`, `a?.b` | `a ?? b`, `a ??= b`, `a?.b` | Null-coalescing and optional chaining |
+| `x is null` / `x is not null` | `x == null` / `x != null` | Other `is` patterns (`x is int n`, `x is > 5`) are compile errors |
 | `==` / `!=` | `===` / `!==` | Strict equality in JS (use `eq(a, b)` for JSON int/string tolerant equality) |
 | `dict("a", 1, "b", 2)` | `({"a": 1, "b": 2})`, or `__pe.cs.dict(...)` | Also `mapOf(...)` and `stringMap(...)`. Keys stay in the order given: computed keys, keys a JS object would reorder (`dict("b", 1, "10", 2)`) and `"__proto__"` go through `__pe.cs.dict` |
-| `list(1, 2, 3)` | `[1, 2, 3]` | Also `listOf(...)` |
-| `new List<T>()` / `new HashSet<T>()` | `[]` / `Array.from(new Set(...))` | Also supports copying from an existing collection |
-| `new Dictionary<K,V>()` / `new Dict()` | `({})` | Plain JS object map; `new Dict(other)` is `__pe.cs.copyMap(other)`, a copy in `other`'s key order |
+| `list(1, 2, 3)`, `[1, 2, ..xs]` | `[1, 2, 3]`, `[1, 2, ...xs]` | Also `listOf(...)` |
+| `new List<T>()`, `new List<int> { 1, 2 }`, `new HashSet<T>()` | `[]`, `[1, 2]`, `Array.from(new Set(...))` | Also copying from an existing collection |
+| `new Dictionary<K,V>()`, `new Dict { ["a"] = 1 }`, `new Dict { { "a", 1 } }` | `({})`, a map in that order | `new Dict(other)` is `__pe.cs.copyMap(other)`, a copy in `other`'s key order |
 | `m[key] = value` | `__pe.cs.put(m, key, value)` | A new key goes last, as in a `Dictionary` (see [Map key order](limits.md#map-key-order)) |
-| `new Exception("msg")` | `new Error(__pe.cs.str("msg"))` | Works for any `*Exception` or `*Error` class name |
-| `(int)x`, `(string)val`, `val!` | `x`, `val`, `val` | C# casts and null-forgiving `!` operators are stripped cleanly |
-| `49.99m`, `100L`, `1.5f`, `2.0d` | `49.99`, `100`, `1.5`, `2.0` | C# numeric literal suffixes stripped cleanly |
-| `Math.Max`, `Min`, `Floor`, `Ceiling`, `Round`, `Abs`, `Pow`, `Sqrt`, `Truncate` | `Math.max`, `min`, `floor`, `ceil`, `round`, `abs`, `pow`, `sqrt`, `trunc` | Direct JS `Math` calls |
-| `.Count`, `.Length`, `.ToUpper()`, `.ToLower()`, `.Trim()`, `.Contains(x)`, `.StartsWith(x)`, `.EndsWith(x)`, `.Replace(a, b)`, `.Equals(x)`, `.ToString()`, `ex.Message` | Mapped to `__pe.cs.*` helpers | Familiar C# member methods work smoothly in browser code |
-| `if / else if / else`, `try / catch (Exception ex)` | JS `if` (via `truthy`) and `try / catch (ex)` | Full control flow inside event handlers |
+| `throw new FormatException("msg")` | `throw __pe.cs.error("FormatException", "msg")` | Any `*Exception` or `*Error` class name; the name goes with it, so `catch (FormatException)` can tell |
+| `(int)x`, `(long)x` | `Math.trunc(x)` | Toward zero, as C# (`(int)-2.7` is `-2`) |
+| `(double)x`, `(string)val`, `(Dict)v`, `val!` | `x`, `val`, `v`, `val` | Other casts and the null-forgiving `!` are no-ops in the browser |
+| `49.99m`, `100L`, `1.5f`, `0xFF`, `0b101`, `1_000` | `49.99`, `100`, `1.5`, `0xFF`, `0b101`, `1000` | Numeric literal suffixes and digit separators |
+| `Math.Max`, `Min`, `Floor`, `Ceiling`, `Abs`, `Pow`, `Sqrt`, `Truncate`, `Clamp`, `Math.PI` | `Math.max`, `min`, `floor`, `ceil`, `abs`, `pow`, `sqrt`, `trunc`, ... | `Math.Round(v)` and `Math.Round(v, d)` are `__pe.cs.roundEven` (a half to the even digit, as .NET). Other `Math.*` members are compile errors |
+| `string.IsNullOrEmpty`, `string.IsNullOrWhiteSpace`, `string.Join`, `string.Concat`, `string.Empty`, `int.MaxValue` | `__pe.cs.*` | |
+| `.Count`, `.Length`, `.Keys`, `.Values`, `.ToUpper()`, `.ToLower()`, `.Trim()`, `.Contains(x)`, `.StartsWith(x)`, `.EndsWith(x)`, `.Replace(a, b)`, `.Substring(i, n)`, `.Split(sep)`, `.IndexOf(x)`, `.Equals(x)`, `.ToString()`, `ex.Message` | `__pe.cs.*` helpers | On any value, a literal included (`"😀".Length` is `2`, UTF-16 units as in C#) |
+| `.Add(x)`, `.Add(k, v)`, `.Remove(x)`, `.Clear()`, `.ContainsKey(k)`, `.ToList()`, `.ToArray()` | `__pe.cs.add`, `put`, `remove`, `clear`, `hasKey`, `toList` | Mutate a local collection; assign a new one to state (see below) |
+| `.Select(f)`, `.Where(f)`, `.Any(f)`, `.All(f)`, `.Count(f)`, `.Sum()`, `.Min()`, `.Max()` | `map`, `filter`, `any`, `all`, `count`, `sum`, `min`, `max` | Other LINQ methods (`OrderBy`, `First`, `GroupBy`, ...) are compile errors: use the helpers below |
+| Statements: `if / else if / else`, `while`, `do ... while`, `for (int i = 0, j = 9; ...; i++, j--)`, `foreach (var x in xs)`, `foreach (var (k, v) in m)`, `switch` with constant `case` labels, `break`, `continue`, `return`, `throw` | The same JavaScript statements | `foreach` over a map gives entries with `.Key` and `.Value`; over a string its `char`s |
+| Typed locals: `int t = 0;`, `List<Dict> rows = ...;`, `int a, b;`, `var (x, y) = (1, 2);` | `let t = 0;`, ... | Any type; several declarators; deconstruction |
+| `(a, b) = (b, a);`, `a = b = 5;` | A swap through a temporary; chained assignment | |
+| `try { } catch (FormatException ex) when (...) { } catch (Exception) { } finally { }` | One `catch` that checks each clause in order | A clause takes its type or one derived from it (see below); an error no clause takes is rethrown |
+| Local functions: `int Sq(int x) => x * x;` | `function Sq(x) { return (x * x); }` | |
+| A public server function of any `.lyncs` file: `msg = sharedHello("x");` | `(await __lyn.callServer("sharedHello", ["x"]))` | In handlers. In a reactive expression the value comes from the server render. A private or `[Route]` function is a compile error |
 | Browser constructors (`new FormData()`, `new URL(...)`, `new URLSearchParams(...)`, `new Date()`, `new RegExp(...)`, `new Blob(...)`, `new File(...)`, `new AbortController()`, `new CustomEvent(...)`, `new WebSocket(...)`, `new EventSource(...)`, etc.) | Direct JS `new ...(...)` | Safe allowlist of standard Web APIs |
+
+Not translated, so compile errors: `goto`, `lock`, `using`, `yield`, `unsafe`/`fixed`, `checked`, `typeof`, `nameof`, `default`, `this`, the `as` operator, `switch` and `with` expressions, `throw` expressions, anonymous types and object initializers (`new { A = 1 }`, `new Foo { X = 1 }`), arrays (`new int[3]`), generic method calls (`Foo<int>(x)`), LINQ query syntax, and a name that is neither a local, a parameter, state, a helper, a server function nor a browser global.
+
+**Names.** A local or parameter named like a JavaScript reserved word or one of the generated code's own names (`s`, `p`, `e`, `el`, `new`, `default`, `function`, `arguments`, ...) is renamed in the JavaScript (`_l_s1`), so `var s = "x";` works in a handler.
+
+**Exceptions in `catch`.** A clause takes its own type and the ones derived from it (`catch (ArgumentException)` takes `ArgumentNullException`; `catch (Exception)` takes everything). A failed server call is an `HttpError` (a `422` is a `ValidationError`, read with `fieldErrors(ex)`), and a JavaScript `TypeError` (calling a member of `null`) is a `NullReferenceException`.
+
+```csharp
+// Statements in a handler (each form is run on both sides by tests/Lyn.Cs.Tests/ParityTests.cs)
+public LynNode Totals() {
+    int total = state(0);
+    string label = state("");
+    return (
+        <button onClick={() => {
+            int t = 0;
+            for (int i = 0; i < 4; i++) { t += i; }
+            foreach (var (k, v) in dict("a", 1, "b", 2)) { t += (int)v; }
+            try { label = $"{t / 3.0:F2}"; }
+            catch (Exception ex) { label = ex.Message; }
+            total = t;
+        }}>{total} {label}</button>
+    );
+}
+```
 
 > **Compile-Time Security Guard:**
 > Instantiating a server-only .NET class like `new FileStream(...)` or `new SqlConnection(...)` inside a browser event handler throws a **compile error** during `lyncs check`:
@@ -56,7 +90,7 @@ Every helper below exists on `LynBase` (server C#) AND in `runtime/cs.js` (brows
 | Helper | Signature | Behavior |
 | --- | --- | --- |
 | `truthy(v)` | `bool` | `false` for `false`, `null`, `undefined`, `""`, `0`, `NaN`; `true` for everything else |
-| `str(v)` | `string` | `""` for `null`/`undefined`, `True`/`False` for booleans, numbers as .NET writes them (`1.5E-07`); otherwise string representation |
+| `str(v)` | `string` | `""` for `null`/`undefined`, `True`/`False` for booleans, numbers as .NET writes them (`1.5E-07`), a list or dict as its JSON (`str(list(1, 2))` is `"[1,2]"`); otherwise string representation |
 | `num(v)` | `double` | Converts to number: `true` is `1`, a decimal string (`" 5 "`, `"1e3"`) its value, anything else (`"0x10"`, `"abc"`, `NaN`) `0` |
 | `toInt(v)` | `int` | Truncated integer conversion, clamped to the `int` range as .NET does |
 | `toDouble(v)` | `double` | Alias for `num(v)` |
@@ -109,7 +143,7 @@ Every helper below exists on `LynBase` (server C#) AND in `runtime/cs.js` (brows
 | `chunk(list, size)` | `List<List<T>>` | Splits list into sub-lists of at most `size` elements |
 | `min(...)` / `max(...)` | `double` | Minimum / maximum across numeric arguments, or the items of one list argument (`0` for none) |
 | `sum(list, fn?)` | `double` | Sums numeric values or `fn(item)` projections |
-| `abs(v)` / `round(v, digits = 0)` / `floor(v)` / `ceil(v)` | number | Standard math operations; `round` is `Math.Round(v, digits, MidpointRounding.AwayFromZero)` (`round(-2.5)` is `-3`, `round(2.675, 2)` is `2.67`: `2.675` is stored as `2.67499...`) |
+| `abs(v)` / `round(v, digits = 0)` / `floor(v)` / `ceil(v)` | number | Standard math operations; `round` is `Math.Round(v, digits, MidpointRounding.AwayFromZero)` (`round(-2.5)` is `-3`, `round(2.675, 2)` is `2.67`: `2.675` is stored as `2.67499...`). `Math.Round(v)` itself goes to the even digit (`Math.Round(2.5)` is `2`) on both sides |
 | `formatNumber(v, decimals = 2)` | `string` | `v.ToString("N" + decimals)`: US-grouped (`formatNumber(1234.5, 2)` -> `"1,234.50"`), an exact half to the even digit (`formatNumber(2.5, 0)` -> `"2"`) |
 
 ### Validation, Z-Index & Permissions
@@ -158,8 +192,8 @@ On the server, `row["missing"]` throws `KeyNotFoundException` if a key does not 
 **Why use `eq(get(row, "id"), selectedId)` instead of `==`?**
 HTML `<input>` values and `data-*` attributes are always strings (`"42"`), while database IDs are integers (`42`). In JS, `42 === "42"` is `false`, whereas `eq(42, "42")` is `true` on both server and browser.
 
-**Using LINQ `.Select()` / `.Where()` inside reactive browser JSX**
-Server functions can use full C# LINQ (`.Select`, `.Where`, `.GroupBy`, `.ToDictionary`). Inside browser-compiled reactive expressions and handlers, use `map(items, ...)`, `filter(items, ...)`, `find(...)`, `any(...)`, `all(...)`, `count(...)`, `sum(...)`, and `sortBy(...)` so the exact same code runs identically in C# and ES2020 JS.
+**Using LINQ inside reactive browser JSX**
+Server functions can use full C# LINQ (`.GroupBy`, `.ToDictionary`, `.OrderBy`). Inside browser-compiled reactive expressions and handlers, `.Select`, `.Where`, `.Any`, `.All`, `.Count`, `.Sum`, `.Min` and `.Max` are mapped to helpers; for the rest use `map(items, ...)`, `filter(items, ...)`, `find(...)`, `sortBy(...)`, `slice(...)` and `unique(...)`. Other LINQ methods are compile errors.
 
 **Accidentally mutating state with `.Add()` or `dict["k"] = v`**
 In browser handlers, always create a new collection with `concat`, `filter`, `without`, or `withKey` and assign it back to the state variable (`rows = concat(rows, newRow);`).

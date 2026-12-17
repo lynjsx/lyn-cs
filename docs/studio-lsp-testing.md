@@ -31,7 +31,7 @@ Whenever `Config.Dev == true` and `Config.Studio == true` (the default with `./b
 
 ### `.lyncs`-Line-Mapped Dev Error Page (`DevErrorPage`)
 
-Because Lyn compiles `.lyncs` files into C# with embedded PDB debug symbols and registers exact line maps in `LynSourceMap`, both Roslyn compile errors and runtime exceptions automatically map back to the original `.lyncs` filename, line number, column, and highlighted source code snippet — never leaving you guessing inside generated C#.
+Because Lyn compiles `.lyncs` files into C# with embedded PDB debug symbols and registers exact line maps in `LynSourceMap`, both Roslyn compile errors and runtime exceptions automatically map back to the original `.lyncs` filename, line number, column, and highlighted source code snippet — never leaving you guessing inside generated C#. Inside JSX, an error names the line of the element or `{expression}` it is in; its column counts from the start of that element's generated code, so trust the line first. An exception's stack shows the `.lyncs` line of each of your frames (a page, a component, a server function), and the `ref` line in the log names the first of them.
 
 ---
 
