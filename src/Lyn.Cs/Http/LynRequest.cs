@@ -47,6 +47,13 @@ public sealed class LynRequest
     /// <summary>Most multipart parts (fields + files) one request may carry (413 beyond it).</summary>
     public const int MaxMultipartParts = 1000;
 
+    /// <summary>Most fields an application/x-www-form-urlencoded body may carry (413 beyond it).</summary>
+    public const int MaxFormFields = 10_000;
+
+    // RFC 2046: a boundary is at most 70 characters. A longer one only makes the search expensive.
+    private const int MaxBoundaryLength = 70;
+    private const int MaxPartHeaderBytes = 16 * 1024;
+
     public LynRequest(
         string method,
         string path,
@@ -104,8 +111,10 @@ public sealed class LynRequest
             foreach (string part in hdr.Split(';'))
             {
                 int eq = part.IndexOf('=');
+                // The first of two cookies with one name wins: browsers send the more specific one first, so a
+                // cookie planted later in the header (another path, a sibling subdomain) can't replace it
                 if (eq > 0)
-                    _cookies[part[..eq].Trim()] = part[(eq + 1)..].Trim();
+                    _cookies.TryAdd(part[..eq].Trim(), part[(eq + 1)..].Trim());
             }
         }
         return _cookies;
@@ -124,8 +133,22 @@ public sealed class LynRequest
         }
         try { _jsonMap = LynJson.ParseObject(body); }
         catch { _jsonMap = new Dictionary<string, object?>(StringComparer.Ordinal); }
+        // 1e999 parses as Infinity, which passes most checks of an amount
+        if (!AllFinite(_jsonMap))
+        {
+            _jsonMap = null;
+            throw new LynErrors.HttpError("Number out of range in the JSON body", 400);
+        }
         return _jsonMap;
     }
+
+    private static bool AllFinite(object? v) => v switch
+    {
+        double d => double.IsFinite(d),
+        Dictionary<string, object?> m => m.Values.All(AllFinite),
+        List<object?> l => l.TrueForAll(AllFinite),
+        _ => true
+    };
 
     public Dictionary<string, string> Form()
     {
@@ -154,6 +177,8 @@ public sealed class LynRequest
         string ct = Header("content-type") ?? "";
         if (ct.Contains("application/x-www-form-urlencoded", StringComparison.OrdinalIgnoreCase))
         {
+            if (RawBytes.AsSpan().Count((byte)'&') >= MaxFormFields)
+                throw new LynErrors.HttpError($"Too many form fields (max {MaxFormFields})", 413);
             _formFields = ParseUrlEncoded(RawBody());
             return;
         }
@@ -161,6 +186,8 @@ public sealed class LynRequest
         if (ct.Contains("multipart/form-data", StringComparison.OrdinalIgnoreCase))
         {
             string? boundary = ExtractBoundary(ct);
+            if (boundary is { Length: > MaxBoundaryLength })
+                throw new LynErrors.HttpError("Invalid multipart boundary", 400);
             if (!string.IsNullOrEmpty(boundary))
                 ParseMultipart(RawBytes, boundary, _formFields, _files);
         }
@@ -225,8 +252,11 @@ public sealed class LynRequest
             if (partEnd >= 2 && body[partEnd - 2] == 13 && body[partEnd - 1] == 10) partEnd -= 2;
             else if (partEnd >= 1 && body[partEnd - 1] == 10) partEnd -= 1;
 
-            int hdrEnd = IndexOfBytes(body, crlfCrlf, pos);
-            if (hdrEnd >= 0 && hdrEnd < partEnd)
+            // Look for the end of the headers inside this part only: searching on to the end of the body for every
+            // part without one is quadratic
+            int hdrRel = body.AsSpan(pos, Math.Max(0, Math.Min(partEnd - pos, MaxPartHeaderBytes))).IndexOf(crlfCrlf);
+            int hdrEnd = hdrRel < 0 ? -1 : pos + hdrRel;
+            if (hdrEnd >= 0)
             {
                 string hdrText = Encoding.UTF8.GetString(body, pos, hdrEnd - pos);
                 int dataStart = hdrEnd + 4;
@@ -281,16 +311,8 @@ public sealed class LynRequest
 
     private static int IndexOfBytes(byte[] haystack, byte[] needle, int start)
     {
-        int limit = haystack.Length - needle.Length;
-        for (int i = start; i <= limit; i++)
-        {
-            bool ok = true;
-            for (int j = 0; j < needle.Length; j++)
-            {
-                if (haystack[i + j] != needle[j]) { ok = false; break; }
-            }
-            if (ok) return i;
-        }
-        return -1;
+        if (start >= haystack.Length) return -1;
+        int at = haystack.AsSpan(start).IndexOf(needle);
+        return at < 0 ? -1 : start + at;
     }
 }

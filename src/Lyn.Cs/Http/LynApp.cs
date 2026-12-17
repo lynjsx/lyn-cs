@@ -39,8 +39,8 @@ public sealed class LynApp
         [".pdf"] = "application/pdf"
     };
 
-    private static readonly Regex AssetRe = new(@"^/_lyn/assets/([A-Za-z0-9_-]+)\.js$", RegexOptions.Compiled);
-    private static readonly Regex LoopbackV4Re = new(@"^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$", RegexOptions.Compiled);
+    private static readonly Regex AssetRe = new(@"^/_lyn/assets/([A-Za-z0-9_-]+)\.js\z", RegexOptions.Compiled);
+    private static readonly Regex LoopbackV4Re = new(@"^127\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\z", RegexOptions.Compiled);
     private static readonly string[] ProxyHeaders = { "forwarded", "x-forwarded-for", "x-forwarded-host", "x-real-ip" };
 
     public LynConfig Config { get; }
@@ -50,6 +50,7 @@ public sealed class LynApp
     public AdminPanel? AdminPanel { get; private set; }
 
     private readonly List<LynMiddleware> _middlewares = new();
+    private int _liveStreams;
 
     public LynApp(LynConfig config) : this(config, new LynProject(config).Load()) { }
 
@@ -148,7 +149,33 @@ public sealed class LynApp
         };
     }
 
+    /// <summary>
+    /// Answers one request. Runs in its own execution context: who a request signed in (LynAuth.Login / Attempt) or
+    /// what it granted (Permissions.Grant) doesn't reach the next request handled by the same caller.
+    /// </summary>
     public LynResponse Handle(LynRequest req)
+    {
+        var flow = ExecutionContext.Capture();
+        if (flow is null) return HandleCore(req);
+        LynResponse res = null!;
+        ExecutionContext.Run(flow, _ =>
+        {
+            res = HandleCore(req);
+            if (res.StreamHandler is { } handler && ExecutionContext.Capture() is { } inner)
+            {
+                // The body is written after Handle returned: still as the user of this request
+                res.StreamHandler = (stream, ct) =>
+                {
+                    Task task = Task.CompletedTask;
+                    ExecutionContext.Run(inner, _ => task = handler(stream, ct), null);
+                    return task;
+                };
+            }
+        }, null);
+        return res;
+    }
+
+    private LynResponse HandleCore(LynRequest req)
     {
         var sw = Stopwatch.StartNew();
         if (Config.Dev) Project.ReloadIfChanged();
@@ -195,7 +222,7 @@ public sealed class LynApp
             && !req.Path.StartsWith("/_lyn/assets", StringComparison.Ordinal)
             && req.Path != "/_lyn/hmr")
         {
-            Profiler.RecordRequest(req, res, sw.Elapsed.TotalMilliseconds);
+            if (Config.StudioEnabled()) Profiler.RecordRequest(req, res, sw.Elapsed.TotalMilliseconds);
         }
         return res;
     }
@@ -209,6 +236,9 @@ public sealed class LynApp
         res ??= LynResponse.Text("", 204);
         res.HeaderIfAbsent("X-Content-Type-Options", "nosniff");
         res.HeaderIfAbsent("X-Frame-Options", "SAMEORIGIN");
+        // Pages and endpoints depend on who asks (permissions, per-user data): a shared cache or CDN must not keep
+        // them. Static files, assets and anything that sets its own Cache-Control are unaffected.
+        res.HeaderIfAbsent("Cache-Control", "private, no-cache");
         res.HeaderIfAbsent("Referrer-Policy", "strict-origin-when-cross-origin");
         res.HeaderIfAbsent("Cross-Origin-Opener-Policy", "same-origin");
         if (Config.HstsMaxAge > 0 && req.IsHttps)
@@ -330,7 +360,7 @@ public sealed class LynApp
                 if (IsCrossSite(req) || req.Header("x-lyn-studio") != "1")
                     return Forbidden("Studio actions require the X-Lyn-Studio header from the same site");
             }
-            return Studio.Handle(req);
+            return Studio.Handle(req).WithHeader("Cache-Control", "no-store");
         }
 
         var am = AssetRe.Match(path);
@@ -410,6 +440,9 @@ public sealed class LynApp
 
     private object? EffectiveUser(LynRequest req)
     {
+        if (req.Cookie(LynStudio.ImpersonationCookie) is not null && StudioAllowed(req)
+            && LynStudio.ImpersonatedUser(req) is { } impersonated)
+            return impersonated;
         if (req.User is not null) return req.User;
         if (AdminPanel is not null)
         {
@@ -432,7 +465,7 @@ public sealed class LynApp
             string authority = u.IsDefaultPort ? u.Host.ToLowerInvariant() : u.Authority.ToLowerInvariant();
             if (authority == reqHost || u.Authority.ToLowerInvariant() == reqHost || Config.RedirectHosts.Contains(u.Host.ToLowerInvariant()))
                 return url;
-            Console.Error.WriteLine($"[lyn] Page.redirect to another host refused ({LynResponse.SanitizeHeaderValue(u.Host)}): use Page.redirectExternal or lyn.json \"redirect_hosts\"");
+            Console.Error.WriteLine($"[lyn] Page.redirect to another host refused ({LynResponse.LogSafe(u.Host)}): use Page.redirectExternal or lyn.json \"redirect_hosts\"");
             return "/";
         }
         return url;
@@ -654,27 +687,43 @@ public sealed class LynApp
                 }, Encoding.UTF8.GetBytes(ssePayload.ToString()));
             }
 
-            return LynResponse.Stream("text/event-stream; charset=utf-8", async (stream, ct) =>
+            if (Config.MaxLiveStreams > 0 && Volatile.Read(ref _liveStreams) >= Config.MaxLiveStreams)
             {
-                byte[] initBytes = Encoding.UTF8.GetBytes(ssePayload.ToString());
-                await stream.WriteAsync(initBytes, ct);
-                await stream.FlushAsync(ct);
+                return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = "Too many live streams" }, 503,
+                    new Dictionary<string, string> { ["Cache-Control"] = "no-store", ["Retry-After"] = "5" });
+            }
 
-                long lastCur = cur;
-                var deadline = DateTime.UtcNow.AddSeconds(25);
-                while (!ct.IsCancellationRequested && DateTime.UtcNow < deadline)
+            return LynResponse.Stream("text/event-stream; charset=utf-8", async (stream, outerCt) =>
+            {
+                Interlocked.Increment(ref _liveStreams);
+                // Also ends a write that blocks because the client stopped reading
+                using var limit = CancellationTokenSource.CreateLinkedTokenSource(outerCt);
+                limit.CancelAfter(TimeSpan.FromSeconds(30));
+                var ct = limit.Token;
+                try
                 {
-                    await Task.Delay(250, ct);
-                    var evs = Project.LiveHub.Since(lastCur, channels);
-                    if (evs.Count > 0)
+                    byte[] initBytes = Encoding.UTF8.GetBytes(ssePayload.ToString());
+                    await stream.WriteAsync(initBytes, ct);
+                    await stream.FlushAsync(ct);
+
+                    long lastCur = cur;
+                    var deadline = DateTime.UtcNow.AddSeconds(25);
+                    while (!ct.IsCancellationRequested && DateTime.UtcNow < deadline)
                     {
-                        lastCur = Project.LiveHub.Cursor;
-                        string frame = $"id: {lastCur}\nevent: update\ndata: {LynJson.Stringify(new Dictionary<string, object?> { ["cursor"] = lastCur, ["events"] = evs })}\n\n";
-                        byte[] fb = Encoding.UTF8.GetBytes(frame);
-                        await stream.WriteAsync(fb, ct);
-                        await stream.FlushAsync(ct);
+                        await Task.Delay(250, ct);
+                        var evs = Project.LiveHub.Since(lastCur, channels);
+                        if (evs.Count > 0)
+                        {
+                            lastCur = Project.LiveHub.Cursor;
+                            string frame = $"id: {lastCur}\nevent: update\ndata: {LynJson.Stringify(new Dictionary<string, object?> { ["cursor"] = lastCur, ["events"] = evs })}\n\n";
+                            byte[] fb = Encoding.UTF8.GetBytes(frame);
+                            await stream.WriteAsync(fb, ct);
+                            await stream.FlushAsync(ct);
+                        }
                     }
                 }
+                catch (OperationCanceledException) when (!outerCt.IsCancellationRequested) { /* time is up */ }
+                finally { Interlocked.Decrement(ref _liveStreams); }
             }, 200, new Dictionary<string, string>
             {
                 ["Cache-Control"] = "no-store",
@@ -689,7 +738,7 @@ public sealed class LynApp
             return new LynResponse(304, new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
             {
                 ["ETag"] = etag,
-                ["Cache-Control"] = "no-cache"
+                ["Cache-Control"] = "private, no-cache"
             }, Array.Empty<byte>());
         }
 
@@ -697,7 +746,7 @@ public sealed class LynApp
         return LynResponse.Json(
             new Dictionary<string, object?> { ["cursor"] = Project.LiveHub.Cursor, ["events"] = events },
             200,
-            new Dictionary<string, string> { ["ETag"] = etag, ["Cache-Control"] = "no-cache" });
+            new Dictionary<string, string> { ["ETag"] = etag, ["Cache-Control"] = "private, no-cache" });
     }
 
     private LynResponse? ServeStatic(string path)
@@ -778,8 +827,8 @@ public sealed class LynApp
     {
         string refId = Convert.ToHexString(RandomNumberGenerator.GetBytes(6)).ToLowerInvariant();
         string? where = LynSourceMap.Location(err);
-        Console.Error.WriteLine($"[lyn] error ref={refId} {req.Method} {LynResponse.SanitizeHeaderValue(req.Path)}"
-            + (where is not null ? $" at {where}" : "") + "\n" + err);
+        Console.Error.WriteLine($"[lyn] error ref={refId} {LynResponse.LogSafe(req.Method, 20)} {LynResponse.LogSafe(req.Path)}"
+            + (where is not null ? $" at {where}" : "") + "\n  | " + LynResponse.LogBlock(err.ToString()));
         return refId;
     }
 }

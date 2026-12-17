@@ -39,6 +39,9 @@ public sealed class LynConfig
     public List<string> RedirectHosts { get; set; } = new();
     /// <summary>Strict-Transport-Security max-age sent on HTTPS responses; 0 = off (lyn.json "hsts": true or seconds).</summary>
     public long HstsMaxAge { get; set; }
+    /// <summary>Most live() event streams open at once; more get 503 and the browser falls back to polling
+    /// (lyn.json "max_live_streams", default 1000, 0 = no limit).</summary>
+    public int MaxLiveStreams { get; set; } = 1000;
     public string? LoginPath { get; set; }
     public string? Bootstrap { get; set; }
 
@@ -111,6 +114,7 @@ public sealed class LynConfig
             if (map.TryGetValue("service_only", out var so) && so is bool sob) cfg.ServiceOnly = sob;
             if (map.TryGetValue("max_body_bytes", out var mb) && mb is not null) cfg.MaxBodyBytes = Convert.ToInt64(mb);
             if (map.TryGetValue("max_json_bytes", out var mj) && mj is not null) cfg.MaxJsonBytes = Convert.ToInt64(mj);
+            if (map.TryGetValue("max_live_streams", out var mls) && mls is not null) cfg.MaxLiveStreams = Convert.ToInt32(mls);
             if (map.TryGetValue("trusted_proxies", out var tp) && tp is List<object?> tpl)
                 cfg.TrustedProxies = tpl.Where(x => x is not null).Select(x => x!.ToString()!.Trim()).Where(x => x.Length > 0).ToList();
             if (map.TryGetValue("redirect_hosts", out var rh) && rh is List<object?> rhl)

@@ -44,12 +44,14 @@ public sealed class LynResponse
     public LynResponse WithCookie(string name, string value, int? maxAgeSeconds = null, string path = "/", bool httpOnly = true, bool secure = false, string sameSite = "Lax")
     {
         var sb = new StringBuilder();
-        sb.Append(SanitizeHeaderValue(name)).Append('=').Append(SanitizeHeaderValue(value));
-        sb.Append("; Path=").Append(SanitizeHeaderValue(path));
+        // A ";" in the name, value or path would start an attribute of its own (Domain=, Path=, Max-Age=...)
+        if (!IsToken(name)) throw new ArgumentException($"Invalid cookie name '{LogSafe(name)}'", nameof(name));
+        sb.Append(name).Append('=').Append(CookiePart(value));
+        sb.Append("; Path=").Append(CookiePart(path));
         if (maxAgeSeconds.HasValue) sb.Append("; Max-Age=").Append(maxAgeSeconds.Value);
         if (httpOnly) sb.Append("; HttpOnly");
         if (secure) sb.Append("; Secure");
-        if (!string.IsNullOrEmpty(sameSite)) sb.Append("; SameSite=").Append(SanitizeHeaderValue(sameSite));
+        if (!string.IsNullOrEmpty(sameSite)) sb.Append("; SameSite=").Append(CookiePart(sameSite));
         SetCookies.Add(sb.ToString());
         return this;
     }
@@ -68,13 +70,71 @@ public sealed class LynResponse
     public LynResponse SanitizeHeaders()
     {
         var keys = Headers.Keys.ToList();
-        foreach (var k in keys) Headers[k] = SanitizeHeaderValue(Headers[k]);
+        foreach (var k in keys)
+        {
+            if (IsToken(k)) { Headers[k] = SanitizeHeaderValue(Headers[k]); continue; }
+            // "X-A: 1\r\nSet-Cookie" as a name would write a header of its own
+            Headers.Remove(k);
+            Console.Error.WriteLine($"[lyn] response header dropped, invalid name: {LogSafe(k)}");
+        }
         for (int i = 0; i < SetCookies.Count; i++) SetCookies[i] = SanitizeHeaderValue(SetCookies[i]);
         return this;
     }
 
     public static string SanitizeHeaderValue(string? value) =>
-        (value ?? "").Replace("\r", "").Replace("\n", "").Replace("\0", "");
+        (value ?? "").AsSpan().IndexOfAnyInRange('\0', '\x1f') < 0 && !(value ?? "").Contains('\x7f')
+            ? value ?? ""
+            : string.Concat((value ?? "").Where(c => c == '\t' || (c >= 0x20 && c != 0x7f)));
+
+    private static string CookiePart(string? value) => SanitizeHeaderValue(value).Replace(";", "%3B");
+
+    /// <summary>An RFC 9110 token: what a header or cookie name may be made of.</summary>
+    public static bool IsToken(string? name)
+    {
+        if (string.IsNullOrEmpty(name)) return false;
+        foreach (char c in name)
+            if (!char.IsAsciiLetterOrDigit(c) && !"!#$%&'*+-.^_`|~".Contains(c)) return false;
+        return true;
+    }
+
+    /// <summary>
+    /// Text safe to put on one log line: control characters (line breaks, terminal escapes) become \xNN, so request
+    /// data can't forge a log entry or drive the terminal showing it.
+    /// </summary>
+    public static string LogSafe(string? text, int max = 500)
+    {
+        string s = text ?? "";
+        if (s.Length > max) s = s[..max] + "...";
+        if (!s.Any(IsLogUnsafe)) return s;
+        var sb = new StringBuilder(s.Length + 16);
+        foreach (char c in s)
+        {
+            if (IsLogUnsafe(c)) sb.Append("\\x").Append(((int)c).ToString("x2"));
+            else sb.Append(c);
+        }
+        return sb.ToString();
+    }
+
+    private static bool IsLogUnsafe(char c) => char.IsControl(c) || c is '\u2028' or '\u2029';
+
+    /// <summary>
+    /// Several lines (an exception with its stack) for the log: each line made safe, and every line after the first
+    /// indented with "  | ", so a line break inside an exception message can't start what looks like a new entry.
+    /// </summary>
+    public static string LogBlock(string? text)
+    {
+        string[] lines = RedactSecrets(text ?? "").Replace("\r\n", "\n").Split('\n');
+        return string.Join("\n", lines.Select((l, i) => (i == 0 ? "" : "  | ") + LogSafe(l, 4000)));
+    }
+
+    private static readonly System.Text.RegularExpressions.Regex UrlPasswordRe =
+        new(@"([A-Za-z][A-Za-z0-9+.-]{0,30}://[^\s/:@]{0,200}:)[^\s@/]{1,500}@", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+    private static readonly System.Text.RegularExpressions.Regex DsnPasswordRe =
+        new(@"\b(password|pwd)\s{0,5}=\s{0,5}[^;\s'""]{1,500}", System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+    /// <summary>Blanks passwords in URLs (redis://user:pass@host) and connection strings (Password=...;).</summary>
+    public static string RedactSecrets(string text) =>
+        DsnPasswordRe.Replace(UrlPasswordRe.Replace(text, "$1***@"), "$1=***");
 
     public static LynResponse Html(string html, int status = 200, Dictionary<string, string>? extraHeaders = null)
     {
@@ -110,9 +170,13 @@ public sealed class LynResponse
     {
         return new LynResponse(status, new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
-            ["Location"] = SanitizeHeaderValue(location)
+            ["Location"] = AsciiUrl(SanitizeHeaderValue(location))
         }, Array.Empty<byte>());
     }
+
+    // Header bytes are ASCII: "/caf\u00e9" goes out percent-encoded instead of as "/caf?"
+    private static string AsciiUrl(string url) =>
+        url.All(char.IsAscii) ? url : string.Concat(url.EnumerateRunes().Select(r => r.IsAscii ? r.ToString() : Uri.EscapeDataString(r.ToString())));
 
     public static LynResponse Bytes(byte[] content, string contentType, int status = 200, Dictionary<string, string>? extraHeaders = null)
     {

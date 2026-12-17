@@ -702,8 +702,8 @@ public sealed class LynProject : IDisposable
 
     private static CompiledPattern CompilePattern(string pattern)
     {
-        string clean = NormalizePath(pattern);
-        if (clean == "/") return new CompiledPattern(new Regex(@"^/$", RegexOptions.Compiled), new List<string>());
+        string clean = NormalizePath(pattern.Trim());
+        if (clean == "/") return new CompiledPattern(new Regex(@"^/\z", RegexOptions.Compiled), new List<string>());
         var names = new List<string>();
         var sb = new StringBuilder("^");
         foreach (string seg in clean.Trim('/').Split('/'))
@@ -732,7 +732,9 @@ public sealed class LynProject : IDisposable
                 sb.Append(Regex.Escape(seg));
             }
         }
-        sb.Append('$');
+        // Not "$", which also matches before a last line break: "/admin%0A" would reach the "/admin" page past anything that
+        // compares the path (a proxy rule, a middleware)
+        sb.Append(@"\z");
         return new CompiledPattern(new Regex(sb.ToString(), RegexOptions.Compiled), names);
     }
 
@@ -750,8 +752,8 @@ public sealed class LynProject : IDisposable
 
     private static string NormalizePath(string path)
     {
-        if (string.IsNullOrWhiteSpace(path)) return "/";
-        string p = path.Trim();
+        if (string.IsNullOrEmpty(path)) return "/";
+        string p = path; // not trimmed: "/admin " and "/admin\n" aren't "/admin"
         if (!p.StartsWith('/')) p = "/" + p;
         if (p.Length > 1 && p.EndsWith('/')) p = p.TrimEnd('/');
         return p;

@@ -34,11 +34,14 @@ public sealed class CorsMiddleware : ILynMiddleware
         if (req.Method == "OPTIONS" && origin is not null)
         {
             var preflight = LynResponse.Text("", 204);
+            if (!wildcard) AddVary(preflight, "Origin");
             ApplyHeaders(preflight, allowOrigin);
             return preflight;
         }
 
         var res = next(req);
+        // Also when this origin gets no CORS headers: a cache must not hand that answer to an allowed one
+        if (!wildcard) AddVary(res, "Origin");
         if (allowOrigin is not null) ApplyHeaders(res, allowOrigin);
         return res;
     }
@@ -51,7 +54,14 @@ public sealed class CorsMiddleware : ILynMiddleware
         res.WithHeader("Access-Control-Allow-Headers", AllowedHeaders);
         res.WithHeader("Access-Control-Max-Age", MaxAgeSeconds.ToString());
         if (AllowCredentials) res.WithHeader("Access-Control-Allow-Credentials", "true");
-        if (allowOrigin != "*") res.WithHeader("Vary", "Origin");
+    }
+
+    private static void AddVary(LynResponse res, string name)
+    {
+        string? cur = res.Header("Vary");
+        if (string.IsNullOrWhiteSpace(cur)) { res.WithHeader("Vary", name); return; }
+        if (cur.Split(',').Any(v => v.Trim() == "*" || v.Trim().Equals(name, StringComparison.OrdinalIgnoreCase))) return;
+        res.WithHeader("Vary", cur + ", " + name);
     }
 }
 

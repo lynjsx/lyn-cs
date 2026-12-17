@@ -61,45 +61,64 @@ public sealed class AspNetCoreAdapter
             bodyBytes = await ReadBoundedAsync(bodyStream, limit > 0 ? limit + 1 : long.MaxValue);
         }
 
-        string remoteIp = connection?.GetType().GetProperty("RemoteIpAddress")?.GetValue(connection)?.ToString() ?? "127.0.0.1";
+        // No address (a Unix socket, a test host) is not the local machine: "127.0.0.1" would open the dev tools to it
+        string remoteIp = connection?.GetType().GetProperty("RemoteIpAddress")?.GetValue(connection)?.ToString() ?? "unknown";
         var lynReq = new LynRequest(method, path, rawQs, headers, bodyBytes, remoteIp, currentUser);
         if (reqType.GetProperty("IsHttps")?.GetValue(request) is bool https && https) lynReq.IsHttps = true;
         var lynRes = App.Handle(lynReq);
 
         Type resType = response.GetType();
         resType.GetProperty("StatusCode")?.SetValue(response, lynRes.Status);
-        object? resHeaders = resType.GetProperty("Headers")?.GetValue(response);
-        if (resHeaders is not null)
+        object resHeaders = resType.GetProperty("Headers")?.GetValue(response)
+            ?? throw new InvalidOperationException("The ASP.NET Core response has no Headers collection");
+        var setHeader = HeaderSetter(resHeaders);
+        foreach (var kv in lynRes.Headers)
         {
-            MethodInfo? appendMethod = resHeaders.GetType().GetMethod("Append", new[] { typeof(string), typeof(string) });
-            PropertyInfo? indexer = resHeaders.GetType().GetProperty("Item", new[] { typeof(string) });
-            foreach (var kv in lynRes.Headers)
-            {
-                if (indexer is not null && indexer.PropertyType == typeof(string))
-                    indexer.SetValue(resHeaders, kv.Value, new object[] { kv.Key });
-                else if (appendMethod is not null)
-                    appendMethod.Invoke(resHeaders, new object[] { kv.Key, kv.Value });
-                else if (resHeaders is System.Collections.IDictionary id)
-                    id[kv.Key] = kv.Value;
-            }
-            foreach (string cookie in lynRes.SetCookies)
-            {
-                if (appendMethod is not null)
-                    appendMethod.Invoke(resHeaders, new object[] { "Set-Cookie", cookie });
-                else if (resHeaders is System.Collections.IDictionary id)
-                    id["Set-Cookie"] = cookie;
-            }
+            // The server frames the body itself
+            if (kv.Key.Equals("Content-Length", StringComparison.OrdinalIgnoreCase)
+                || kv.Key.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase)) continue;
+            setHeader(kv.Key, new[] { AsciiHeader(kv.Value) });
         }
+        if (lynRes.SetCookies.Count > 0)
+            setHeader("Set-Cookie", lynRes.SetCookies.Select(AsciiHeader).ToArray());
 
+        var aborted = ctxType.GetProperty("RequestAborted")?.GetValue(httpContext) as CancellationToken? ?? CancellationToken.None;
         if (resType.GetProperty("Body")?.GetValue(response) is Stream outStream)
         {
             if (lynRes.StreamHandler is not null)
-                await lynRes.StreamHandler(outStream, CancellationToken.None);
+                await lynRes.StreamHandler(outStream, aborted);
             else if (lynRes.BodyBytes.Length > 0)
-                await outStream.WriteAsync(lynRes.BodyBytes);
+                await outStream.WriteAsync(lynRes.BodyBytes, aborted);
         }
         return true;
     }
+
+    /// <summary>
+    /// How to set a response header through reflection. ASP.NET Core's collection is an IHeaderDictionary, whose
+    /// indexer takes StringValues: it is found on the interface, since Kestrel's own class has no string indexer and no
+    /// Append. Anything else throws: a response without its headers has no Content-Type, nosniff, CSP, Cache-Control or
+    /// cookies.
+    /// </summary>
+    private static Action<string, string[]> HeaderSetter(object headers)
+    {
+        Type type = headers.GetType();
+        var iface = type.GetInterfaces().FirstOrDefault(i => i.FullName == "Microsoft.AspNetCore.Http.IHeaderDictionary");
+        PropertyInfo? indexer = (iface ?? type).GetProperty("Item", new[] { typeof(string) });
+        if (indexer?.CanWrite == true)
+        {
+            Type vt = indexer.PropertyType;
+            if (vt.IsAssignableFrom(typeof(string)))
+                return (k, v) => indexer.SetValue(headers, string.Join(", ", v), new object[] { k });
+            var ctor = vt.GetConstructor(new[] { typeof(string[]) });
+            if (ctor is not null)
+                return (k, v) => indexer.SetValue(headers, ctor.Invoke(new object[] { v }), new object[] { k });
+        }
+        throw new InvalidOperationException($"Can't set response headers on {type.FullName}: not an ASP.NET Core header collection");
+    }
+
+    // Kestrel refuses (throws on) a header value that isn't ASCII; DevServer sends "?" for such characters
+    private static string AsciiHeader(string value) =>
+        value.All(char.IsAscii) ? value : string.Concat(value.Select(c => char.IsAscii(c) ? c : '?'));
 
     internal static async Task<byte[]> ReadBoundedAsync(Stream body, long max)
     {
