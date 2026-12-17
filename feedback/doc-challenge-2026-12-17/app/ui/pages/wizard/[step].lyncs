@@ -1,0 +1,85 @@
+// Multi-page wizard. Server state lives in LynCache keyed by a wizard id (wid) carried in the URL.
+
+private static Dict load(string wid) => LynCache.Get("wiz:" + wid) as Dict ?? new Dict();
+
+public Dict wizardSave(string wid, int step, Dict fields) {
+    if (string.IsNullOrEmpty(wid) || wid.Length > 64) throw new LynErrors.HttpError("bad wizard id", 400);
+    var cur = load(wid);
+    Dict clean;
+    if (step == 1) {
+        clean = validate(dict("name", trim(str(get(fields, "name"))), "email", lower(trim(str(get(fields, "email"))))),
+            stringMap("name", "required|string|min:2|max:60", "email", "required|email"));
+    } else if (step == 2) {
+        clean = validate(dict("age", get(fields, "age"), "plan", get(fields, "plan"), "seats", get(fields, "seats")),
+            stringMap("age", "required|int|min:18|max:120", "plan", "required|in:free,pro,team", "seats", "required|int|min:1|max:500"));
+        if (eq(get(clean, "plan"), "free") && toInt(get(clean, "seats")) > 1)
+            throw new LynErrors.ValidationError(stringMap("seats", "Free plan has 1 seat"));
+    } else if (step == 3) {
+        if (!truthy(get(fields, "agree"))) throw new LynErrors.ValidationError(stringMap("agree", "You must agree"));
+        clean = dict("agree", true);
+    } else {
+        throw new LynErrors.HttpError("no such step", 404);
+    }
+    var next = new Dict(cur);
+    foreach (var kv in clean) next[kv.Key] = kv.Value;
+    next["done" + step] = true;
+    LynCache.Put("wiz:" + wid, next, ttlSeconds: 3600);
+    return dict("ok", true, "next", step < 3 ? $"/wizard/{step + 1}?wid={wid}" : $"/wizard/done?wid={wid}", "state", next);
+}
+
+public LynNode WizardStep(int step, string wid = "") {
+    if (string.IsNullOrEmpty(wid)) {
+        Page.redirect($"/wizard/1?wid={Guid.NewGuid():N}");
+        return rawHtml("");
+    }
+    if (step < 1 || step > 3) { Page.notFound(); return rawHtml(""); }
+    var saved = load(wid);
+    for (int s = 1; s < step; s++) {
+        if (!truthy(get(saved, "done" + s))) { Page.redirect($"/wizard/{s}?wid={wid}"); return rawHtml(""); }
+    }
+    Page.title($"Wizard step {step}");
+    var fields = state(new Dict(saved));
+    var errors = state(dict());
+    bool busy = state(false);
+    string msg = state("");
+
+    return (
+        <section>
+            <h1 id="stephdr">Step {step} of 3</h1>
+            <form id="wform" onSubmit={e => {
+                e.preventDefault();
+                busy = true;
+                try {
+                    var res = wizardSave(wid, step, fields);
+                    errors = dict();
+                    msg = "saved";
+                    navigate(str(get(res, "next")));
+                } catch (Exception ex) {
+                    errors = fieldErrors(ex);
+                    msg = ex.Message;
+                }
+                busy = false;
+            }}>
+                {step == 1 ? (
+                    <div>
+                        <input id="name" value={str(get(fields, "name"))} onInput={e => { fields = withKey(fields, "name", e.target.value); }} />
+                        <input id="email" value={str(get(fields, "email"))} onInput={e => { fields = withKey(fields, "email", e.target.value); }} />
+                    </div>
+                ) : step == 2 ? (
+                    <div>
+                        <input id="age" value={str(get(fields, "age"))} onInput={e => { fields = withKey(fields, "age", e.target.value); }} />
+                        <select id="plan" value={str(get(fields, "plan", "free"))} onChange={e => { fields = withKey(fields, "plan", e.target.value); }}>
+                            <option value="free">free</option><option value="pro">pro</option><option value="team">team</option><option value="evil">evil</option>
+                        </select>
+                        <input id="seats" value={str(get(fields, "seats", 1))} onInput={e => { fields = withKey(fields, "seats", e.target.value); }} />
+                    </div>
+                ) : (
+                    <label><input id="agree" type="checkbox" checked={truthy(get(fields, "agree"))} onChange={e => { fields = withKey(fields, "agree", e.target.checked); }} /> agree</label>
+                )}
+                <button id="next" type="submit" disabled={busy}>{busy ? "Saving..." : "Next"}</button>
+            </form>
+            <ul id="werrs">{map(keys(errors), k => <li key={k}>{k}: {get(errors, k)}</li>)}</ul>
+            <p id="wmsg">{msg}</p>
+        </section>
+    );
+}

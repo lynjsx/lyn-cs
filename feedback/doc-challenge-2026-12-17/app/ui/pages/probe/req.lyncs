@@ -1,0 +1,14 @@
+public Dict whoami(LynRequest req) {
+    return dict("cookie", req.Cookie("wiz"), "user", req.User, "ip", req.ClientIp);
+}
+
+public LynNode ReqProbe(LynRequest req, string q = "") {
+    string r = state("");
+    return (
+        <div>
+            <p id="ssr">cookie={req?.Cookie("wiz")} user={req?.User} q={q}</p>
+            <button id="go" onClick={() => { var x = whoami(); r = str(get(x, "cookie")) + "|" + str(get(x, "ip")); }}>go</button>
+            <p id="r">{r}</p>
+        </div>
+    );
+}

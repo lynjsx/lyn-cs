@@ -1,0 +1,12 @@
+[Route("/api/created", "POST")]
+public LynResponse created() => LynResponse.Json(dict("ok", true), status: 201);
+
+public LynNode CallStatus() {
+    var c = call("/api/created", dict("method", "POST", "lazy", true));
+    return (
+        <div>
+            <button id="b" onClick={() => { c.run(dict("a", 1)); }}>go</button>
+            <p id="o">status={c.status} loading={c.loading} error={c.error}</p>
+        </div>
+    );
+}

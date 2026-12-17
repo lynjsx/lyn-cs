@@ -1,0 +1,9 @@
+public LynNode CrossFile() {
+    string msg = state("");
+    return (
+        <div>
+            <button id="b" onClick={() => { msg = sharedHello("x"); }}>go</button>
+            <p id="o">{msg}</p>
+        </div>
+    );
+}

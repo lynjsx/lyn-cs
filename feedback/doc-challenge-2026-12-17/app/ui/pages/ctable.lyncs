@@ -1,0 +1,22 @@
+// 10k rows in browser state: filter/sort/paginate client-side.
+public LynNode CTable() {
+    var rows = state(App.Data.Rows().Select(r => new Dict(r)).ToList());
+    string q = state("");
+    string sortKey = state("id");
+    bool desc = state(false);
+    int page = state(1);
+    int per = 50;
+    var filtered = filter(rows, r => eq(q, "") || contains(lower(str(get(r, "name"))), lower(q)) || contains(lower(str(get(r, "city"))), lower(q)));
+    var sorted = sortBy(filtered, sortKey, desc);
+    int pages = Math.Max(1, ceilDiv(size(sorted), per));
+    var pageRows = slice(sorted, (page - 1) * per, page * per);
+    return (
+        <section>
+            <h1 id="ct">{size(filtered)} rows p{page}/{pages}</h1>
+            <input id="q" value={q} onInput={e => { q = e.target.value; page = 1; }} />
+            <button id="sscore" onClick={() => { sortKey = "score"; desc = !desc; }}>score</button>
+            <button id="next" onClick={() => { page = Math.Min(pages, page + 1); }}>next</button>
+            <table><tbody>{map(pageRows, r => <tr key={get(r, "id")}><td>{get(r, "id")}</td><td>{get(r, "name")}</td><td>{get(r, "city")}</td><td>{get(r, "score")}</td></tr>)}</tbody></table>
+        </section>
+    );
+}

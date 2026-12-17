@@ -1,0 +1,160 @@
+// Parity: the same expressions run as derived locals (SSR in C#, then recomputed in the browser)
+// and as a server function. The page shows SSR values; bumping `tick` (+1 then -1) recomputes them in JS.
+
+public Dict parityServer(int tick) {
+    var words = list("b", "a", "B", "ä", "10", "9", "", "Z");
+    var recs = new List<Dict> { dict("n", "x", "v", 10), dict("n", "y", "v", 9), dict("n", "z", "v", "100"), dict("n", "w", "v", -1.5) };
+    string fam = "👨‍👩‍👧";
+    return dict(
+        "sum", str(0.1 + 0.2 + tick),
+        "negzero", str(-0.0 + tick),
+        "big", str(1e17 + tick),
+        "small", str(1.5e-7 + tick),
+        "fmt1", formatNumber(1234.565 + tick, 2),
+        "fmt2", formatNumber(2.5 + tick, 0),
+        "fmt3", formatNumber(-0.004 + tick, 2),
+        "fmt4", formatNumber(1e21 + tick, 0),
+        "round1", str(round(2.675 + tick, 2)),
+        "round2", str(round(-2.5 + tick)),
+        "round3", str(round(0.5 + tick)),
+        "toInt1", str(toInt("42.9")),
+        "toInt2", str(toInt(1e10 + tick)),
+        "toInt3", str(toInt("-7.5")),
+        "num1", str(num(" 5 ")),
+        "num2", str(num("0x10")),
+        "num3", str(num("1e3")),
+        "num4", str(num("Infinity")),
+        "eq1", str(eq(42 + tick, "42")),
+        "eq2", str(eq(null, "")),
+        "eq3", str(eq(1.0, "1")),
+        "eq4", str(eq(true, "True")),
+        "truthy1", str(truthy("0")),
+        "truthy2", str(truthy(0.0)),
+        "truthy3", str(truthy(list())),
+        "upper", upper("straße"),
+        "lower", lower("İSTANBUL"),
+        "sizeFam", str(size(fam)),
+        "sub", substring("a😀b", 1, 1),
+        "split1", join("|", split("a,,b,", ",")),
+        "split2", str(size(split("abc", ""))),
+        "replace", replace("aaa", "a", "aa"),
+        "contains", str(contains("Straße", "SS")),
+        "sort", join(",", sort(words)),
+        "sortBy", join(",", map(sortBy(recs, "v"), r => str(get(r, "n")))),
+        "sortByDesc", join(",", map(sortBy(recs, "v", true), r => str(get(r, "n")))),
+        "minmax", $"{min(3, -1.5, 2)}/{max(list(1, 9, 4))}/{min()}",
+        "sumList", str(sum(list(0.1, 0.2, 0.3))),
+        "ceilDiv", $"{ceilDiv(7, 2)}/{ceilDiv(-7, 2)}/{ceilDiv(7, 0)}",
+        "range", join(",", range(3, 1)),
+        "unique", str(size(unique(list(1, "1", 1.0, 2)))),
+        "chunk", str(size(chunk(range(1, 10), 3))),
+        "interp", $"[{null}][{true}][{1.5}][{-0.0}][{1e17}]",
+        "intdiv", str(7 / 2),
+        "concat", "a" + null + true,
+        "keys", join(",", keys(dict("b", 1, "10", 2, "2", 3))),
+        "slice", join(",", slice(range(1, 5), -2, 10)),
+        "getIdx", str(get(list("a", "b"), 5, "dflt")),
+        "sum5", str(sum(list(3 * 0.2, 1 * 0.1, 2 * 0.7, 2 * 1.25, 3 * 0.1))),
+        "sum5fn", str(sum(list(3, 1, 2, 2, 3), q => num(q) * 0.1)),
+        "strDict", str(dict("a", 1)),
+        "strNull", str(null) + "|" + str(true) + "|" + str(1e-7) + "|" + str(123456789012.0),
+        "fmtNeg", formatNumber(-1234.5, 1) + "|" + formatNumber(0.125, 2) + "|" + formatNumber(1.005, 2),
+        "roundNeg", str(round(-0.4)) + "|" + str(round(1.0049999, 2)) + "|" + str(round(-1.5)),
+        "trimU", "[" + trim("\u00a0 x \u2003") + "]",
+        "lenEmoji", str(size("😀")) + "|" + str("😀".Length),
+        "toIntStr", str(toInt("1e3")) + "|" + str(toInt(" 12 ")) + "|" + str(toInt("abc")) + "|" + str(toInt(true)),
+        "nested", str(get(get(dict("a", dict("b", list(1, 2, 3))), "a"), "b"))
+    );
+}
+
+public LynNode ParityPage() {
+    Page.title("Parity");
+    int tick = state(0);
+    var words = list("b", "a", "B", "ä", "10", "9", "", "Z");
+    var recs = new List<Dict> { dict("n", "x", "v", 10), dict("n", "y", "v", 9), dict("n", "z", "v", "100"), dict("n", "w", "v", -1.5) };
+    string fam = "👨‍👩‍👧";
+    var srvInit = parityServer(0);
+    var rpcRes = state(dict());
+
+    var res = dict(
+        "sum", str(0.1 + 0.2 + tick),
+        "negzero", str(-0.0 + tick),
+        "big", str(1e17 + tick),
+        "small", str(1.5e-7 + tick),
+        "fmt1", formatNumber(1234.565 + tick, 2),
+        "fmt2", formatNumber(2.5 + tick, 0),
+        "fmt3", formatNumber(-0.004 + tick, 2),
+        "fmt4", formatNumber(1e21 + tick, 0),
+        "round1", str(round(2.675 + tick, 2)),
+        "round2", str(round(-2.5 + tick)),
+        "round3", str(round(0.5 + tick)),
+        "toInt1", str(toInt("42.9")),
+        "toInt2", str(toInt(1e10 + tick)),
+        "toInt3", str(toInt("-7.5")),
+        "num1", str(num(" 5 ")),
+        "num2", str(num("0x10")),
+        "num3", str(num("1e3")),
+        "num4", str(num("Infinity")),
+        "eq1", str(eq(42 + tick, "42")),
+        "eq2", str(eq(null, "")),
+        "eq3", str(eq(1.0, "1")),
+        "eq4", str(eq(true, "True")),
+        "truthy1", str(truthy("0")),
+        "truthy2", str(truthy(0.0)),
+        "truthy3", str(truthy(list())),
+        "upper", upper("straße"),
+        "lower", lower("İSTANBUL"),
+        "sizeFam", str(size(fam)),
+        "sub", substring("a😀b", 1, 1),
+        "split1", join("|", split("a,,b,", ",")),
+        "split2", str(size(split("abc", ""))),
+        "replace", replace("aaa", "a", "aa"),
+        "contains", str(contains("Straße", "SS")),
+        "sort", join(",", sort(words)),
+        "sortBy", join(",", map(sortBy(recs, "v"), r => str(get(r, "n")))),
+        "sortByDesc", join(",", map(sortBy(recs, "v", true), r => str(get(r, "n")))),
+        "minmax", $"{min(3, -1.5, 2)}/{max(list(1, 9, 4))}/{min()}",
+        "sumList", str(sum(list(0.1, 0.2, 0.3))),
+        "ceilDiv", $"{ceilDiv(7, 2)}/{ceilDiv(-7, 2)}/{ceilDiv(7, 0)}",
+        "range", join(",", range(3, 1)),
+        "unique", str(size(unique(list(1, "1", 1.0, 2)))),
+        "chunk", str(size(chunk(range(1, 10), 3))),
+        "interp", $"[{null}][{true}][{1.5}][{-0.0}][{1e17}]",
+        "intdiv", str(7 / 2),
+        "concat", "a" + null + true,
+        "keys", join(",", keys(dict("b", 1, "10", 2, "2", 3))),
+        "slice", join(",", slice(range(1, 5), -2, 10)),
+        "getIdx", str(get(list("a", "b"), 5, "dflt")),
+        "sum5", str(sum(list(3 * 0.2, 1 * 0.1, 2 * 0.7, 2 * 1.25, 3 * 0.1))),
+        "sum5fn", str(sum(list(3, 1, 2, 2, 3), q => num(q) * 0.1)),
+        "strDict", str(dict("a", 1)),
+        "strNull", str(null) + "|" + str(true) + "|" + str(1e-7) + "|" + str(123456789012.0),
+        "fmtNeg", formatNumber(-1234.5, 1) + "|" + formatNumber(0.125, 2) + "|" + formatNumber(1.005, 2),
+        "roundNeg", str(round(-0.4)) + "|" + str(round(1.0049999, 2)) + "|" + str(round(-1.5)),
+        "trimU", "[" + trim("\u00a0 x \u2003") + "]",
+        "lenEmoji", str(size("😀")) + "|" + str("😀".Length),
+        "toIntStr", str(toInt("1e3")) + "|" + str(toInt(" 12 ")) + "|" + str(toInt("abc")) + "|" + str(toInt(true)),
+        "nested", str(get(get(dict("a", dict("b", list(1, 2, 3))), "a"), "b"))
+    );
+
+    return (
+        <section>
+            <h1>Parity (tick {tick})</h1>
+            <button id="inc" onClick={() => { tick = tick + 1; }}>+1</button>
+            <button id="dec" onClick={() => { tick = tick - 1; }}>-1</button>
+            <button id="rpc" onClick={() => { rpcRes = parityServer(tick); }}>RPC</button>
+            <table>
+                <tbody>
+                    {map(keys(res), k => (
+                        <tr key={k}>
+                            <td>{k}</td>
+                            <td class="cli" data-k={k}>{get(res, k)}</td>
+                            <td class="ssr" data-k={k}>{get(srvInit, k)}</td>
+                            <td class="rpc" data-k={k}>{get(rpcRes, k)}</td>
+                        </tr>
+                    ))}
+                </tbody>
+            </table>
+        </section>
+    );
+}

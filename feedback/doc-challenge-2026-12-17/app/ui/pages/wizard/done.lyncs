@@ -1,0 +1,11 @@
+public LynNode WizardDone(string wid = "") {
+    var saved = LynCache.Get("wiz:" + wid) as Dict;
+    if (saved is null || !truthy(get(saved, "done3"))) { Page.redirect($"/wizard/1?wid={Uri.EscapeDataString(wid)}"); return rawHtml(""); }
+    Page.title("Wizard done");
+    return (
+        <section id="done">
+            <h1>Done, {get(saved, "name")}</h1>
+            <dl>{map(saved.Keys.OrderBy(k => k, StringComparer.Ordinal).ToList(), k => <div key={k}><dt>{k}</dt><dd>{str(get(saved, k))}</dd></div>)}</dl>
+        </section>
+    );
+}

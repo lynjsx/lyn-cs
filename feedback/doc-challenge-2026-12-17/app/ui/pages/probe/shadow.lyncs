@@ -1,0 +1,10 @@
+public LynNode Shadow(string title = "t") {
+    string msg = state("");
+    return (
+        <div>
+            <button id="b1" onClick={() => { var s = "shadow-s"; msg = s; }}>var s</button>
+            <button id="b2" onClick={() => { var label = "plain"; msg = label; }}>var label</button>
+            <p id="o">{msg}</p>
+        </div>
+    );
+}

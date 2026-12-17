@@ -1,0 +1,178 @@
+// Heavy client logic: nested state (records with nested tag lists), add/remove/reorder/edit,
+// client-side validation, string parsing in the browser, derived totals.
+
+public Dict saveOrder(List<Dict> items) {
+    var errs = new Dictionary<string, string>();
+    for (int i = 0; i < items.Count; i++) {
+        var it = items[i];
+        if (string.IsNullOrWhiteSpace(str(get(it, "name")))) errs[$"items.{i}.name"] = "Name is required";
+        if (toInt(get(it, "qty")) <= 0) errs[$"items.{i}.qty"] = "Quantity must be positive";
+    }
+    if (errs.Count > 0) throw new LynErrors.ValidationError(errs);
+    double total = sum(items, it => num(get(it, "qty")) * num(get(it, "price")));
+    return dict("ok", true, "order", string.Join(",", items.Select(it => str(get(it, "id")) + "=" + str(num(get(it, "qty")) * num(get(it, "price"))))), "count", items.Count, "total", total, "totalFmt", formatNumber(total, 2), "firstTags", items.Count > 0 ? get(items[0], "tags") : null);
+}
+
+public LynNode ClientPage() {
+    Page.title("Client logic");
+    var items = state(new List<Dict> {
+        dict("id", 1, "name", "Widget <b>", "qty", 2, "price", 9.99, "tags", list("red", "small")),
+        dict("id", 2, "name", "Gadget \"quoted\"", "qty", 1, "price", 0.1, "tags", list()),
+        dict("id", 3, "name", "Ünïcödé 👨‍👩‍👧", "qty", 3, "price", 0.2, "tags", list("x"))
+    });
+    int nextId = state(4);
+    string draftName = state("");
+    string draftQty = state("1");
+    string draftPrice = state("0");
+    var errors = state(dict());
+    string search = state("");
+    string sortKey = state("none");
+    bool desc = state(false);
+    string bulk = state("");
+    string parseLog = state("");
+    string serverMsg = state("");
+    int editing = state(0);
+    string editText = state("");
+
+    string needle = lower(trim(search));
+    var matched = filter(items, it => eq(needle, "") || contains(lower(str(get(it, "name"))), needle) || any((List<object?>)get(it, "tags"), t => contains(lower(str(t)), needle)));
+    var visible = eq(sortKey, "none") ? matched : sortBy(matched, sortKey, desc);
+    double total = sum(items, it => num(get(it, "qty")) * num(get(it, "price")));
+    int tagCount = toInt(sum(items, it => size(get(it, "tags"))));
+    string totalFmt = formatNumber(total, 2);
+    string summary = size(items) == 0 ? "empty" : size(items) == 1 ? "one item" : size(items) < 5 ? "a few items" : "many items";
+
+    return (
+        <section>
+            <h1 id="sum">{size(items)} items / {tagCount} tags / total {totalFmt} ({summary})</h1>
+            <p id="rawtotal">{total}</p>
+            <p id="order">{join(",", map(items, it => str(get(it, "id")) + "=" + str(num(get(it, "qty")) * num(get(it, "price")))))}</p>
+
+            <form id="addform" onSubmit={e => {
+                e.preventDefault();
+                var errs = dict();
+                string n = trim(draftName);
+                if (size(n) == 0) {
+                    errs = withKey(errs, "name", "Name is required");
+                } else if (size(n) > 40) {
+                    errs = withKey(errs, "name", "Name too long");
+                } else if (contains(n, "<script")) {
+                    errs = withKey(errs, "name", "No scripts please");
+                }
+                int q = toInt(draftQty);
+                if (ne(str(q), trim(draftQty))) {
+                    errs = withKey(errs, "qty", "Quantity must be a whole number");
+                } else if (q <= 0) {
+                    errs = withKey(errs, "qty", "Quantity must be positive");
+                }
+                double pr = num(draftPrice);
+                if (pr < 0) errs = withKey(errs, "price", "Price cannot be negative");
+                errors = errs;
+                if (size(keys(errs)) == 0) {
+                    items = concat(items, dict("id", nextId, "name", n, "qty", q, "price", pr, "tags", list()));
+                    nextId = nextId + 1;
+                    draftName = "";
+                }
+            }}>
+                <input id="dname" value={draftName} onInput={e => { draftName = e.target.value; }} />
+                <input id="dqty" value={draftQty} onInput={e => { draftQty = e.target.value; }} />
+                <input id="dprice" value={draftPrice} onInput={e => { draftPrice = e.target.value; }} />
+                <button id="add" type="submit">Add</button>
+            </form>
+            <ul id="errs">{map(keys(errors), k => <li key={k} data-k={k}>{k}: {get(errors, k)}</li>)}</ul>
+
+            <textarea id="bulk" value={bulk} onInput={e => { bulk = e.target.value; }}></textarea>
+            <button id="parse" onClick={() => {
+                // Parse "name;qty;price;tag|tag" lines in the browser.
+                var lines = split(replace(bulk, "\r\n", "\n"), "\n");
+                var added = list();
+                var log = list();
+                int nid = nextId;
+                int i = -1;
+                while (i + 1 < size(lines)) {
+                    i = i + 1;
+                    var line = trim(str(get(lines, i)));
+                    if (size(line) == 0) continue;
+                    if (startsWith(line, "#")) continue;
+                    if (eq(line, "STOP")) break;
+                    var parts = split(line, ";");
+                    if (size(parts) < 3) {
+                        log = concat(log, $"line {i + 1}: expected 3+ fields, got {size(parts)}");
+                        continue;
+                    }
+                    var tags = size(parts) > 3 ? filter(split(str(get(parts, 3)), "|"), t => size(trim(t)) > 0) : list();
+                    added = concat(added, dict("id", nid, "name", trim(str(get(parts, 0))), "qty", toInt(get(parts, 1)), "price", num(get(parts, 2)), "tags", tags));
+                    nid = nid + 1;
+                }
+                int w = 0;
+                while (w < 3) { w = w + 1; }
+                items = concat(items, added);
+                nextId = nid;
+                parseLog = $"added {size(added)}; w={w}; " + join(" / ", log);
+            }}>Parse</button>
+            <p id="parselog">{parseLog}</p>
+
+            <input id="search" value={search} onInput={e => { search = e.target.value; }} />
+            <select id="sortkey" value={sortKey} onChange={e => { sortKey = e.target.value; }}>
+                <option value="none">none</option>
+                <option value="id">id</option>
+                <option value="name">name</option>
+                <option value="qty">qty</option>
+                <option value="price">price</option>
+            </select>
+            <button id="dir" onClick={() => { desc = !desc; }}>{desc ? "desc" : "asc"}</button>
+
+            <ol id="list">
+                {map(visible, (it, idx) => (
+                    <li key={get(it, "id")} data-id={get(it, "id")}>
+                        {editing == toInt(get(it, "id")) ? (
+                            <span>
+                                <input class="edit" value={editText} onInput={e => { editText = e.target.value; }} />
+                                <button class="save" onClick={() => {
+                                    var id = get(it, "id");
+                                    items = map(items, x => eq(get(x, "id"), id) ? withKey(x, "name", editText) : x);
+                                    editing = 0;
+                                }}>save</button>
+                            </span>
+                        ) : (
+                            <span class="name" title={str(get(it, "name"))}>{get(it, "name")}</span>
+                        )}
+                        <span class="qty"> x{get(it, "qty")}</span>
+                        <span class="price"> @{formatNumber(get(it, "price"), 2)}</span>
+                        <span class="line"> = {formatNumber(num(get(it, "qty")) * num(get(it, "price")), 2)}</span>
+                        <span class="tags">{map((List<object?>)get(it, "tags"), (t, ti) => (
+                            <i key={t}>[{t}<button class="rmtag" onClick={() => {
+                                var id = get(it, "id");
+                                items = map(items, x => eq(get(x, "id"), id) ? withKey(x, "tags", without((List<object?>)get(x, "tags"), t)) : x);
+                            }}>x</button>]</i>
+                        ))}</span>
+                        <button class="addtag" onClick={() => {
+                            var id = get(it, "id");
+                            items = map(items, x => eq(get(x, "id"), id) ? withKey(x, "tags", concat((List<object?>)get(x, "tags"), $"t{size(get(x, "tags")) + 1}")) : x);
+                        }}>+tag</button>
+                        <button class="up" onClick={() => {
+                            var id = get(it, "id");
+                            int pos = 0;
+                            int i = 0; while (i < size(items)) { if (eq(get(get(items, i), "id"), id)) pos = i; i = i + 1; }
+                            if (pos > 0) {
+                                items = concat(concat(slice(items, 0, pos - 1), list(get(items, pos), get(items, pos - 1))), slice(items, pos + 1));
+                            }
+                        }}>up</button>
+                        <button class="edit-btn" onClick={() => { editing = toInt(get(it, "id")); editText = str(get(it, "name")); }}>edit</button>
+                        <button class="rm" onClick={() => { var id = get(it, "id"); items = filter(items, x => ne(get(x, "id"), id)); }}>rm</button>
+                    </li>
+                ))}
+            </ol>
+            <button id="save" onClick={() => {
+                try {
+                    var r = saveOrder(items);
+                    serverMsg = $"server total {get(r, "totalFmt")} raw {get(r, "total")} count {get(r, "count")} order {get(r, "order")}";
+                } catch (Exception ex) {
+                    var fe = fieldErrors(ex);
+                    serverMsg = "ERR " + ex.Message + " | " + join(",", keys(fe));
+                }
+            }}>Save</button>
+            <p id="servermsg">{serverMsg}</p>
+        </section>
+    );
+}

@@ -1,0 +1,6 @@
+public LynNode Go(string to = "/", string mode = "redirect") {
+    if (mode == "local") Page.RedirectLocal(to, "/fallback");
+    else if (mode == "external") Page.redirectExternal(to);
+    else Page.redirect(to);
+    return rawHtml("");
+}

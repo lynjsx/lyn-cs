@@ -1,0 +1,23 @@
+public LynNode LoginPage(string next = "/") {
+    Page.title("Sign In");
+    string safeNext = Page.SanitizeLocalPath(next, "/");
+    var loginCall = call("/api/login", dict("method", "POST", "lazy", true));
+    string email = state("");
+    string password = state("");
+
+    return (
+        <section class="card">
+            <h1>Sign In</h1>
+            <form id="loginform" onSubmit={e => {
+                e.preventDefault();
+                loginCall.run(dict("email", email, "password", password));
+            }}>
+                <input id="email" type="email" value={email} onInput={e => { email = e.target.value; }} />
+                <input id="password" type="password" value={password} onInput={e => { password = e.target.value; }} />
+                <button id="signin" type="submit" disabled={loginCall.loading}>{loginCall.loading ? "Signing in..." : "Sign In"}</button>
+            </form>
+            {loginCall.error != null ? <p id="lerr">{loginCall.error}</p> : null}
+            {loginCall.data != null ? <p id="lok">Signed in! status {loginCall.status} <a id="cont" href={safeNext} data-lyn-no-spa>Continue</a></p> : null}
+        </section>
+    );
+}

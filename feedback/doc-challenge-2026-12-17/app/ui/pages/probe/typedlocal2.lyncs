@@ -1,0 +1,11 @@
+public LynNode TypedLocal2() {
+    string msg = state("");
+    return (
+        <div>
+            <button id="b" onClick={() => { if (true) { string word = "inner"; msg = word; } }}>if-block</button>
+            <button id="c" onClick={() => { int n = 0; while (n < 2) { string w2 = "w" + n; msg = w2; n = n + 1; } }}>while-block</button>
+            <button id="d" onClick={() => { var s = "shadow"; msg = s; }}>var s</button>
+            <p id="o">{msg}</p>
+        </div>
+    );
+}

@@ -1,0 +1,43 @@
+// Realtime: live("feed", ...) over an in-memory list, with liveNotify after each mutation.
+private static readonly List<Dict> _feed = new();
+private static int _seq = 0;
+
+public List<Dict> listFeed() { lock (_feed) return _feed.Select(d => new Dict(d)).ToList(); }
+
+public Dict postFeed(string author, string text) {
+    var clean = validate(dict("author", trim(author), "text", text), stringMap("author", "required|max:40", "text", "required|max:2000"));
+    Dict row;
+    lock (_feed) {
+        _seq++;
+        row = dict("id", _seq, "author", clean["author"], "text", clean["text"], "at", DateTime.UtcNow.ToString("O"));
+        _feed.Insert(0, row);
+        if (_feed.Count > 200) _feed.RemoveAt(_feed.Count - 1);
+    }
+    liveNotify("feed", dict("id", _seq));
+    return row;
+}
+
+public int bump() {
+    int v;
+    lock (_feed) { _seq++; v = _seq; }
+    return v;
+}
+
+public LynNode Feed() {
+    Page.title("Live feed");
+    var items = live("feed", listFeed());
+    string author = state("anon");
+    string text = state("");
+    int sent = state(0);
+
+    return (
+        <section>
+            <h1 id="fcount">{size(items)} posts</h1>
+            <input id="author" value={author} onInput={e => { author = e.target.value; }} />
+            <input id="text" value={text} onInput={e => { text = e.target.value; }} />
+            <button id="post" onClick={() => { postFeed(author, text); sent = sent + 1; text = ""; }}>post</button>
+            <span id="sent">{sent}</span>
+            <ul id="feed">{map(items, it => <li key={get(it, "id")} data-id={get(it, "id")}><b>{get(it, "author")}</b>: {get(it, "text")}</li>)}</ul>
+        </section>
+    );
+}

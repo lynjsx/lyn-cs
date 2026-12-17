@@ -1,0 +1,30 @@
+// From docs/auth-and-middleware.md (login/logout endpoints), plus guarded RPCs.
+[Route("/api/login", "POST")]
+[RateLimit(Max = 10, Per = 60)]
+public LynResponse apiLogin(string email, string password, LynRequest req) {
+    validate(
+        dict("email", trim(email), "password", password),
+        stringMap("email", "required|email", "password", "required|min:6")
+    );
+    var user = LynAuth.Attempt(lower(trim(email)), password, identifierCol: "email");
+    if (user is null) throw new LynErrors.HttpError("Invalid email or password", 401);
+    string cookieVal = LynAuth.EncodeSession(user, ttlSeconds: 8 * 3600);
+    return LynResponse.Json(dict("ok", true, "user", user))
+        .WithSessionCookie("lyn_session", cookieVal, 8 * 3600, req);
+}
+
+[Route("/api/logout", "POST")]
+public LynResponse apiLogout(LynRequest req) {
+    LynAuth.RevokeToken(req.Cookie("lyn_session"));
+    LynAuth.Logout();
+    return LynResponse.Json(dict("ok", true)).WithSessionCookie("lyn_session", "", 0, req);
+}
+
+[Auth]
+public Dict secretRpc(LynRequest req) => dict("user", req.User);
+
+[Auth("admin")]
+public string adminRpc() => "admin-ok";
+
+[RateLimit(Max = 5, Per = 60)]
+public int limited() => 1;

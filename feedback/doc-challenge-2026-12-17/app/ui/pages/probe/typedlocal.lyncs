@@ -1,0 +1,9 @@
+public LynNode TypedLocal() {
+    string msg = state("");
+    return (
+        <div>
+            <button id="b" onClick={() => { if (true) { string s = "inner"; msg = s; } }}>go</button>
+            <p id="o">{msg}</p>
+        </div>
+    );
+}

@@ -1,0 +1,103 @@
+// Parsing on the server: CSV, expressions, markdown, JSON, query strings, unicode.
+using System.Globalization;
+using System.Text;
+
+// ---------- CSV ----------
+public List<List<string>> parseCsv(string text) {
+    // FormatException deliberately escapes: tests the documented "unexpected exception" path.
+    return App.Csv.Parse(text);
+}
+
+[Route("/api/csv", "POST")]
+public Dict csvEndpoint(string text) {
+    try {
+        var rows = App.Csv.Parse(text);
+        return dict("rows", rows, "count", rows.Count, "widths", rows.Select(r => r.Count).ToList());
+    } catch (FormatException ex) {
+        throw new LynErrors.ValidationError(stringMap("text", ex.Message));
+    }
+}
+
+[Route("/api/csv-upload", "POST")]
+public Dict csvUpload(UploadedFile? file) {
+    if (file is null) throw new LynErrors.HttpError("Missing file", 400);
+    file.Validate(5_000_000, "text/csv", "text/plain");
+    var rows = App.Csv.Parse(file.TextContent());
+    return dict("count", rows.Count, "detected", file.DetectedType(), "first", rows.Count > 0 ? rows[0] : null, "safe", file.SafeFilename());
+}
+
+// ---------- Expressions ----------
+public double evalExpr(string e) {
+    try { return App.Expr.Eval(e); }
+    catch (FormatException ex) { throw new LynErrors.HttpError("Bad expression: " + ex.Message, 400); }
+    catch (DivideByZeroException ex) { throw new LynErrors.ValidationError(stringMap("e", ex.Message)); }
+}
+
+[Route("/api/expr", "GET")]
+public Dict exprEndpoint(string e) {
+    return dict("expr", e, "value", evalExpr(e));
+}
+
+// ---------- Markdown ----------
+public string renderMd(string src) => App.Md.Render(src);
+
+// ---------- JSON ----------
+private static int depthOf(object? v) {
+    if (v is IDictionary<string, object?> d) return 1 + (d.Count == 0 ? 0 : d.Values.Max(depthOf));
+    if (v is IList l) { int m = 0; foreach (var x in l) m = Math.Max(m, depthOf(x)); return 1 + m; }
+    return 0;
+}
+
+private static string typeOf(object? v) => v == null ? "null" : v.GetType().Name;
+
+[Route("/api/json", "POST")]
+public Dict jsonEndpoint(LynRequest req) {
+    var body = req.JsonMap();
+    return dict("depth", depthOf(body), "keys", body.Keys.ToList(), "types", body.ToDictionary(kv => kv.Key, kv => (object?)typeOf(kv.Value)), "echo", body);
+}
+
+public Dict jsonRpc(Dict payload) {
+    return dict("depth", depthOf(payload), "keys", payload.Keys.ToList(), "types", payload.ToDictionary(kv => kv.Key, kv => (object?)typeOf(kv.Value)), "echo", payload);
+}
+
+public object? echo(object? v) => v;
+
+public Dict numbers(long big, double d, decimal m, int i) {
+    return dict("big", big, "bigStr", big.ToString(), "d", d, "dStr", d.ToString("R", CultureInfo.InvariantCulture), "m", m, "i", i, "sum", 0.1 + 0.2, "negZero", -0.0, "bigPlus1", big + 1);
+}
+
+// ---------- Query strings ----------
+[Route("/api/qs", "GET")]
+public Dict qsEndpoint(LynRequest req, string tag = "", int n = 0) {
+    return dict("raw", req.QueryString, "query", req.Query(), "tag", tag, "n", n);
+}
+
+[Route("/api/qs-list", "GET")]
+public Dict qsList(List<string> tag) {
+    return dict("tags", tag, "count", tag.Count);
+}
+
+// ---------- Unicode ----------
+public Dict unicodeInfo(string s) {
+    var elems = new List<string>();
+    var en = StringInfo.GetTextElementEnumerator(s);
+    while (en.MoveNext()) elems.Add((string)en.Current);
+    var cps = new List<string>();
+    foreach (var r in s.EnumerateRunes()) cps.Add($"U+{r.Value:X4}");
+    elems.Reverse();
+    return dict(
+        "utf16", s.Length,
+        "graphemes", StringInfo.ParseCombiningCharacters(s).Length,
+        "codepoints", cps.Count,
+        "utf8Bytes", Encoding.UTF8.GetByteCount(s),
+        "upper", s.ToUpperInvariant(),
+        "lyUpper", upper(s),
+        "reversed", string.Concat(elems),
+        "cps", cps,
+        "echo", s
+    );
+}
+
+// ---------- recursion baseline (plain C#) ----------
+private static int rec(int n) => n == 0 ? 0 : 1 + rec(n - 1);
+public int recurse(int n) => rec(n);
