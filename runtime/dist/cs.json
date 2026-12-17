@@ -7,7 +7,8 @@
   "toNum": "function toNum(t){if(\"number\"==typeof t)return Number.isNaN(t)?0:t;if(\"boolean\"==typeof t)return t?1:0;if(\"string\"!=typeof t)return 0;const e=t.replace(/^[\\t-\\r ]+|[\\t-\\r ]+$/g,\"\");return/^[+-]?(?:(?:\\d+\\.?\\d*|\\.\\d+)(?:[eE][+-]?\\d+)?|Infinity)$/.test(e)?Number(e):0}",
   "fixedDigits": "function fixedDigits(n,t,i){const e=new DataView(new ArrayBuffer(8));e.setFloat64(0,Math.abs(n));const s=e.getUint32(0),g=s>>>20&2047;let a=BigInt(1048575&s)<<32n|BigInt(e.getUint32(4));g&&(a|=1n<<52n);const c=(g||1)-1075;let o=a*10n**BigInt(t);if(c>=0)o<<=BigInt(c);else{const n=1n<<BigInt(-c),t=o%n*2n;o/=n,(t>n||t===n&&(i||o%2n==1n))&&(o+=1n)}const r=o.toString().padStart(t+1,\"0\");return 0===t?r:r.slice(0,-t)+\".\"+r.slice(-t)}",
   "ordinal": "function ordinal(n,r){return n<r?-1:n>r?1:0}",
-  "lynPermissions": "function lynPermissions(){if(Array.isArray(global.__lyn_permissions))return global.__lyn_permissions;if(global.document&&\"function\"==typeof global.document.querySelector){const r=global.document.querySelector('meta[name=\"lyn-permissions\"]');if(r)try{const e=JSON.parse(r.getAttribute(\"content\")||\"[]\");if(Array.isArray(e))return e}catch(r){}}return[]}"
+  "lynPermissions": "function lynPermissions(){if(Array.isArray(global.__lyn_permissions))return global.__lyn_permissions;if(global.document&&\"function\"==typeof global.document.querySelector){const r=global.document.querySelector('meta[name=\"lyn-permissions\"]');if(r)try{const e=JSON.parse(r.getAttribute(\"content\")||\"[]\");if(Array.isArray(e))return e}catch(r){}}return[]}",
+  "zStore": "function zStore(){const t=global.__lynZ;return t&&Object.getPrototypeOf(t)===Object.prototype||(global.__lynZ={}),global.__lynZ}"
  },
  "functions": {
   "truthy": "truthy:r=>!1!==r&&null!=r&&\"\"!==r&&0!==r&&!Number.isNaN(r)",
@@ -64,8 +65,8 @@
   "without": "without:(r,a)=>Array.isArray(r)?r.filter(r=>!cs.eq(r,a)):[]",
   "fieldErrors": "fieldErrors(r){const o=r&&r.data&&r.data.errors,s={};if(!isMap(o))return s;for(const r of php.ownKeys(o)){const t=o[r];php.setKey(s,r,Array.isArray(t)?t.length?t[0]:\"\":t)}return s}",
   "zIndex": "zIndex:(o,t)=>(({base:0,dropdown:1e3,sticky:1100,overlay:1200,modal:1300,popover:1400,toast:1500,tooltip:1600}[cs.str(o||\"base\")]??0)+toNum(t))",
-  "zIndexNext": "zIndexNext(l){const n=global.__lynZ||(global.__lynZ={}),o=cs.str(l||\"modal\"),a=(void 0!==n[o]?n[o]:cs.zIndex(o,0))+1;return n[o]=a,a}",
-  "zIndexRelease": "zIndexRelease(l,a){const n=global.__lynZ||(global.__lynZ={}),e=cs.str(l||\"modal\");return n[e]===a&&(n[e]=Math.max(cs.zIndex(e,0),a-1)),null}",
+  "zIndexNext": "zIndexNext(e){const o=zStore(),r=cs.str(e||\"modal\"),t=(void 0!==o[r]?o[r]:cs.zIndex(r,0))+1;return o[r]=t,t}",
+  "zIndexRelease": "zIndexRelease(e,a){const n=zStore(),r=cs.str(e||\"modal\");return n[r]===a&&(n[r]=Math.max(cs.zIndex(r,0),a-1)),null}",
   "is_allowed": "is_allowed(t){const r=cs.str(t).trim().toLowerCase();if(!r)return!1;const s=r.split(/[|,]+/).map(t=>t.trim()).filter(Boolean);if(!s.length)return!1;const e=lynPermissions();for(let t=0;t<s.length;t++){const r=s[t];for(let t=0;t<e.length;t++){const s=cs.str(e[t]).trim().toLowerCase();if(s){if(\"*\"===s||s===r)return!0;if(s.endsWith(\".*\")&&r.startsWith(s.slice(0,-1)))return!0;if(s.endsWith(\":*\")&&r.startsWith(s.slice(0,-1)))return!0}}}return!1}",
   "isAllowed": "isAllowed:l=>cs.is_allowed(l)"
  },
@@ -79,6 +80,7 @@
   "fixedDigits": [],
   "ordinal": [],
   "lynPermissions": [],
+  "zStore": [],
   "truthy": [],
   "str": [
    "toStr"
@@ -242,11 +244,13 @@
   ],
   "zIndexNext": [
    "str",
-   "zIndex"
+   "zIndex",
+   "zStore"
   ],
   "zIndexRelease": [
    "str",
-   "zIndex"
+   "zIndex",
+   "zStore"
   ],
   "is_allowed": [
    "str",
