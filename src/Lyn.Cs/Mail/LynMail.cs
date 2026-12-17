@@ -227,7 +227,20 @@ public static class LynMail
     }
 
     public static void Send(string to, string subject, string? html = null, string? text = null, string? from = null) =>
-        _driver.Deliver(new Message(to, from ?? _defaultFrom, subject, html, text));
+        _driver.Deliver(new Message(OneAddress(to), from ?? _defaultFrom, subject, html, text));
+
+    // "a@x.test, b@y.test" reaches both at a mail API, so a form field could add recipients. A comma or semicolon is
+    // only part of one address inside a quoted name: "Doe, Jane" <jane@x.test>
+    private static string OneAddress(string to)
+    {
+        string bare = QuotedNameRe.Replace(to ?? "", "");
+        int brackets = bare.Count(c => c == '<');
+        if (bare.Any(c => c is ',' or ';' || char.IsControl(c)) || brackets > 1 || (brackets == 0 && bare.Count(c => c == '@') > 1))
+            throw new ArgumentException("A mail goes to one address: call LynMail.Send once for each recipient");
+        return to!;
+    }
+
+    private static readonly System.Text.RegularExpressions.Regex QuotedNameRe = new("\"(?:[^\"\\\\]|\\\\.)*\"", System.Text.RegularExpressions.RegexOptions.NonBacktracking);
 
     public static void SendComponent(LynProject project, string componentName, Dictionary<string, object?> props, string to, string subject, string? from = null)
     {
@@ -249,7 +262,7 @@ public static class LynMail
         });
         return LynQueue.Dispatch("lyn:mail", new Dictionary<string, object?>
         {
-            ["to"] = to, ["from"] = from ?? _defaultFrom, ["subject"] = subject, ["html"] = html, ["text"] = text
+            ["to"] = OneAddress(to), ["from"] = from ?? _defaultFrom, ["subject"] = subject, ["html"] = html, ["text"] = text
         });
     }
 }
