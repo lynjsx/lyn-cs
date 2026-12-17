@@ -47,7 +47,7 @@ public sealed class CSharpEmitter
         public BindingPlan(Analyzer.CompDef comp)
         {
             Comp = comp;
-            foreach (var p in comp.Params) PropVars.Add(p.Name);
+            foreach (var p in comp.Params) if (!IsRequestType(p.Type)) PropVars.Add(p.Name);
             foreach (var sv in comp.StateVars) StateVars.Add(sv.Name);
             foreach (var cv in comp.ContextVars) StateVars.Add(cv.Name);
             foreach (var lv in comp.LiveVars) StateVars.Add(lv.Name);
@@ -152,7 +152,8 @@ public sealed class CSharpEmitter
         sb.Append("    // __LYN_META_SLOT__\n");
         sb.Append("}\n");
 
-        return new EmitResult(_className, sb.ToString(), plans, new List<LineMark>(_marks));
+        var (code, lineMarks) = ApplyJsxLineMarks(sb.ToString(), new List<LineMark>(_marks));
+        return new EmitResult(_className, code, plans, lineMarks);
     }
 
     /// <summary>The generated method that returns the classes named by a target's [Middleware(typeof(...))].</summary>
@@ -203,6 +204,12 @@ public sealed class CSharpEmitter
                 sb.Append($"        {p.Type} props = __props;\n");
                 continue;
             }
+            if (IsRequestType(p.Type))
+            {
+                // The request being answered (never a prop: a caller can't hand one in, and it isn't sent to the browser)
+                sb.Append($"        {p.Type} {p.Name} = ComponentContext.Current?.Request!;\n");
+                continue;
+            }
             string defVal = p.DefaultExpr ?? DefaultForType(p.Type);
             sb.Append($"        {p.Type} {p.Name} = _prop<{p.Type}>(__props, {LynJson.Quote(p.Name)}, {defVal});\n");
         }
@@ -239,7 +246,7 @@ public sealed class CSharpEmitter
                     sb.Append("            var __pMap = new Dictionary<string, object?>(StringComparer.Ordinal);\n");
                     foreach (var p in comp.Params)
                     {
-                        if (p.Name != "children")
+                        if (p.Name != "children" && !IsRequestType(p.Type))
                             sb.Append($"            __pMap[{LynJson.Quote(p.Name)}] = {p.Name};\n");
                     }
                     foreach (string sl in CollectUsedServerLocals(comp, plan))
@@ -333,6 +340,8 @@ public sealed class CSharpEmitter
         sb.Append("    }\n");
     }
 
+    internal static bool IsRequestType(string type) => type.Trim().TrimEnd('?') is "LynRequest" or "Lyn.Http.LynRequest";
+
     private List<string> CollectUsedServerLocals(Analyzer.CompDef comp, BindingPlan plan)
     {
         if (comp.ServerLocals.Count == 0) return new List<string>();
@@ -422,7 +431,76 @@ public sealed class CSharpEmitter
             return interactive ? EmitInteractiveJsx(node, plan, reactive, isRoot) : EmitStaticJsx(node);
         });
 
-    private string EmitStaticJsx(JsxNode node)
+    // Put before the code of each JSX node; Emit turns it into a line break that maps to the node's .lyncs line, so a
+    // compile error or a stack frame inside JSX names its own line (not the line of `return (`)
+    private const char LineMarkStart = '\u0001', LineMarkEnd = '\u0002';
+    private static string JsxLineMark(JsxNode node) => node.Line > 0 ? $"{LineMarkStart}{node.Line}{LineMarkEnd}" : "";
+
+    private string EmitStaticJsx(JsxNode node) => JsxLineMark(node) + EmitStaticJsxCore(node);
+
+    private string EmitInteractiveJsx(JsxNode node, BindingPlan plan, HashSet<string> reactive, bool isRoot) =>
+        JsxLineMark(node) + EmitInteractiveJsxCore(node, plan, reactive, isRoot);
+
+    /// <summary>
+    /// Turns the JSX line marks in the generated code into line breaks, each with a line mark of its own; the line
+    /// after one goes back to the mapping it had.
+    /// </summary>
+    private static (string Code, List<LineMark> Marks) ApplyJsxLineMarks(string code, List<LineMark> marks)
+    {
+        if (code.IndexOf(LineMarkStart) < 0) return (code, marks);
+        var outSb = new StringBuilder(code.Length + 256);
+        var outMarks = new List<LineMark>();
+        int origLine = 1, outLine = 1, mi = 0;
+        LineMark? governing = null;
+        bool overridden = false;
+        void AddMark(LineMark m)
+        {
+            if (outMarks.Count > 0 && outMarks[^1].GenLine == m.GenLine) outMarks.RemoveAt(outMarks.Count - 1);
+            outMarks.Add(m);
+        }
+        void StartLine()
+        {
+            bool own = false;
+            while (mi < marks.Count && marks[mi].GenLine <= origLine)
+            {
+                governing = marks[mi++];
+                own = true;
+            }
+            if (own && governing is not null && governing.GenLine == origLine)
+                AddMark(new LineMark(outLine, governing.SrcLine, governing.Linear));
+            else if (overridden && governing is not null)
+                AddMark(governing.Linear
+                    ? new LineMark(outLine, governing.SrcLine == 0 ? 0 : governing.SrcLine + (origLine - governing.GenLine), true)
+                    : new LineMark(outLine, governing.SrcLine, false));
+            overridden = false;
+        }
+        StartLine();
+        for (int i = 0; i < code.Length; i++)
+        {
+            char c = code[i];
+            if (c == LineMarkStart)
+            {
+                int end = code.IndexOf(LineMarkEnd, i);
+                int line = int.Parse(code.AsSpan(i + 1, end - i - 1), System.Globalization.CultureInfo.InvariantCulture);
+                i = end;
+                outSb.Append('\n');
+                outLine++;
+                AddMark(new LineMark(outLine, line, false));
+                overridden = true;
+                continue;
+            }
+            outSb.Append(c);
+            if (c == '\n')
+            {
+                origLine++;
+                outLine++;
+                StartLine();
+            }
+        }
+        return (outSb.ToString(), outMarks);
+    }
+
+    private string EmitStaticJsxCore(JsxNode node)
     {
         switch (node)
         {
@@ -483,7 +561,7 @@ public sealed class CSharpEmitter
         }
     }
 
-    private string EmitInteractiveJsx(JsxNode node, BindingPlan plan, HashSet<string> reactive, bool isRoot)
+    private string EmitInteractiveJsxCore(JsxNode node, BindingPlan plan, HashSet<string> reactive, bool isRoot)
     {
         switch (node)
         {

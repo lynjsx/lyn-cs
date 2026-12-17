@@ -52,6 +52,8 @@ public sealed class ComponentContext
     public ContextStore ContextStore { get; }
     public LiveHub LiveHub { get; }
     public object? User { get; }
+    /// <summary>The request being answered (a page's, an RPC's or an endpoint's); null outside one.</summary>
+    public Http.LynRequest? Request { get; init; }
     public List<IslandRecord> Islands { get; } = new();
     public HashSet<string> Modules { get; } = new(StringComparer.Ordinal);
     public HashSet<string> CsHelpers { get; } = new(StringComparer.Ordinal);

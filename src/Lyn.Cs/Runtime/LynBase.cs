@@ -251,7 +251,14 @@ public abstract class LynBase
         _ => true
     };
 
-    protected static string str(object? v) => v is null ? "" : (Convert.ToString(v, CultureInfo.InvariantCulture) ?? "");
+    // A list or dict is its JSON text (as runtime/cs.js toStr), never a CLR type name
+    protected static string str(object? v) => v switch
+    {
+        null => "",
+        string s => s,
+        System.Collections.IDictionary or System.Collections.IList => Json.LynJson.Stringify(v),
+        _ => Convert.ToString(v, CultureInfo.InvariantCulture) ?? ""
+    };
 
     // A number as it is, true 1 and false 0, a decimal string (" 5 ", ".5", "1e3") its value, anything else 0; NaN is 0
     // (as runtime/cs.js num)

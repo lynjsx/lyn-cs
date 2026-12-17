@@ -6,7 +6,8 @@ namespace Lyn.Runtime;
 public sealed class LynCall
 {
     public object? data { get; set; }
-    public int status { get; set; }
+    /// <summary>Where the call is: "idle" (not run yet), "loading", "success" or "error" (as call.js sets it).</summary>
+    public string status { get; set; } = "idle";
     public string? error { get; set; }
     public bool loading { get; set; }
     public int progress { get; set; }

@@ -24,6 +24,9 @@ public static class LynErrors
         public int Status { get; }
         public new Dictionary<string, object?>? Data { get; }
 
+        /// <summary>For a 429: the seconds until the client may try again (the Retry-After header).</summary>
+        public int? RetryAfter { get; init; }
+
         public HttpError(string message, int status = 400, Dictionary<string, object?>? data = null)
             : base(message)
         {

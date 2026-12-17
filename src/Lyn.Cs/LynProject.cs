@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Reflection;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -56,6 +57,15 @@ public sealed class LynProject : IDisposable
     private readonly List<EndpointRoute> _endpoints = new();
     private readonly List<AdminFnEntry> _adminOnlyFunctions = new();
     private RoslynCompiler.CollectibleContext? _currentLoadContext;
+    private Assembly? _currentAssembly;
+
+    /// <summary>A class of the project's compiled code (src/**/*.cs and .lyncs files), by full or simple name.</summary>
+    public Type? FindCompiledType(string name)
+    {
+        var asm = _currentAssembly;
+        if (asm is null) return null;
+        return asm.GetType(name) ?? asm.GetTypes().FirstOrDefault(t => t.Name == name && !t.IsNested);
+    }
 
     public LynConfig Config { get; }
     public LiveHub LiveHub { get; } = LiveHub.Global;
@@ -168,12 +178,13 @@ public sealed class LynProject : IDisposable
             var sources = new List<(string FileName, string SourceCode)>();
             var byClass = new Dictionary<string, FileCompiler.CompiledFile>(StringComparer.Ordinal);
             int seq = 0;
+            var rpcNames = FileCompiler.ProjectServerFunctions(paths);
 
             foreach (string p in paths)
             {
                 _fileMtimes[p] = Mtime(p);
                 string cls = $"F_{buildId}_{++seq}_{FileCompiler.Sha1Hex(p)[..8]}";
-                var cf = FileCompiler.CompileFile(p, cls);
+                var cf = FileCompiler.CompileFile(p, cls, rpcNames);
                 _compiledFiles[p] = cf;
                 hashes.Add(cf.Hash);
                 sources.Add((cls + ".cs", cf.CSharpCode));
@@ -198,6 +209,7 @@ public sealed class LynProject : IDisposable
             var compiled = RoslynCompiler.Compile($"LynCompiled_{buildId}", sources, byClass);
             UnloadContext();
             _currentLoadContext = compiled.LoadContext;
+            _currentAssembly = compiled.Assembly;
 
             var layoutsByDir = new Dictionary<string, string>(StringComparer.Ordinal);
             foreach (var kv in _compiledFiles)
@@ -375,12 +387,13 @@ public sealed class LynProject : IDisposable
         var sources = new List<(string FileName, string SourceCode)>();
 
         int seq = 0;
+        var rpcNames = FileCompiler.ProjectServerFunctions(paths);
         foreach (string p in paths)
         {
             try
             {
                 string cls = $"Chk_{++seq}_{FileCompiler.Sha1Hex(p)[..8]}";
-                var cf = FileCompiler.CompileFile(p, cls);
+                var cf = FileCompiler.CompileFile(p, cls, rpcNames);
                 compiled.Add(cf);
                 byClass[cls] = cf;
                 sources.Add((cls + ".cs", cf.CSharpCode));
@@ -452,7 +465,26 @@ public sealed class LynProject : IDisposable
         return new CheckResult(paths.Count, diagnostics, diagnostics.Count == 0);
     }
 
+    /// <summary>
+    /// How deep components may nest in one render (a component rendering itself for each level of a tree counts one
+    /// level each). Deeper fails that request with a 500, instead of overflowing the stack, which ends the process.
+    /// </summary>
+    public const int MaxComponentDepth = 256;
+
+    [ThreadStatic] private static int _renderDepth;
+
     public static LynNode RenderActiveComponent(string name, Dictionary<string, object?>? props)
+    {
+        if (_renderDepth >= MaxComponentDepth)
+            throw new LynErrors.HttpError($"Components nested deeper than {MaxComponentDepth} levels (at <{name}>)", 500);
+        // Also stops short of the end of a small stack (a thread started with less than the default)
+        RuntimeHelpers.EnsureSufficientExecutionStack();
+        _renderDepth++;
+        try { return RenderComponentAtDepth(name, props); }
+        finally { _renderDepth--; }
+    }
+
+    private static LynNode RenderComponentAtDepth(string name, Dictionary<string, object?>? props)
     {
         var proj = ActiveLocal.Value ?? throw new InvalidOperationException($"No active LynProject while rendering <{name}>");
         if (!proj._components.TryGetValue(name, out var entry))
@@ -475,14 +507,11 @@ public sealed class LynProject : IDisposable
             }
         }
 
-        try
-        {
-            return (LynNode)entry.Method.Invoke(entry.Instance, new object?[] { props ?? new Dictionary<string, object?>(StringComparer.Ordinal) })!;
-        }
-        catch (TargetInvocationException tie) when (tie.InnerException is not null)
-        {
-            throw tie.InnerException;
-        }
+        // The component's own exception comes through as it is, with its stack trace (the .lyncs frames the error page
+        // and the log map). Caught and rethrown at each level instead, it would lose them, and each rethrow would
+        // start on top of the stack of the one before: deep trees overflowed the stack while unwinding.
+        return (LynNode)entry.Method.Invoke(entry.Instance, BindingFlags.DoNotWrapExceptions, null,
+            new object?[] { props ?? new Dictionary<string, object?>(StringComparer.Ordinal) }, null)!;
     }
 
     public FragmentResult RenderFragment(string componentName, Dictionary<string, object?>? props = null, ComponentContext? ctx = null)
@@ -507,9 +536,10 @@ public sealed class LynProject : IDisposable
         Dictionary<string, string> routeParams,
         string path,
         Dictionary<string, string> query,
-        object? user)
+        object? user,
+        Http.LynRequest? request = null)
     {
-        var ctx = new ComponentContext(new ContextStore(), LiveHub, user);
+        var ctx = new ComponentContext(new ContextStore(), LiveHub, user) { Request = request };
         var props = new Dictionary<string, object?>(StringComparer.Ordinal);
         foreach (var kv in query) props[kv.Key] = kv.Value;
         foreach (var kv in routeParams) props[kv.Key] = kv.Value;
@@ -683,6 +713,16 @@ public sealed class LynProject : IDisposable
             return new RouteMatch<PageRoute>(r, p);
         }
         return null;
+    }
+
+    /// <summary>The methods [Route] endpoints take at this path (empty: no endpoint has it).</summary>
+    public SortedSet<string> EndpointMethodsAt(string path)
+    {
+        string clean = NormalizePath(path);
+        var methods = new SortedSet<string>(StringComparer.Ordinal);
+        foreach (var ep in _endpoints)
+            if (ep.Regex.IsMatch(clean)) methods.UnionWith(ep.Methods);
+        return methods;
     }
 
     public RouteMatch<EndpointRoute>? MatchEndpoint(string method, string path)

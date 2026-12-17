@@ -246,6 +246,16 @@ public Dict ping() {
         }
 
         var app = new LynApp(cfg);
+        bool startupRan;
+        try
+        {
+            startupRan = app.RunStartup();
+        }
+        catch (Exception ex)
+        {
+            stderr.WriteLine("Startup failed: " + ex.Message);
+            return 1;
+        }
         bool hasAdmin = app.Project.AdminOnlyFunctions.Count > 0 || app.Project.Endpoints.Any(e => e.Admin is not null);
         if (enableAdmin || (cfg.Dev && hasAdmin))
             app.Admin(new Lyn.Admin.AdminPanel.Config { Title = cfg.Title + " — Admin" });
@@ -258,6 +268,7 @@ public Dict ping() {
         if (app.AdminPanel is not null)
             stdout.WriteLine($"  Lyn Admin UI:  {server.BaseUrl}{app.AdminPanel.Prefix}");
         stdout.WriteLine($"  Health:        {server.BaseUrl}/_lyn/health");
+        if (startupRan) stdout.WriteLine("  Startup:       Configure(app) ran");
 
         using var quit = new ManualResetEventSlim(false);
         Console.CancelKeyPress += (_, e) => { e.Cancel = true; quit.Set(); };
@@ -345,7 +356,7 @@ public Dict ping() {
             stderr.WriteLine("Usage: lyncs compile <file.lyncs> [--js]");
             return 1;
         }
-        var cf = FileCompiler.CompileFile(file);
+        var cf = FileCompiler.CompileFile(file, null, FileCompiler.ProjectServerFunctionsAround(file));
         if (showJs)
         {
             foreach (var kv in cf.JsComponents)
