@@ -35,7 +35,9 @@ public sealed class DevServer : IDisposable
         _listener.Start();
         Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
         _cts = new CancellationTokenSource();
-        _acceptLoop = Task.Run(() => AcceptLoopAsync(_cts.Token));
+        // Without the caller's context: someone signed in with LynAuth.Login at startup isn't every visitor's user
+        using (ExecutionContext.SuppressFlow())
+            _acceptLoop = Task.Run(() => AcceptLoopAsync(_cts.Token));
     }
 
     public void Stop()

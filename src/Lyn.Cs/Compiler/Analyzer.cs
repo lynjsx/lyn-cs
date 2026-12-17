@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text;
 using System.Text.RegularExpressions;
 
@@ -215,6 +216,7 @@ public sealed class Analyzer
                 {
                     string attrInner = src.Substring(pos + 1, closeBracket - pos - 1).Trim();
                     bool consumed = false;
+                    string? unknown = null;
                     foreach (string singleAttr in SplitArgs(attrInner))
                     {
                         string t = singleAttr.Trim();
@@ -269,6 +271,9 @@ public sealed class Analyzer
                                     pendingMws.Add(ParseMiddlewareAnn(argsInner));
                                     consumed = true;
                                     break;
+                                default:
+                                    unknown ??= aName;
+                                    break;
                             }
                         }
                         catch (ArgumentException ae)
@@ -278,6 +283,9 @@ public sealed class Analyzer
                     }
                     if (consumed)
                     {
+                        // Dropping it would leave the target public when it is a misspelled guard
+                        if (unknown is not null)
+                            throw new LynErrors.CompileError($"Unknown attribute [{unknown}] next to a Lyn attribute (Route, Auth, Permission, RateLimit, Middleware, Service, Admin, AdminField)", _file, line, 1);
                         pos = closeBracket + 1;
                         continue;
                     }
@@ -353,6 +361,7 @@ public sealed class Analyzer
                 }
             }
 
+            CheckGuardsHaveTarget(pendingAuth, pendingRate, pendingPerms, pendingMws, line);
             pendingRoute = null;
             pendingAuth = null;
             pendingRate = null;
@@ -368,11 +377,20 @@ public sealed class Analyzer
             pos = fEnd > pos ? fEnd : pos + 1;
         }
 
+        CheckGuardsHaveTarget(pendingAuth, pendingRate, pendingPerms, pendingMws, LineAt(src, len));
+
         var fnByName = new Dictionary<string, FnDef>(StringComparer.Ordinal);
         foreach (var fn in functions) fnByName[fn.Name] = fn;
         foreach (var comp in components) MarkServerCalls(comp, fnByName, jsx);
 
         return new Analysis(_file, _raw, src, jsx, usings, fields, components, functions);
+    }
+
+    private void CheckGuardsHaveTarget(AuthAnn? auth, RateLimitAnn? rate, List<PermissionAnn> perms, List<MiddlewareAnn> mws, int line)
+    {
+        string? guard = auth is not null ? "Auth" : rate is not null ? "RateLimit" : perms.Count > 0 ? "Permission" : mws.Count > 0 ? "Middleware" : null;
+        if (guard is not null)
+            throw new LynErrors.CompileError($"[{guard}] guards nothing here: put it directly above a function or component (other attributes may follow only if they are Lyn's)", _file, line, 1);
     }
 
     private CompDef AnalyzeComponent(
@@ -585,7 +603,7 @@ public sealed class Analyzer
         var methods = new List<string>();
         foreach (string p in parts)
         {
-            string t = p.Trim();
+            string t = NamedArg(p);
             int eq = FindTopLevelChar(t, '=');
             if (eq < 0)
             {
@@ -605,6 +623,7 @@ public sealed class Analyzer
                 {
                     methods.AddRange(ParseStringArray(v).Select(x => x.ToUpperInvariant()));
                 }
+                else throw new ArgumentException($"[Route] has no option '{k}' (Path, Methods)");
             }
         }
         if (methods.Count == 0) methods.Add("GET");
@@ -613,8 +632,30 @@ public sealed class Analyzer
 
     private static AuthAnn ParseAuthAnn(string inner)
     {
-        string a = string.IsNullOrWhiteSpace(inner) ? "" : Unquote(inner);
-        return new AuthAnn(a.Length == 0 ? null : a);
+        if (string.IsNullOrWhiteSpace(inner)) return new AuthAnn(null);
+        var args = SplitArgs(inner);
+        string t = NamedArg(args[0]);
+        int eq = FindTopLevelChar(t, '=');
+        if (args.Count > 1 || (eq >= 0 && !t[..eq].Trim().Equals("Ability", StringComparison.OrdinalIgnoreCase)))
+            throw new ArgumentException("[Auth] takes one ability: [Auth] or [Auth(\"admin\")]. Use [Permission(...)] for more rules");
+        string a = Unquote(t[(eq + 1)..]).Trim();
+        return new AuthAnn(a.Length == 0 || a == "null" ? null : a);
+    }
+
+    // `max: 5` (a C# named argument) reads as `max = 5`
+    private static string NamedArg(string arg)
+    {
+        string t = arg.Trim();
+        var m = NamedArgRe.Match(t);
+        return m.Success ? m.Groups[1].Value + " = " + t[m.Length..] : t;
+    }
+
+    private static readonly Regex NamedArgRe = new(@"\A([A-Za-z_][A-Za-z0-9_]*)\s*:(?!:)\s*", RegexOptions.Compiled);
+
+    private static int RateNumber(string text)
+    {
+        if (int.TryParse(text.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out int n) && n > 0) return n;
+        throw new ArgumentException($"[RateLimit] needs whole numbers above 0, not '{text.Trim()}': [RateLimit(Max = 30, Per = 60)]");
     }
 
     private static RateLimitAnn ParseRateAnn(string inner)
@@ -624,32 +665,37 @@ public sealed class Analyzer
         int posIdx = 0;
         foreach (string p in args)
         {
-            string t = p.Trim();
+            string t = NamedArg(p);
             int eq = FindTopLevelChar(t, '=');
             if (eq < 0)
             {
-                if (posIdx == 0 && int.TryParse(t, out int m)) max = m;
-                else if (posIdx == 1 && int.TryParse(t, out int s)) per = s;
+                if (posIdx == 0) max = RateNumber(t);
+                else if (posIdx == 1) per = RateNumber(t);
+                else throw new ArgumentException("[RateLimit] takes a maximum and a number of seconds");
                 posIdx++;
             }
             else
             {
                 string k = t[..eq].Trim();
                 string v = t[(eq + 1)..].Trim();
-                if (k.Equals("Max", StringComparison.OrdinalIgnoreCase)) max = int.Parse(v);
-                else if (k.Equals("Per", StringComparison.OrdinalIgnoreCase) || k.Equals("Window", StringComparison.OrdinalIgnoreCase) || k.Equals("DecaySeconds", StringComparison.OrdinalIgnoreCase))
-                    per = int.Parse(v);
+                if (k.Equals("Max", StringComparison.OrdinalIgnoreCase)) max = RateNumber(v);
+                else if (k.ToLowerInvariant() is "per" or "window" or "windowseconds" or "decayseconds") per = RateNumber(v);
+                else throw new ArgumentException($"[RateLimit] has no option '{k}' (Max, Per)");
             }
         }
         return new RateLimitAnn(max, per);
     }
+
+    private static readonly Regex MiddlewareTypeRe = new(@"\A[A-Za-z_][A-Za-z0-9_.:<>, ]*\z", RegexOptions.Compiled);
 
     private static MiddlewareAnn ParseMiddlewareAnn(string inner)
     {
         string t = inner.Trim();
         if (t.StartsWith("typeof(", StringComparison.Ordinal) && t.EndsWith(')'))
             t = t[7..^1].Trim();
-        return new MiddlewareAnn(Unquote(t));
+        t = Unquote(t);
+        if (!MiddlewareTypeRe.IsMatch(t)) throw new ArgumentException("[Middleware] needs a class: [Middleware(typeof(AuditMiddleware))]");
+        return new MiddlewareAnn(t);
     }
 
     private static PermissionAnn ParsePermissionAnn(string inner)
@@ -658,9 +704,13 @@ public sealed class Analyzer
         bool enforce = true;
         foreach (string p in SplitArgs(inner))
         {
-            string t = p.Trim();
+            string t = NamedArg(p);
             int eq = FindTopLevelChar(t, '=');
-            if (eq < 0) key = Unquote(t);
+            if (eq < 0)
+            {
+                if (key.Length > 0) throw new ArgumentException($"[Permission] takes one key; use a second [Permission(...)] for {t}");
+                key = Unquote(t);
+            }
             else
             {
                 string k = t[..eq].Trim();
@@ -675,9 +725,11 @@ public sealed class Analyzer
                     case "description": desc = Unquote(v); break;
                     case "fallback": fallback = Unquote(v); break;
                     case "enforce": enforce = !Unquote(v).Equals("false", StringComparison.OrdinalIgnoreCase); break;
+                    default: throw new ArgumentException($"[Permission] has no option '{k}' (Key, Label, Group, Description, Fallback, Enforce)");
                 }
             }
         }
+        if (string.IsNullOrWhiteSpace(key)) throw new ArgumentException("[Permission] needs a key: [Permission(\"tasks.edit\")]");
         return new PermissionAnn(key, label, group, desc, fallback, enforce);
     }
 
@@ -715,6 +767,7 @@ public sealed class Analyzer
                 case "columns":
                     meta.Columns = ParseStringArray(v);
                     break;
+                default: throw new ArgumentException($"[Admin] has no option '{k}'");
             }
         }
         return meta;

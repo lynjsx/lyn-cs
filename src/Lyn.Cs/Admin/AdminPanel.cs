@@ -624,11 +624,14 @@ public sealed class AdminPanel
             {
                 if (target.Registered is not null) return target.Registered.Handler(new Dictionary<string, object?>(args), req);
                 if (target.AdminFn is not null)
-                    return _project.ServerRegistry.InvokeNamed(target.AdminFn.Name, target.AdminFn.Instance, target.AdminFn.Method, target.AdminFn.Params, target.AdminFn.Auth, target.AdminFn.Permissions, target.AdminFn.RateLimit, args, rawUser, req.ClientIp, req);
+                    return _project.ServerRegistry.InvokeNamed(target.AdminFn.Name, target.AdminFn.Instance, target.AdminFn.Method, target.AdminFn.Params, target.AdminFn.Auth, target.AdminFn.Permissions, target.AdminFn.RateLimit, args, rawUser, req.ClientIp, req, target.AdminFn.Middlewares);
                 if (target.Rpc is not null)
-                    return _project.ServerRegistry.InvokeNamed(target.Rpc.Name, target.Rpc.Target, target.Rpc.Method, target.Rpc.Params, target.Rpc.Auth, target.Rpc.Permissions, target.Rpc.RateLimit, args, rawUser, req.ClientIp, req);
+                {
+                    ServerRegistry.CheckGlobalGuard(target.Rpc.Name, rawUser);
+                    return _project.ServerRegistry.InvokeNamed(target.Rpc.Name, target.Rpc.Target, target.Rpc.Method, target.Rpc.Params, target.Rpc.Auth, target.Rpc.Permissions, target.Rpc.RateLimit, args, rawUser, req.ClientIp, req, target.Rpc.Middlewares);
+                }
                 if (target.Endpoint is not null)
-                    return _project.ServerRegistry.InvokeNamed(target.Endpoint.Name, target.Endpoint.Instance, target.Endpoint.Method, target.Endpoint.FnParams, target.Endpoint.Auth, target.Endpoint.Permissions, target.Endpoint.RateLimit, args, rawUser, req.ClientIp, req);
+                    return _project.ServerRegistry.InvokeNamed(target.Endpoint.Name, target.Endpoint.Instance, target.Endpoint.Method, target.Endpoint.FnParams, target.Endpoint.Auth, target.Endpoint.Permissions, target.Endpoint.RateLimit, args, rawUser, req.ClientIp, req, target.Endpoint.Middlewares);
                 throw new LynErrors.HttpError("No handler bound for " + id, 500);
             });
             sw.Stop();

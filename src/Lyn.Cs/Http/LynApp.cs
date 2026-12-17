@@ -419,10 +419,13 @@ public sealed class LynApp
                 object? activeUser = EffectiveUser(req);
                 var denied = CheckPageAuth(pm.Route, req, activeUser);
                 if (denied is not null) return denied;
-                var rendered = Project.RenderPage(pm.Route, pm.Params, path, req.Query(), activeUser);
-                if (rendered.RedirectUrl is not null)
-                    return LynResponse.Redirect(SafeRedirectTarget(rendered.RedirectUrl, rendered.RedirectExternal, req), rendered.RedirectStatus);
-                return LynResponse.Html(rendered.Html, rendered.Status, rendered.Headers);
+                return (LynResponse)ServerRegistry.Wrap(PageMiddlewares(pm.Route), req, _ =>
+                {
+                    var rendered = Project.RenderPage(pm.Route, pm.Params, path, req.Query(), activeUser);
+                    if (rendered.RedirectUrl is not null)
+                        return LynResponse.Redirect(SafeRedirectTarget(rendered.RedirectUrl, rendered.RedirectExternal, req), rendered.RedirectStatus);
+                    return LynResponse.Html(rendered.Html, rendered.Status, rendered.Headers);
+                })!;
             }
         }
 
@@ -471,12 +474,30 @@ public sealed class LynApp
         return url;
     }
 
+    // The layouts' middleware, outermost first, then the page's own
+    private List<ILynMiddleware>? PageMiddlewares(LynProject.PageRoute route)
+    {
+        List<ILynMiddleware>? all = null;
+        foreach (string name in route.Layouts.Append(route.Comp))
+            if (Project.Components.TryGetValue(name, out var ce) && ce.Middlewares is not null)
+                (all ??= new List<ILynMiddleware>()).AddRange(ce.Middlewares);
+        return all;
+    }
+
+    /// <summary>The guards of the page and of every layout around it: a guard on a layout covers the pages in it.</summary>
     private LynResponse? CheckPageAuth(LynProject.PageRoute route, LynRequest req, object? activeUser)
     {
-        if (!Project.Components.TryGetValue(route.Comp, out var ce)) return null;
+        foreach (string name in route.Layouts.Append(route.Comp))
+            if (Project.Components.TryGetValue(name, out var ce) && CheckComponentGuards(ce, name, req, activeUser) is { } denied)
+                return denied;
+        return null;
+    }
+
+    private LynResponse? CheckComponentGuards(LynProject.CompEntry ce, string name, LynRequest req, object? activeUser)
+    {
         if (ce.RateLimit is not null)
         {
-            try { ServerRegistry.CheckRateLimit("page:" + route.Comp, req.ClientIp, ce.RateLimit.Max, ce.RateLimit.PerSeconds); }
+            try { ServerRegistry.CheckRateLimit("page:" + name, req.ClientIp, ce.RateLimit.Max, ce.RateLimit.PerSeconds); }
             catch (LynErrors.HttpError he)
             {
                 return LynResponse.Html($"<!doctype html><title>{he.Status}</title><h1>{he.Status} Too Many Requests</h1>", he.Status,
@@ -632,7 +653,7 @@ public sealed class LynApp
                 Project.ServerRegistry.InvokeNamed(
                     ep.Name, ep.Instance, ep.Method, ep.FnParams,
                     ep.Auth, ep.Permissions, ep.RateLimit,
-                    merged, activeUser, req.ClientIp, req));
+                    merged, activeUser, req.ClientIp, req, ep.Middlewares));
 
             if (res is LynResponse lr) return lr;
             if (res is LynNode node) return LynResponse.Html(node.Html);

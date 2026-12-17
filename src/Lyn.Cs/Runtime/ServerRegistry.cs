@@ -28,13 +28,15 @@ public sealed class ServerRegistry
         public string DocSummary { get; }
         public string File { get; }
         public int Line { get; }
+        public IReadOnlyList<ILynMiddleware>? Middlewares { get; }
 
         public Entry(
             string name, object target, MethodInfo method, List<Analyzer.Param> parameters,
             Analyzer.AuthAnn? auth, Analyzer.RateLimitAnn? rateLimit, Analyzer.ServiceAnn? service,
             List<Analyzer.PermissionAnn> permissions, AdminMeta? admin, string docSummary,
-            string file, int line)
+            string file, int line, IReadOnlyList<ILynMiddleware>? middlewares = null)
         {
+            Middlewares = middlewares;
             Name = name;
             Target = target;
             Method = method;
@@ -101,12 +103,70 @@ public sealed class ServerRegistry
             // The caller's own limit applies before the call leaves this node
             if (entry.RateLimit is not null)
                 CheckRateLimit(fnName, remoteAddr, entry.RateLimit.Max, entry.RateLimit.PerSeconds);
-            return LynService.Call(entry.Service.Name, fnName, args ?? new List<object?>());
+            return AsRpcResult(Wrap(entry.Middlewares, req, _ => LynService.Call(entry.Service.Name, fnName, args ?? new List<object?>())));
         }
 
-        return InvokeMethod(entry.Name, entry.Target, entry.Method, entry.Params,
-            entry.Auth, entry.Permissions, entry.RateLimit,
-            args ?? new List<object?>(), null, user, remoteAddr, req);
+        return AsRpcResult(InvokeMethod(entry.Name, entry.Target, entry.Method, entry.Params,
+            entry.Auth, entry.Permissions, entry.RateLimit, entry.Middlewares,
+            args ?? new List<object?>(), null, user, remoteAddr, req));
+
+        object? AsRpcResult(object? result)
+        {
+            if (entry.Middlewares is not { Count: > 0 } || result is not LynResponse res) return result;
+            string body = res.Body().Trim();
+            object? json = null;
+            try { json = Json.LynJson.Parse(body); } catch (System.Text.Json.JsonException) { /* not JSON */ }
+            if (res.Status < 300) return json;
+            string? message = json is Dictionary<string, object?> m ? m.GetValueOrDefault("error")?.ToString() : null;
+            throw new LynErrors.HttpError(message ?? (res.Status == 401 ? "Authentication required" : "Forbidden"), res.Status < 400 ? 403 : res.Status);
+        }
+    }
+
+    /// <summary>The check of Configure(guard), for callers other than the RPC endpoint (the Admin Console).</summary>
+    internal static void CheckGlobalGuard(string fnName, object? user)
+    {
+        if (_globalGuard is not null && !_globalGuard(fnName, user))
+            throw new LynErrors.HttpError("Forbidden", 403);
+    }
+
+    /// <summary>
+    /// Runs a target inside its [Middleware] classes, the first one outermost. They see an exception as an error
+    /// response, and it is thrown again afterwards. Returns the target's own value, or the response when a middleware
+    /// answered for it or changed its headers.
+    /// </summary>
+    internal static object? Wrap(IReadOnlyList<ILynMiddleware>? middlewares, LynRequest? req, Func<LynRequest?, object?> call)
+    {
+        if (middlewares is not { Count: > 0 }) return call(req);
+        object? value = null;
+        Exception? thrown = null;
+        LynResponse? made = null;
+        int headers = 0;
+        Func<LynRequest, LynResponse> chain = r =>
+        {
+            thrown = null;
+            try
+            {
+                value = call(r);
+                made = value switch { LynResponse lr => lr, LynNode node => LynResponse.Html(node.Html), _ => LynResponse.Json(value) };
+            }
+            catch (Exception ex)
+            {
+                thrown = ex;
+                int status = ex is LynErrors.HttpError he ? he.Status : ex is LynErrors.ValidationError ? 422 : 500;
+                made = LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = status == 500 ? "Internal Server Error" : ex.Message }, status);
+            }
+            headers = made.Headers.Count + made.SetCookies.Count;
+            return made;
+        };
+        for (int i = middlewares.Count - 1; i >= 0; i--)
+        {
+            var mw = middlewares[i];
+            var next = chain;
+            chain = r => mw.Handle(r, next);
+        }
+        var res = chain(req ?? new LynRequest("POST", "/_lyn/rpc"));
+        if (thrown is not null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(thrown);
+        return ReferenceEquals(res, made) && res.Headers.Count + res.SetCookies.Count == headers ? value : res;
     }
 
     private void Authorize(Analyzer.AuthAnn? auth, List<Analyzer.PermissionAnn>? permissions, object? user)
@@ -129,16 +189,17 @@ public sealed class ServerRegistry
     public object? InvokeNamed(
         string fnName, object target, MethodInfo method, List<Analyzer.Param> declared,
         Analyzer.AuthAnn? auth, List<Analyzer.PermissionAnn>? permissions, Analyzer.RateLimitAnn? rateLimit,
-        Dictionary<string, object?>? namedArgs, object? user, string remoteAddr, LynRequest? req)
+        Dictionary<string, object?>? namedArgs, object? user, string remoteAddr, LynRequest? req,
+        IReadOnlyList<ILynMiddleware>? middlewares = null)
     {
-        return InvokeMethod(fnName, target, method, declared, auth, permissions, rateLimit,
+        return InvokeMethod(fnName, target, method, declared, auth, permissions, rateLimit, middlewares,
             null, namedArgs ?? new Dictionary<string, object?>(StringComparer.Ordinal), user, remoteAddr, req);
     }
 
     private object? InvokeMethod(
         string fnName, object target, MethodInfo method, List<Analyzer.Param> declared,
         Analyzer.AuthAnn? auth, List<Analyzer.PermissionAnn>? permissions, Analyzer.RateLimitAnn? rateLimit,
-        List<object?>? positionalArgs, Dictionary<string, object?>? namedArgs,
+        IReadOnlyList<ILynMiddleware>? middlewares, List<object?>? positionalArgs, Dictionary<string, object?>? namedArgs,
         object? user, string remoteAddr, LynRequest? req)
     {
         Authorize(auth, permissions, user);
@@ -148,6 +209,13 @@ public sealed class ServerRegistry
             CheckRateLimit(fnName, remoteAddr, rateLimit.Max, rateLimit.PerSeconds);
         }
 
+        return Wrap(middlewares, req, r => BindAndInvoke(fnName, target, method, declared, positionalArgs, namedArgs, r));
+    }
+
+    private static object? BindAndInvoke(
+        string fnName, object target, MethodInfo method, List<Analyzer.Param> declared,
+        List<object?>? positionalArgs, Dictionary<string, object?>? namedArgs, LynRequest? req)
+    {
         // Positional calls may not send more arguments than the function takes (a typo or a probe, not a call)
         if (namedArgs is null && positionalArgs is not null)
         {

@@ -478,7 +478,7 @@ public sealed class LynStudio
             new() { ["name"] = "Lyn.Http.CorsMiddleware", ["usage"] = "app.Use(new CorsMiddleware(allowedOrigins: ...))", ["description"] = "Configurable CORS headers & OPTIONS preflight" },
             new() { ["name"] = "[Auth]", ["usage"] = "[Auth] or [Auth(\"admin\")]", ["description"] = "Requires signed-in user & optional authorization gate (401/403)" },
             new() { ["name"] = "[Permission]", ["usage"] = "[Permission(\"tasks.delete\")]", ["description"] = "Granular RBAC permission enforcement + auto-discovery in /_lyn/admin" },
-            new() { ["name"] = "[RateLimit]", ["usage"] = "[RateLimit(Max = 60, WindowSeconds = 60)]", ["description"] = "Per-IP rate limiter returning HTTP 429" },
+            new() { ["name"] = "[RateLimit]", ["usage"] = "[RateLimit(Max = 60, Per = 60)]", ["description"] = "Per-IP rate limiter returning HTTP 429" },
             new() { ["name"] = "[Middleware]", ["usage"] = "[Middleware(typeof(MyMiddleware))]", ["description"] = "Attaches custom middleware to any page, endpoint, or server RPC" }
         };
 
