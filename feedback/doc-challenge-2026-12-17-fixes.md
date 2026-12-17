@@ -74,6 +74,7 @@ Also in `docs/limits.md`, section 11.
 ## Needs a shared runtime change
 
 - **`runtime/call.js` (DC-20)**: keep the HTTP status of the last response next to the phase, so `call()` can expose it. In `call.js`, where a fetch or XHR response arrives (before `setVar('status', 'success')` and before `setVar('status', 'error')`), add `setVar('code', res.status);` (`xhr.status` on the XHR path), and `setVar('code', 0);` where `setVar('status', 'loading')` is set. Each port then adds a `code` member to its `call()` object (Lyn C#: `public int code { get; set; }` on `LynCall`, `"code"` in `CSharpEmitter`'s call slots and `CSharpToJs.CallSlots`) and documents `req.code` as the HTTP status. Until then the docs say the status code isn't kept.
+  - Done (runtime sync from Lyn PHP 4f53e64): `call.js` sets `code` and `errorData`; `LynCall` has `code` and `errorData`, both are call slots, and docs/components.md documents them. Runtime modules are separate files again (DC-05 is now covered by nav.js loading a new page's `<script src>` files).
 
 ## Left open
 

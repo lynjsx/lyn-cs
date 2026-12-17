@@ -815,6 +815,7 @@ public static class HardeningRound2Tests
             const dist = {{LynJson.Quote(Path.Combine(root, "runtime", "dist"))}};
             const b = installBrowser(JSON.parse(fs.readFileSync(__dirname + '/pages.json', 'utf8')), '/');
             const { $, $$, errors } = b;
+            const loadedScripts = [];
             console.error = () => {};
             {{before}}
             (async () => {
@@ -822,7 +823,12 @@ public static class HardeningRound2Tests
                 const src = s.getAttribute('src');
                 if (s.getAttribute('type') === 'application/json' || (src && src.includes('/hmr.js'))) continue;
                 (0, eval)(src ? fs.readFileSync(dist + '/' + src.split('?')[0].split('/').pop(), 'utf8') : s.textContent);
-                if (window.__lyn) { __lyn.parseHtml = (html) => new FakeDocument(html); __lyn.evalScript = (code) => (0, eval)(code); }
+                if (window.__lyn) {
+                  __lyn.parseHtml = (html) => new FakeDocument(html);
+                  __lyn.evalScript = (code) => (0, eval)(code);
+                  // A script file SPA navigation loads (a runtime module the new page has and this one doesn't), from runtime/dist
+                  __lyn.loadScript = async (src) => { loadedScripts.push(src); (0, eval)(fs.readFileSync(dist + '/' + new URL(src).pathname.split('/').pop(), 'utf8')); };
+                }
               }
               await settle();
               {{scenario}}
@@ -878,7 +884,7 @@ public static class HardeningRound2Tests
             if (!HasNode()) return;
             var page = PageOf(LynApp.FromDir(NewApp(RuntimeNotes)), "/");
             string body = page["body"]!.ToString()!;
-            int start = body.IndexOf("__lyn.register(\"Notes\"", StringComparison.Ordinal);
+            int start = body.IndexOf("__lyn.guard(\"Notes\"", StringComparison.Ordinal);
             AssertTrue(start > 0, "the page has the component's script");
             AssertNotContains("data-pe-re", body);
             page["body"] = body[..start] + """

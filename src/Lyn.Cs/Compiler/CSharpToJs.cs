@@ -115,7 +115,9 @@ public sealed class CSharpToJs
         "int", "long", "short", "byte", "sbyte", "uint", "ulong", "ushort", "nint", "nuint", "Int32", "Int64", "Int16"
     };
 
-    private static readonly HashSet<string> CallSlots = new(StringComparer.Ordinal) { "data", "status", "error", "loading", "progress" };
+    // A call()'s members as call.js names its slots; written in any case (req.ErrorData is req.errorData)
+    private static readonly Dictionary<string, string> CallSlots = new[] { "data", "status", "error", "loading", "progress", "errorData", "code" }
+        .ToDictionary(s => s, s => s, StringComparer.OrdinalIgnoreCase);
     private static readonly Regex JsxWholeRe = new(@"\A__lyn_jsx__\((\d+)\)\z", RegexOptions.Compiled);
     private static readonly Regex AssignTargetRe = new(@"\A@?[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*|\[(?:[^\[\]]|\[[^\[\]]*\])*\])*\z", RegexOptions.Compiled); // m["a"][ids[0]]
     private static readonly Regex IdentRe = new(@"\A@?[A-Za-z_][A-Za-z0-9_]*\z", RegexOptions.Compiled);
@@ -284,7 +286,8 @@ public sealed class CSharpToJs
             else
             {
                 string exprJs = Expr(bodyRaw);
-                bodyJs = defaultParam == "el" ? $"return {exprJs};" : $"{exprJs};";
+                // A ref callback's value, and a call() callback's (`call(() => save())`: the call's data), is returned
+                bodyJs = defaultParam is "el" or "...__args" ? $"return {exprJs};" : $"{exprJs};";
             }
         }
         finally
@@ -1619,8 +1622,7 @@ public sealed class CSharpToJs
             }
             int ps = i + 1, pe = ps;
             while (pe < len && (char.IsLetterOrDigit(code[pe]) || code[pe] == '_')) pe++;
-            string slot = code.Substring(ps, pe - ps).ToLowerInvariant();
-            if (CallSlots.Contains(slot))
+            if (CallSlots.TryGetValue(code.Substring(ps, pe - ps), out string? slot))
             {
                 o.Append($"s.{word}_{slot}");
                 i = pe;

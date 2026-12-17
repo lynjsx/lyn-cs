@@ -586,7 +586,7 @@ __lyn.extend('blocks', ({ global, lyn, php, report, runHandler, applyAttr, isPla
       return;
     }
     if (hasKeys(oldCh) || hasKeys(newCh)) {
-      if (patchKeyed(parent, oldCh, newCh, start, before, mounts)) return;
+      if (keepingFocus(parent, () => patchKeyed(parent, oldCh, newCh, start, before, mounts))) return;
     }
     // By position
     const common = Math.min(oldCh.length, newCh.length);
@@ -639,6 +639,32 @@ __lyn.extend('blocks', ({ global, lyn, php, report, runHandler, applyAttr, isPla
       if (list[i].key !== undefined) return true;
     }
     return false;
+  }
+
+  /**
+   * Runs fn, which moves rows inside parent, keeping the focus where it was. A browser takes the focus away from an
+   * element that is moved (or that a moved row holds), and a keyed row keeps its focus and caret when it moves.
+   */
+  function keepingFocus(parent, fn) {
+    const active = document.activeElement;
+    if (!active || active === document.body || typeof parent.contains !== 'function' || !parent.contains(active)) return fn();
+    let caret = null;
+    try {
+      if (typeof active.selectionStart === 'number') caret = [active.selectionStart, active.selectionEnd, active.selectionDirection];
+    } catch (_) { /* (an input type without a caret) */ }
+    try {
+      return fn();
+    } finally {
+      // Not a row that went away: nothing else takes its focus
+      if (document.activeElement !== active && active.isConnected && typeof active.focus === 'function') {
+        active.focus({ preventScroll: true });
+        if (caret && typeof active.setSelectionRange === 'function') {
+          try {
+            active.setSelectionRange(caret[0], caret[1], caret[2] || undefined);
+          } catch (_) { /* (as above) */ }
+        }
+      }
+    }
   }
 
   /** key={...} lists: rows keep their elements and move with their data. False if keys repeat. */
@@ -1532,54 +1558,10 @@ __lyn.extend('blocks', ({ global, lyn, php, report, runHandler, applyAttr, isPla
         }
         const parent = slot.end.parentNode;
         const mounts = [];
-        if (slot.fn !== defs[slotId]) {
-          slot.fn = defs[slotId]; // other code (a hot reload): every row is rendered again
-          slot.deps = null;
-        }
-        if (res instanceof ListDesc) {
-          if (slot.vnodes === undefined && !slot.list) {
-            adoptList(parent, slot, res, mounts);
-          } else {
-            if (!slot.list) {
-              clear(parent, slot.vnodes, slot.start, slot.end);
-              slot.vnodes = undefined;
-              slot.list = true;
-              slot.els = [];
-              slot.keys = [];
-              slot.vals = [];
-              slot.items = [];
-              slot.holes = null;
-              slot.rowNodes = null;
-            }
-            patchList(parent, slot, res, mounts);
-          }
-        } else {
-          if (slot.list) {
-            clearBetween(parent, slot.start, slot.end, slot.els);
-            slot.list = false;
-            slot.els = null;
-            slot.keys = null;
-            slot.vals = null;
-            slot.items = null;
-            slot.holes = null;
-            slot.rowNodes = null;
-            slot.tpl = null;
-            slot.deps = null;
-            slot.vnodes = [];
-          }
-          const vnodes = [];
-          add(vnodes, res);
-          if (slot.vnodes === undefined) {
-            keepServer = !!hydrating;
-            try {
-              adoptChildren(parent, slot.start, slot.end, vnodes, mounts);
-            } finally {
-              keepServer = prevKeep;
-            }
-          } else {
-            patchChildren(parent, slot.vnodes, vnodes, slot.start, slot.end, mounts);
-          }
-          slot.vnodes = vnodes;
+        try {
+          patchSlot(parent, slot, slotId, res, mounts);
+        } catch (err) {
+          report(err, compName, 'updating block ' + slotId); // this block keeps what it showed; the others go on
         }
         if (mounts.length > 0) runMounts(mounts);
       }
@@ -1587,6 +1569,59 @@ __lyn.extend('blocks', ({ global, lyn, php, report, runHandler, applyAttr, isPla
     } finally {
       activeContext = prevCtx;
       keepServer = prevKeep;
+    }
+
+    /** Makes the slot show res: the rows or markup its block rendered. */
+    function patchSlot(parent, slot, slotId, res, mounts) {
+      if (slot.fn !== defs[slotId]) {
+        slot.fn = defs[slotId]; // other code (a hot reload): every row is rendered again
+        slot.deps = null;
+      }
+      if (res instanceof ListDesc) {
+        if (slot.vnodes === undefined && !slot.list) {
+          adoptList(parent, slot, res, mounts);
+        } else {
+          if (!slot.list) {
+            clear(parent, slot.vnodes, slot.start, slot.end);
+            slot.vnodes = undefined;
+            slot.list = true;
+            slot.els = [];
+            slot.keys = [];
+            slot.vals = [];
+            slot.items = [];
+            slot.holes = null;
+            slot.rowNodes = null;
+          }
+          keepingFocus(parent, () => patchList(parent, slot, res, mounts));
+        }
+      } else {
+        if (slot.list) {
+          clearBetween(parent, slot.start, slot.end, slot.els);
+          slot.list = false;
+          slot.els = null;
+          slot.keys = null;
+          slot.vals = null;
+          slot.items = null;
+          slot.holes = null;
+          slot.rowNodes = null;
+          slot.tpl = null;
+          slot.deps = null;
+          slot.vnodes = [];
+        }
+        const vnodes = [];
+        add(vnodes, res);
+        if (slot.vnodes === undefined) {
+          keepServer = !!hydrating;
+          try {
+            adoptChildren(parent, slot.start, slot.end, vnodes, mounts);
+          } finally {
+            keepServer = prevKeep;
+          }
+        } else {
+          patchChildren(parent, slot.vnodes, vnodes, slot.start, slot.end, mounts);
+        }
+        slot.vnodes = vnodes;
+      }
     }
   }
 

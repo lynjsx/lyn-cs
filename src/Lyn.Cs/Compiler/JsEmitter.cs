@@ -120,7 +120,7 @@ public sealed class JsEmitter
             {
                 var fields = new List<string>();
                 string vn = cs.VarName;
-                fields.Add($"vars: {{ \"data\": {LynJson.Quote(vn + "_data")}, \"status\": {LynJson.Quote(vn + "_status")}, \"error\": {LynJson.Quote(vn + "_error")}, \"loading\": {LynJson.Quote(vn + "_loading")}, \"progress\": {LynJson.Quote(vn + "_progress")} }}");
+                fields.Add($"vars: {{ \"data\": {LynJson.Quote(vn + "_data")}, \"status\": {LynJson.Quote(vn + "_status")}, \"error\": {LynJson.Quote(vn + "_error")}, \"loading\": {LynJson.Quote(vn + "_loading")}, \"progress\": {LynJson.Quote(vn + "_progress")}, \"errorData\": {LynJson.Quote(vn + "_errorData")}, \"code\": {LynJson.Quote(vn + "_code")} }}");
                 if (cs.IsCallback)
                 {
                     var h = c2j.EmitHandler(cs.TargetCode, "...__args");
@@ -189,7 +189,10 @@ public sealed class JsEmitter
         if (comp.UsesNav) modules.Add("nav");
         foreach (string m in c2j.UsedModules) modules.Add(m);
 
-        string regJs = $"__lyn.register({LynJson.Quote(comp.Name)}, {{ {string.Join(", ", defParts)} }});\n";
+        // In __lyn.guard(): an exception in this component's code is reported with its name, and the components after it
+        // on the page still register (island isolation)
+        string name = LynJson.Quote(comp.Name);
+        string regJs = $"__lyn.guard({name}, () => {{\n__lyn.register({name}, {{ {string.Join(", ", defParts)} }});\n}});\n";
         var modList = modules.ToList();
         var csList = c2j.UsedCs.OrderBy(x => x, StringComparer.Ordinal).ToList();
 

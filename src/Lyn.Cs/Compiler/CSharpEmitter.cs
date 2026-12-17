@@ -21,7 +21,7 @@ public sealed class CSharpEmitter
         @"\A(var|[A-Za-z_][A-Za-z0-9_.<>?,\[\]\s]*?)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)\z",
         RegexOptions.Singleline | RegexOptions.Compiled);
     private static readonly Regex RpcCallRe = new(@"\A([a-z_][A-Za-z0-9_]*)\s*\((.*)\)\z", RegexOptions.Singleline | RegexOptions.Compiled);
-    private static readonly string[] CallSlotNames = { "data", "status", "error", "loading", "progress" };
+    private static readonly string[] CallSlotNames = { "data", "status", "error", "loading", "progress", "errorData", "code" };
 
     public sealed record EventBind(int El, string Event, string Code);
     public sealed record TextBind(int Slot, string Code);
@@ -418,6 +418,8 @@ public sealed class CSharpEmitter
             outSb.Append($"        __lynState[{LynJson.Quote(vn + "_error")}] = {vn}.error;\n");
             outSb.Append($"        __lynState[{LynJson.Quote(vn + "_loading")}] = {vn}.loading;\n");
             outSb.Append($"        __lynState[{LynJson.Quote(vn + "_progress")}] = {vn}.progress;\n");
+            outSb.Append($"        __lynState[{LynJson.Quote(vn + "_errorData")}] = {vn}.errorData;\n");
+            outSb.Append($"        __lynState[{LynJson.Quote(vn + "_code")}] = {vn}.code;\n");
         }
     }
 
