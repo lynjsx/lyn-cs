@@ -150,7 +150,7 @@ public static class DocChallengeTests
         LynReset.All();
         Suite("Docs-only challenge 2026-12-17: the examples added to the docs (DC-13, DC-21, DC-22, browser statements)", DocExampleTests);
         LynReset.All();
-        Suite("Shared browser runtime from Lyn PHP: call() code and errorData (DC-20), island isolation, focus on keyed moves", SharedRuntimeTests);
+        Suite("Shared browser runtime from Lyn PHP: call() code and errorData (DC-20), island isolation (also navigating, hot reload), focus on keyed moves, refused tags", SharedRuntimeTests);
         LynReset.All();
     }
 
@@ -720,6 +720,223 @@ public static class DocChallengeTests
                 await settle();
                 assert.ok(!tl().includes(document.activeElement), 'no other row takes the focus');
                 assert.deepStrictEqual(errors, []);
+                """);
+        });
+
+        // Three islands; their code in one <script data-lyn-components> each (as a debugging server writes it), and
+        // the second's throws outside its __lyn.guard(), where the guard can't catch it
+        string[] threeIslands = { "lyn.json", "{\"navigation\":\"spa\"}",
+            "ui/pages/index.lyncs", "public LynNode Home() => <div><Ca /><Cb /><Cc /></div>;\n",
+            "ui/pages/a.lyncs", "public LynNode A() => <h1>Page A</h1>;\n",
+            "ui/components/Ca.lyncs", "public LynNode Ca() {\n    var n = state(0);\n    return (<button class=\"a\" onClick={() => { n = n + 1; }}>{n}</button>);\n}\n",
+            "ui/components/Cb.lyncs", "public LynNode Cb() {\n    var n = state(0);\n    return (<button class=\"b\" onClick={() => { n = n + 1; }}>{n}</button>);\n}\n",
+            "ui/components/Cc.lyncs", "public LynNode Cc() {\n    var n = state(0);\n    return (<button class=\"c\" onClick={() => { n = n + 1; }}>{n}</button>);\n}\n" };
+        static string BreakSecondScript(string body)
+        {
+            var m = Regex.Match(body, "<script data-lyn-components>\n(.*?)\n</script>\n", RegexOptions.Singleline);
+            AssertTrue(m.Success, "the page has its components' script");
+            string[] parts = Regex.Split(m.Groups[1].Value, "(?=__lyn\\.guard\\()");
+            AssertEqual(4, parts.Length, "the runtime's part, then one per component");
+            AssertTrue(parts[2].StartsWith("__lyn.guard(\"Cb\"", StringComparison.Ordinal), parts[2]);
+            var scripts = new StringBuilder();
+            foreach (string code in new[] { parts[0] + parts[1], "throw new Error('Cb is broken');\n" + parts[2], parts[3] })
+                scripts.Append("<script data-lyn-components>\n").Append(code).Append("\n</script>\n");
+            return body.Remove(m.Index, m.Length).Insert(m.Index, scripts.ToString());
+        }
+        const string othersWork = """
+            for (const cls of ['a', 'c']) {
+              $('.' + cls).dispatchEvent({ type: 'click' });
+              await settle(20);
+              assert.strictEqual($('.' + cls).textContent, '1', 'island ' + cls + ' got its code');
+            }
+            """;
+
+        Test("Island isolation: a component script that throws during SPA navigation leaves the scripts after it running", () =>
+        {
+            if (!HasNode()) return;
+            var app = LynApp.FromDir(Project(threeIslands));
+            var home = PageOf(app, "/");
+            home["body"] = BreakSecondScript((string)home["body"]!);
+            string navigate = """
+                await __lyn.navigate('/');
+                await settle(30);
+                assert.strictEqual(location.pathname, '/');
+                assert.deepStrictEqual(b.fullLoads, [], 'swapped in place');
+                """ + othersWork + """
+                $('.b').dispatchEvent({ type: 'click' });
+                await settle(20);
+                assert.strictEqual($('.b').textContent, '0', 'the broken one stays as the server rendered it');
+                assert.deepStrictEqual(errors.map((e) => [e.component, e.where, e.error.message]), [['Cb', 'navigating', 'Cb is broken']], 'reported once');
+                logged.length = 0;
+                """;
+            // The harness runs a fetched page's scripts with lyn.evalScript
+            InBrowser(Map("/a", PageOf(app, "/a"), "/", home), navigate, "/a");
+            // A browser runs an added <script>, and gives its error to the window's "error" event, not to the code that added it
+            InBrowser(Map("/a", PageOf(app, "/a"), "/", home), """
+                __lyn.evalScript = null;
+                const uncaught = [];
+                const body = document.body;
+                const append = body.appendChild;
+                body.appendChild = function (node) {
+                  const added = append.call(this, node);
+                  if (node.tagName === 'SCRIPT') {
+                    try {
+                      (0, eval)(node.textContent);
+                    } catch (error) {
+                      const event = { type: 'error', error, message: error.message, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+                      window.dispatchEvent(event);
+                      if (!event.defaultPrevented) uncaught.push(error);
+                    }
+                  }
+                  return added;
+                };
+                """ + navigate + """
+                assert.deepStrictEqual(uncaught, [], 'not also an uncaught error');
+                assert.ok(!$$('script').some((s) => s.textContent.includes('Cb is broken')), 'the added scripts are gone');
+                """, "/a");
+        });
+
+        Test("Island isolation: a component script that throws during a hot reload leaves the scripts after it running", () =>
+        {
+            if (!HasNode()) return;
+            var app = LynApp.FromDir(Project(threeIslands));
+            var home = PageOf(app, "/");
+            var broken = PageOf(app, "/");
+            string body = BreakSecondScript((string)broken["body"]!);
+            // The page a dev server renders (lyn serve)
+            if (!body.Contains("name=\"lyn-hmr\"", StringComparison.Ordinal))
+                body = body.Replace("</head>", "<meta name=\"lyn-hmr\" content=\"/_lyn/hmr\"></head>");
+            broken["body"] = body;
+            InBrowser(Map("/", home, "/edited", broken), """
+                (0, eval)(fs.readFileSync(dist + '/hmr.js', 'utf8'));
+                // The fingerprint the dev server answers with, and the page it renders once a file changed
+                let fingerprint = { code: '1', css: 'a' };
+                let edited = false;
+                const realFetch = window.fetch;
+                window.fetch = async (url, opts) => {
+                  const path = new URL(url, location.href).pathname;
+                  if (path === '/_lyn/hmr') return { ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => fingerprint };
+                  return realFetch(edited && path === '/' ? '/edited' : url, opts);
+                };
+                __lyn.hmrPoll = true;
+                __lyn.hmrInterval = 1e9;
+                __lyn.hot('/_lyn/hmr');
+                await settle(20);
+                $('.c').dispatchEvent({ type: 'click' });
+                await settle(20);
+                assert.strictEqual($('.c').textContent, '1');
+                fingerprint = { code: '2', css: 'a' };
+                edited = true;
+                assert.strictEqual(await __lyn.hmrCheck(), 'code', 'hot reloaded');
+                await settle(20);
+                assert.strictEqual($('.c').textContent, '1', 'its state is kept');
+                $('.a').dispatchEvent({ type: 'click' });
+                $('.c').dispatchEvent({ type: 'click' });
+                await settle(20);
+                assert.strictEqual($('.a').textContent, '1', 'the island before it hydrated');
+                assert.strictEqual($('.c').textContent, '2', 'the island after it hydrated');
+                assert.deepStrictEqual(errors.map((e) => [e.component, e.where, e.error.message]), [['Cb', 'hot reload', 'Cb is broken']], 'reported once');
+                logged.length = 0;
+                """);
+        });
+
+        Test("__pe.h never makes a <script> or <base>, nor an element for what isn't a tag name; each is reported once", () =>
+        {
+            if (!HasNode()) return;
+            var app = LynApp.FromDir(Project("ui/pages/index.lyncs", """
+                public LynNode Home() {
+                    var items = state(list("x"));
+                    return (<ul class="list">{map(items, it => <li>{it}</li>)}</ul>);
+                }
+                """));
+            var page = PageOf(app, "/");
+            string body = (string)page["body"]!;
+            AssertContains(body, "/_lyn/assets/blocks.js?v=");
+            // An island whose blocks take their tag names from its state, as code that calls __pe.h itself could
+            page["body"] = body.Replace("</body>", "<div data-pe-id=\"pe-port\" data-pe-comp=\"Port\">"
+                + "<!--pe:b:0--><p>hi</p><!--/pe:b:0--><!--pe:b:1--><b>before</b><p>hi</p><i>after</i><!--/pe:b:1-->"
+                + "<!--pe:b:2--><!--/pe:b:2--><svg><!--pe:b:3--><circle></circle><!--/pe:b:3--></svg></div>"
+                + "<script type=\"application/json\" data-pe-state=\"pe-port\">{\"state\":{\"tag\":\"p\",\"text\":\"hi\",\"on\":false,\"svgTag\":\"circle\"},\"props\":{}}</script></body>");
+            InBrowser(Map("/", page), """
+                // Every element the runtime makes, by tag name
+                const made = [];
+                const createElement = document.createElement;
+                const createElementNS = document.createElementNS;
+                document.createElement = (t) => { made.push(String(t).toLowerCase()); return createElement(t); };
+                document.createElementNS = (ns, t) => { made.push(String(t).toLowerCase()); return createElementNS(ns, t); };
+                const tpl = JSON.stringify({ tree: ['div', {}, ['SCRIPT', {}, 'window.ran = true'], ['b', {}, 0]], parts: [[[1, 0], 2, null]] });
+                window.__lyn.register('Port', {
+                  blocks: {
+                    0: (s) => __pe.h(s.tag, null, s.text),
+                    1: (s) => __pe.frag(__pe.h('b', null, 'before'), __pe.h(s.tag, null, s.text), __pe.h('i', null, 'after')),
+                    2: (s) => (s.on ? __pe.t(tpl, null, [s.text]) : null),
+                    3: (s) => __pe.h(s.svgTag, { r: '1' }, s.text),
+                  },
+                });
+                const island = $('[data-pe-comp="Port"]');
+                const P = island.__peState;
+                const reports = () => errors.map((e) => e.component + ': ' + e.where);
+                const tags = (node = island) => node.childNodes.filter((n) => n.nodeType === 1)
+                  .flatMap((el) => [el.tagName.toLowerCase(), ...tags(el)]);
+                assert.ok(P, 'the island hydrated');
+                assert.deepStrictEqual(tags(), ['p', 'b', 'p', 'i', 'svg', 'circle']);
+
+                P.tag = 'script';
+                P.text = 'window.ran = true';
+                await settle();
+                assert.deepStrictEqual(tags(), ['b', 'i', 'svg', 'circle'], 'a <script> from data renders nothing; what is around it stays');
+                assert.deepStrictEqual(reports(), ['Port: rendering <script>'], 'reported once');
+                for (const tag of ['SCRIPT', 'ScRiPt']) {
+                  P.tag = tag;
+                  P.text = 'window.ran = "' + tag + '"';
+                  await settle();
+                  assert.deepStrictEqual(tags(), ['b', 'i', 'svg', 'circle'], 'in any case');
+                }
+                assert.strictEqual(errors.length, 1, 'still reported once');
+
+                P.tag = 'base';
+                P.text = '';
+                await settle();
+                assert.deepStrictEqual(tags(), ['b', 'i', 'svg', 'circle'], 'nor a <base>');
+                P.tag = '#node';
+                await settle();
+                P.tag = 42;
+                await settle();
+                assert.deepStrictEqual(tags(), ['b', 'i', 'svg', 'circle'], 'nor what is not a tag name');
+
+                // In an <svg>, where a script is an SVG element that runs as well
+                P.svgTag = 'script';
+                await settle();
+                P.svgTag = 'svg:script';
+                await settle();
+                assert.deepStrictEqual(tags(), ['b', 'i', 'svg']);
+
+                // A template that holds one: it keeps its shape, with an inert <template> where the script was
+                P.on = true;
+                P.text = 'hole';
+                await settle();
+                const div = island.querySelector('div');
+                assert.deepStrictEqual(div.childNodes.map((n) => n.tagName.toLowerCase()), ['template', 'b']);
+                assert.strictEqual(div.querySelector('b').textContent, 'hole', "the template's values still go where they belong");
+
+                // The island goes on working, and so does the page's own
+                P.tag = 'p';
+                P.text = 'back';
+                P.svgTag = 'circle';
+                await settle();
+                assert.deepStrictEqual(tags(), ['p', 'b', 'p', 'i', 'div', 'template', 'b', 'svg', 'circle']);
+                assert.strictEqual(island.querySelector('p').textContent, 'back');
+                assert.ok(!made.includes('script') && !made.includes('base') && !made.includes('svg:script'), 'no such element was ever made: ' + made.join(','));
+                assert.strictEqual(window.ran, undefined);
+                assert.deepStrictEqual(reports(), [
+                  'Port: rendering <script>', 'Port: rendering <base>', 'Port: rendering <#node>', 'Port: rendering <42>', 'Port: rendering <svg:script>',
+                ], 'each refused name once (any case)');
+                assert.ok(/could run data as code/.test(errors[0].error.message));
+                assert.ok(/not a tag name/.test(errors[2].error.message));
+                $('.list').closest('[data-pe-comp]').__peState.items = ['x', 'y'];
+                await settle();
+                assert.deepStrictEqual($('.list').querySelectorAll('li').map((li) => li.textContent), ['x', 'y']);
+                logged.length = 0;
                 """);
         });
     }

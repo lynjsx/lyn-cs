@@ -375,7 +375,8 @@ public LynNode AvatarUploader() {
 3. **URL sanitization**: Dynamic `href`, `src`, `action`, `formaction`, `xlink:href`, `poster`, `cite`, `background`, `data`, `ping`, `manifest`, `codebase`, `longdesc`, `lowsrc`, `dynsrc`, `srcset`, and `imagesrcset` attributes automatically neutralize `javascript:`, `vbscript:`, and non-image `data:` URLs (such as `data:text/html`) to `about:invalid#lyn-blocked`, on the server and in the browser. Safe `http:`, `https:`, `mailto:`, `tel:`, and relative paths are preserved. `data:image/*` URLs are kept only on attributes that load an image (`src`, `poster`, `srcset`, ...), never on `href` or `action`. In a `srcset`, every candidate URL is checked, and one bad URL blanks the whole value.
 4. **Compile-time XSS guards**: Lowercase dynamic event attributes like `<button onclick={x}>` and dynamic `<iframe srcdoc={x}>` are **compile errors**.
 5. **Private method boundary**: Calling a `private` server method from an event handler fails at compile time.
-6. **Granular RBAC in JSX**: `<button permission="tasks.delete">` checks `Permissions.Allowed("tasks.delete")` during SSR (omitting the element completely when denied and **never** writing `permission="..."` to HTML) and re-checks during reactive browser renders via `<meta name="lyn-permissions">`. See [Admin Console & Granular RBAC](admin.md).
+6. **No `<script>` or `<base>` made in the browser**: when an island re-renders, the browser runtime never creates a `<script>` (in any case, in SVG too) or a `<base>` element, nor one for a name that isn't a tag name. Such an element renders nothing and is reported once per component and tag (`lyn:error`, `where: "rendering <script>"`). The server still writes the markup in your `.lyncs` source; put scripts outside islands' conditional and list markup.
+7. **Granular RBAC in JSX**: `<button permission="tasks.delete">` checks `Permissions.Allowed("tasks.delete")` during SSR (omitting the element completely when denied and **never** writing `permission="..."` to HTML) and re-checks during reactive browser renders via `<meta name="lyn-permissions">`. See [Admin Console & Granular RBAC](admin.md).
 
 ---
 
@@ -397,7 +398,7 @@ Either mark the method `public` (and add `[Auth]` / `validate(...)` if it mutate
 Always use camelCase event names: `onClick`, `onInput`, `onChange`, `onSubmit`.
 
 **One component's browser code throws**
-Each island is on its own: a component whose code throws while it registers, hydrates or updates (or a block of it that fails to update) is reported with `console.error` and a `lyn:error` event on `window` (`detail: { error, component, where }`) and stays as it was, and every other island keeps working. Listen for `lyn:error` to send these reports to your logging.
+Each island is on its own: a component whose code throws while it registers, hydrates or updates (or a block of it that fails to update) is reported with `console.error` and a `lyn:error` event on `window` (`detail: { error, component, where }`) and stays as it was, and every other island keeps working. The same holds after SPA navigation and a hot reload: a page's component script that throws is reported once (`where` is `"navigating"` or `"hot reload"`) and the scripts after it still run. Listen for `lyn:error` to send these reports to your logging.
 
 **Calling `new SqlConnection()` or `new FileStream()` inside `onClick`**
 Browser event handlers compile to JavaScript and cannot instantiate server-only .NET classes. Put database and file I/O inside a lowercase `public` server function and call that function from `onClick`.
