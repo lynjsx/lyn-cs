@@ -154,7 +154,7 @@ public LynNode NotFound(string path = "") {
 
 ## 4. Document Head, Status Codes & Safe Redirects (`Page.*`)
 
-`Lyn.Runtime.Page` manages request-scoped `<head>` tags, HTTP status codes, headers, and redirects during SSR. When `Page.title(...)`, `Page.head(...)`, `Page.redirect(...)`, or `Page.path` reads reactive state, Lyn also keeps it live in the browser!
+`Lyn.Runtime.Page` manages request-scoped `<head>` tags, HTTP status codes, headers, and redirects during SSR. When `Page.title(...)`, `Page.head(...)`, `Page.redirect(...)`, or `Page.path` reads reactive state, or is in an `if` that does, Lyn also keeps it live in the browser! (What `Page.head(...)` gets there has to be a string, not JSX.)
 
 ```csharp
 // ui/pages/inbox.lyncs
