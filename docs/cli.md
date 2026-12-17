@@ -127,9 +127,11 @@ Lyn C# 0.2.0 serving /path/to/lyn-cs/examples/taskboard (.NET 11.0.0)
   Health:        http://127.0.0.1:8080/_lyn/health
 ```
 
+When the project's `src/` folder has a startup class (`LynStartup` with `public static void Configure(LynApp app)`, or the class `"bootstrap"` names in `lyn.json`), `serve` runs it before the first request and prints `Startup: Configure(app) ran`; see [Startup Setup](auth-and-middleware.md#startup-setup-programcs-or-startup-hook).
+
 ### `lyncs check [dir] [--format text|json|github]`
 
-Runs the complete compiler pipeline across every `.lyncs` file (and `src/*.cs`): JSX parser -> Analyzer -> security checks (`onclick`, `srcdoc`, private RPC calls) -> cross-file component verification -> in-process Roslyn compilation. Exits `0` on success and `1` on any diagnostic.
+Runs the complete compiler pipeline across every `.lyncs` file (and `src/*.cs`): JSX parser -> Analyzer -> security checks (`onclick`, `srcdoc`, private RPC calls) -> browser compilation (code that can't run in the browser, calls to server functions of other files) -> cross-file component verification -> in-process Roslyn compilation. Exits `0` on success and `1` on any diagnostic. Errors inside JSX name the line of the element or `{expression}` they are in.
 
 ```bash
 # Human-readable terminal output (default)

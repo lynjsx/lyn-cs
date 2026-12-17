@@ -32,7 +32,7 @@ Lyn automatically imports:
 
 Keep these naming rules in mind:
 - **Capitalized method (`public LynNode Card(...)`)** = UI Component. Used as `<Card ... />`. Component names are global across `ui/`, so every component should have a unique name.
-- **Lowercase `public` method (`public Dict saveTask(...)`)** = Server function (or `[Route]` HTTP endpoint). When called from a browser handler, Lyn exposes it as a CSRF-protected RPC on `POST /_lyn/rpc`.
+- **Lowercase `public` method (`public Dict saveTask(...)`)** = Server function (or `[Route]` HTTP endpoint). When called from a browser handler, Lyn exposes it as a CSRF-protected RPC on `POST /_lyn/rpc`. Server function names are global: a handler can call one from any `.lyncs` file of the project.
 - **Lowercase `private` method (`private int computeTax(...)`)** = Private server helper. Calling a `private` method from a browser event handler is a **compile-time security error**.
 
 ---
@@ -137,6 +137,31 @@ public LynNode Counter(int start = 0) {
 - **Derived locals update automatically**: Any top-level local variable that reads a state variable (`doubled`, `label`) is automatically re-evaluated in the browser whenever that state changes.
 - **Automatic server-local forwarding**: If a non-reactive server local (e.g. `int taxRate = LoadTaxRate();`) is referenced by browser code, Lyn automatically copies only that referenced variable into the island's props (`__pMap`). Unused server locals never leave the server.
 
+### Nested Data in JSX (Lists Inside a `Dict`, Typed `context()`, Conditional Elements)
+
+JSX expressions are C# on the server, so a value read with `get(...)` is an `object?`: helpers such as `map` and `any` can't tell what it holds, and Roslyn reports `CS0411: The type arguments for method 'LynBase.map<T, R>(...)' cannot be inferred`. Tell it the type, and use `?:` (not `&&`) to show an element or nothing:
+
+```csharp
+// ui/components/OrderCard.lyncs (tested in tests/Lyn.Cs.Tests/DocChallengeTests.cs)
+public LynNode OrderCard(Dict order) {
+    var tags = (List<object?>?)get(order, "tags") ?? new List<object?>();   // a list inside a Dict
+    List<Dict> cart = context("cart", new List<Dict>());                   // a typed context() value
+    int picked = state(0);
+    return (
+        <article>
+            <h3>{get(order, "title")}</h3>
+            <ul>{map(tags, t => <li>{t}</li>)}</ul>
+            {any(tags, t => eq(t, "urgent")) ? <strong>Urgent</strong> : null}
+            <p>{size(cart)} in the cart, {picked} picked</p>
+            <button onClick={() => { picked = picked + 1; }}>Pick</button>
+        </article>
+    );
+}
+```
+
+- `(List<object?>)get(row, "tags")`, `(Dict)get(row, "address")!` and `List<Dict> rows = context(...)` give the server its type; in the browser a cast does nothing.
+- `cond && <p>...</p>` doesn't compile in C# (`CS0019: Operator '&&' cannot be applied to operands of type 'bool' and 'LynNode'`): write `cond ? <p>...</p> : null`.
+
 ---
 
 ## 5. Event Handlers, `onMount` & HTML5 Drag-and-Drop
@@ -228,7 +253,7 @@ Use `draggable="true"` with `onDragStart`, `onDragOver` (must call `e.preventDef
 
 ## 6. Direct Server Functions (RPC)
 
-When a browser event handler needs a database, filesystem, mailer, or secret API key, write a **lowercase `public` method** in the same `.lyncs` file and call it directly from the handler:
+When a browser event handler needs a database, filesystem, mailer, or secret API key, write a **lowercase `public` method** (in the same `.lyncs` file or any other one, such as `ui/api/tasks.lyncs`) and call it directly from the handler. A name that is no helper, local or server function is a compile error, as is calling a `private` method or a `[Route]` endpoint:
 
 ```csharp
 // ui/pages/rename.lyncs
@@ -269,9 +294,10 @@ What Lyn does automatically for `renameTask(id, title)`:
 1. **No `async`/`await` boilerplate**: The compiler detects the server call and generates `async (s, p, e) => { ... await __lyn.callServer("renameTask", [p.id, s.title]); }`.
 2. **CSRF header protection**: `POST /_lyn/rpc` requires `X-Lyn-Rpc: 1` and rejects cross-site `Sec-Fetch-Site` / mismatched `Origin` headers with HTTP `403`.
 3. **Strict parameter type coercion**: Passing `"not-a-number"` for `int id` fails cleanly with HTTP `400 Bad Request`, and so does sending more arguments than the function takes (`renameTask(1, "x", "extra")`). Request bodies over 1 MiB get HTTP `413`.
-4. **Structured validation errors**: `validate(...)` throws `LynErrors.ValidationError` -> HTTP `422` with `{ "ok": false, "error": "...", "errors": { "title": "..." } }`, unpacked cleanly in the browser by `fieldErrors(ex)`.
+4. **Structured validation errors**: `validate(...)` throws `LynErrors.ValidationError` -> HTTP `422` with `{ "ok": false, "error": "...", "errors": { "title": "..." } }`, unpacked cleanly in the browser by `fieldErrors(ex)`. Other errors are `{ "ok": false, "error": "..." }`: `400` for a body that isn't JSON or is nested deeper than 64 levels, for `"args"` that isn't a list, and for a missing or `null` argument of a parameter that can't be null (`string text`; write `string? text` to take `null`); `429` with `Retry-After` for `[RateLimit]`.
 5. **RPC batching**: `POST /_lyn/rpc` also accepts `{ "batch": [ { "fn": "...", "args": [...] }, ... ] }` (up to 50 calls per request).
 6. **Declarative guards**: Add `[Auth]`, `[Auth("admin")]`, `[Permission("tasks.edit")]`, `[RateLimit(Max = 60, Per = 60)]`, or `[Middleware(typeof(MyMw))]` right above the method.
+7. **The request**: a `LynRequest req` parameter receives the request being answered (cookies, headers, `req.ClientIp`); the browser doesn't pass it and can't fake it (`public Dict whoami(LynRequest req) => dict("ip", req.ClientIp);`, called as `whoami()`).
 
 ---
 
@@ -297,7 +323,7 @@ public LynNode AvatarUploader() {
             }} />
             {upload.loading ? <p>Uploading: <strong>{upload.progress}%</strong></p> : null}
             {upload.error != null ? <p style="color:#dc2626">{upload.error}</p> : null}
-            {upload.data != null ? <p>Saved: {get(upload.data, "name")} (HTTP {upload.status})</p> : null}
+            {upload.data != null ? <p>Saved: {get(upload.data, "name")} ({upload.status})</p> : null}
         </section>
     );
 }
@@ -308,7 +334,7 @@ public LynNode AvatarUploader() {
 | Member or Option | Type | Description |
 | --- | --- | --- |
 | `req.data` | `object?` | Parsed JSON or text response from the latest completed call |
-| `req.status` | `int` | HTTP status code (`200`, `201`, `422`, etc.) |
+| `req.status` | `string` | Where the call is: `"idle"` (not run yet), `"loading"`, `"success"` or `"error"`. The HTTP status code isn't kept: return it in the body if the page needs it |
 | `req.error` | `string?` | Error message if the request failed |
 | `req.loading` | `bool` | `true` while the request is in flight |
 | `req.progress` | `int` | Upload/download completion percentage (`0` to `100`) |

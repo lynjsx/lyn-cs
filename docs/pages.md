@@ -48,6 +48,16 @@ public LynNode ProductPage(int id, string tab = "details") {
 
 Visiting `/products/15?tab=reviews` binds `id = 15` and `tab = "reviews"`. You can also read query parameters imperatively anywhere during SSR using `Page.query("tab", "details")`.
 
+A `LynRequest req` parameter gets the request being answered (cookies, headers, `req.User`, `req.QueryAll(...)`), as on endpoints and server functions. It is read while the page renders on the server and is never sent to the browser, so browser code can't use it:
+
+```csharp
+// ui/pages/welcome.lyncs (tested in tests/Lyn.Cs.Tests/DocChallengeTests.cs)
+public LynNode Welcome(LynRequest req) {
+    string theme = req.Cookie("theme") ?? "light";
+    return (<p class={theme}>Signed in as {req.User is null ? "a guest" : "a user"}</p>);
+}
+```
+
 ---
 
 ## 2. Explicit `[Route]` Override
@@ -222,7 +232,7 @@ By default (`"navigation": "spa"` in `lyn.json`), clicking any same-origin `<a h
 1. Fetches the destination page HTML in the background.
 2. Merges `<title>` and `<head>` metadata.
 3. Swaps only the innermost changed `<lyn-slot>` so shared layouts do not blink or lose scroll/state.
-4. Hydrates any new islands on the target page.
+4. Hydrates any new islands on the target page, with the runtime modules they need (a page's modules come inline with its components, so a page reached by navigation brings its own), and re-renders islands that read `Page.path` (a layout's active link follows the route).
 
 To opt a single link out of SPA swapping, add `target="_blank"` or `data-lyn-no-spa`. To disable SPA globally and use traditional full-page loads (0 JS on static pages), set `"navigation": "mpa"` in `lyn.json`.
 

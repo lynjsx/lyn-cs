@@ -41,7 +41,7 @@ public LynNode ThemeSwitch() {
 // ui/components/SiteHeader.lyncs
 public LynNode SiteHeader() {
     string theme = context("theme", "light");
-    var cart = context("cart", new List<Dict>());
+    List<Dict> cart = context("cart", new List<Dict>());
 
     return (
         <header class={$"topbar topbar-{theme}"}>
@@ -53,11 +53,13 @@ public LynNode SiteHeader() {
 }
 ```
 
+Give a `context()` local its type (`List<Dict> cart = ...`, not `var cart = ...`) when you pass it to `map`, `any` or `filter` in JSX: with `var` the server sees an `object?` and Roslyn reports `CS0411` (see [Nested data in JSX](components.md#nested-data-in-jsx-lists-inside-a-dict-typed-context-conditional-elements)).
+
 ```csharp
 // ui/pages/shop.lyncs
 public LynNode ShopPage() {
     Page.title("Shop");
-    var cart = context("cart", new List<Dict>());
+    List<Dict> cart = context("cart", new List<Dict>());
 
     return (
         <section class="card">

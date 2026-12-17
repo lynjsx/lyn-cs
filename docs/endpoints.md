@@ -95,10 +95,12 @@ When a request matches a `[Route]` endpoint, Lyn merges inputs and binds each me
    - `UploadedFile` — receives the uploaded file whose multipart field matches the parameter name (or the first uploaded file in the request).
 2. **Named input priority** (highest to lowest):
    1. **Route path parameters** (`{id}`, `:slug`, `*rest` from `[Route]`)
-   2. **JSON body fields** (`Content-Type: application/json`)
+   2. **JSON body fields** (`Content-Type: application/json`, or a body starting with `{`)
    3. **Form / multipart text fields** (`application/x-www-form-urlencoded` or `multipart/form-data`)
-   4. **Query string parameters** (`?status=todo&limit=20`)
-3. **Fallback when omitted**: C# default parameter value (`string priority = "medium"`), or `null` for reference/nullable types (`string?`, `int?`). Missing a required value type (`int id` with no default) returns **HTTP `400 Bad Request`**.
+   4. **Query string parameters** (`?status=todo&limit=20`). A `List<T>` parameter takes every value of a repeated key (`?tag=a&tag=b`, or `?tag[]=a&tag[]=b`)
+3. **Fallback when omitted**: the C# default value (`string priority = "medium"`), or `null` for a parameter that can be null (`string?`, `int?`, `Dict?`, `object`). A parameter without a default that can't be null (`int id`, `string text`, `Dict data`) is required: leaving it out, or sending `null`, returns **HTTP `400`** `{"ok": false, "error": "Missing required parameter 'text'"}`.
+
+A body sent as JSON that isn't valid JSON, is nested deeper than 64 levels, or isn't an object is a `400` before the endpoint runs (`{"ok": false, "error": "Invalid JSON body (line 1, byte 9)"}`), never an empty body. A `UTF-16` half without its partner in a JSON string (`"\ud800"`) is read as `U+FFFD`.
 
 ### Strict Type Coercion Table
 
@@ -108,10 +110,12 @@ When a request matches a `[Route]` endpoint, Lyn merges inputs and binds each me
 | --- | --- | --- |
 | `string` | String, number, or boolean (converted via invariant culture) | JSON arrays or nested objects |
 | `int` / `long` | Whole numbers or integer strings (`"42"`) | Decimals (`"3.14"`), non-numeric strings (`"abc"`) |
-| `double` / `decimal` | Numbers or numeric strings (`"19.95"`) | Non-numeric strings |
+| `double` / `decimal` | Numbers or numeric strings (`"19.95"`). A `decimal` takes a JSON number as it is written: `1.10` is `1.10m`, not the `double` nearest to it | Non-numeric strings |
 | `bool` | Booleans, `0`/`1`, or `"true"`/`"false"`/`"yes"`/`"no"`/`"on"`/`"off"` | Unrecognized strings (`"maybe"`) |
 | `Dict` | JSON objects or JSON-object strings | Primitives or arrays |
-| `List<T>` | JSON arrays (with every element recursively coerced to `T`) | Non-arrays |
+| `List<T>` | JSON arrays (with every element recursively coerced to `T`), or a repeated query key | Non-arrays; a `null` element unless `T` can be null (`List<int?>`, `List<Dict?>`) |
+
+Error messages name the parameter and the type as a client reads it: `Invalid parameter 'tag': expected list of string`, `Invalid parameter 'rows.1': expected object`.
 
 ---
 
@@ -125,9 +129,10 @@ Return any plain C# value (`Dict`, `List<T>`, `string`, `int`, `bool`) to serial
 | --- | --- | --- |
 | `req.Method` / `req.Path` / `req.QueryString` | `string` | Uppercase HTTP verb, normalized path, and raw query string |
 | `req.Header("authorization")` | `string?` | Case-insensitive request header lookup |
-| `req.Query("page")` / `req.Query()` | `string?` / `Dictionary<string, string>` | URL query parameters |
+| `req.Query("page")` / `req.Query()` | `string?` / `Dictionary<string, string>` | URL query parameters (a key given twice: the last value) |
+| `req.QueryAll("tag")` | `List<string>` | Every value of a query key, in order (`?tag=a&tag=b` gives `["a", "b"]`; `tag[]` counts too) |
 | `req.Cookie("lyn_session")` / `req.Cookies()` | `string?` / `Dictionary<string, string>` | Parsed request cookies |
-| `req.JsonMap()` | `Dict` | Parsed top-level JSON object body |
+| `req.JsonMap()` | `Dict` | Parsed top-level JSON object body (empty for no body or a form). Throws `HttpError` `400` for a body that isn't valid JSON, is nested deeper than 64 levels or isn't an object: the request is answered with that `400` |
 | `req.Form()` | `Dictionary<string, string>` | URL-encoded or multipart text fields |
 | `req.File("avatar")` / `req.Files` | `UploadedFile?` / `Dictionary<string, UploadedFile>` | Parsed RFC 7578 multipart files |
 | `req.RouteParams` | `Dictionary<string, string>` | Captured route parameters |
@@ -136,7 +141,14 @@ Return any plain C# value (`Dict`, `List<T>`, `string`, `int`, `bool`) to serial
 | `req.RemoteAddr` | `string` | The address that actually connected (your proxy, when there is one) |
 | `req.IsHttps` | `bool` | `true` when the request came over HTTPS (directly, or `X-Forwarded-Proto: https` from a trusted proxy) |
 
-Need the request inside a `[Route]` endpoint? Add a `LynRequest req` parameter: Lyn fills it in (clients can't send it).
+Need the request inside a `[Route]` endpoint, an RPC server function or a page? Add a `LynRequest req` parameter: Lyn fills it in (clients can't send it, and a page's is never sent to the browser).
+
+```csharp
+// ui/api/search.lyncs: GET /api/search?tag=a&tag=b&q=lyn
+[Route("/api/search")]
+public Dict search(List<string> tag, LynRequest req, string q = "") =>
+    dict("tags", tag, "q", q, "all", req.QueryAll("tag"), "agent", req.Header("user-agent") ?? "");
+```
 
 ### `LynResponse` Quick Reference
 
@@ -156,6 +168,9 @@ Need the request inside a `[Route]` endpoint? Add a `LynRequest req` parameter: 
 ### Structured Error Responses
 
 - **HTTP error**: `throw new LynErrors.HttpError("Task not found", 404);` -> returns HTTP `404` with `{ "ok": false, "error": "Task not found" }`.
+- **Bad input**: a body that isn't JSON, a missing required parameter or a value of the wrong type -> HTTP `400` with `{ "ok": false, "error": "Invalid parameter 'year': expected int" }`.
+- **Wrong method**: a `[Route]` path called with a method it doesn't take -> HTTP `405` with an `Allow` header (`Allow: POST`) and `{ "ok": false, "error": "Method GET not allowed: /api/books takes POST" }`.
+- **Rate limited**: `[RateLimit]` -> HTTP `429` with `Retry-After` (seconds) and `{ "ok": false, "error": "Too many requests" }`.
 - **Validation error**: calling `validate(data, rules)` or `throw new LynErrors.ValidationError(stringMap("email", "Already taken"));` -> returns HTTP `422` with:
   ```json
   { "ok": false, "error": "Already taken", "errors": { "email": "Already taken" } }
@@ -213,8 +228,11 @@ See [Uploads & Cloud Storage](uploads-and-storage.md) for signed temporary URLs 
 **`413 Request body too large` for a JSON request that worked before upgrading**
 JSON bodies now have their own 1 MiB limit. Raise `"max_json_bytes"` in `lyn.json` if you really need bigger JSON, or send large files as `multipart/form-data` uploads instead.
 
-**`[Route("/api/items")]` does not accept `POST` requests**
-The default HTTP method when omitted is `GET` only. Pass `"POST"` or `Methods = new[] { "GET", "POST" }` explicitly.
+**`[Route("/api/items")]` does not accept `POST` requests (`405 Method not allowed`)**
+The default HTTP method when omitted is `GET` only. Pass `"POST"` or `Methods = new[] { "GET", "POST" }` explicitly. The `405` answer's `Allow` header lists the methods the path takes.
+
+**`400 Missing required parameter 'text'` for an optional field**
+A parameter without a default that can't be null is required. Write `string? text` (it is `null` when left out) or `string text = ""`.
 
 **`file.Validate(allowedMimes: ...)` fails to compile**
 The parameter name on `UploadedFile.Validate` is `allowedTypes` (`params string[]`): call `file.Validate(5_000_000, "image/png", "application/pdf")`.

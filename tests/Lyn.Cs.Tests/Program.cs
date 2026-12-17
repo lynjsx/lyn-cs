@@ -4,28 +4,30 @@ using Lyn.Cs.Tests;
 using Lyn.Http;
 using static Lyn.Cs.Tests.TestRunner;
 
-// Each file starts from a fresh process state (B4): no connection, grant cache or rate bucket carries over
-CompilerTests.Run();
-Lyn.Testing.LynReset.All();
-ParityTests.Run();
-Lyn.Testing.LynReset.All();
-RuntimeHttpTests.Run();
-Lyn.Testing.LynReset.All();
-BatteriesTests.Run();
-Lyn.Testing.LynReset.All();
-AdminAndRbacTests.Run();
-Lyn.Testing.LynReset.All();
-CliLspUiKitTests.Run();
-Lyn.Testing.LynReset.All();
-DemoAppsTests.Run();
-Lyn.Testing.LynReset.All();
-CommonHardeningTests.Run();
-Lyn.Testing.LynReset.All();
-HardeningRound2Tests.Run();
-Lyn.Testing.LynReset.All();
+// Each file starts from a fresh process state (B4): no connection, grant cache or rate bucket carries over.
+// With arguments, only the test classes named run (dotnet run -- DocChallengeTests); "LiveE2E" names the last suite.
+bool Only(string name) => args.Length == 0 || args.Contains(name);
+foreach (var (name, run) in new (string, Action)[]
+{
+    ("CompilerTests", CompilerTests.Run),
+    ("ParityTests", ParityTests.Run),
+    ("RuntimeHttpTests", RuntimeHttpTests.Run),
+    ("BatteriesTests", BatteriesTests.Run),
+    ("AdminAndRbacTests", AdminAndRbacTests.Run),
+    ("CliLspUiKitTests", CliLspUiKitTests.Run),
+    ("DemoAppsTests", DemoAppsTests.Run),
+    ("CommonHardeningTests", CommonHardeningTests.Run),
+    ("HardeningRound2Tests", HardeningRound2Tests.Run),
+    ("DocChallengeTests", DocChallengeTests.Run),
+})
+{
+    if (!Only(name)) continue;
+    run();
+    Lyn.Testing.LynReset.All();
+}
 
 // Live DevServer + Node.js E2E test against examples/taskboard!
-Suite("Live DevServer + Node.js Browser Hydration & HTML5 DnD E2E", () =>
+if (Only("LiveE2E")) Suite("Live DevServer + Node.js Browser Hydration & HTML5 DnD E2E", () =>
 {
     Test("TaskBoard showcase runs on live DevServer and passes Node.js E2E hydration + DnD + validation + RBAC", () =>
     {
