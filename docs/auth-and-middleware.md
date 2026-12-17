@@ -271,7 +271,14 @@ public Dict exportInvoices(string month = "2026-12") {
 | `[Auth("ability")]` | Requires authenticated user AND `LynAuth.Can("ability", user)` | `401` if guest; `403 Forbidden` if denied |
 | `[Permission("key", ...)]` | Enforces `Permissions.Allowed("key", user)` AND registers the key in `/_lyn/admin` RBAC catalog | `401` if guest; `403` if denied (or renders `Fallback` on components) |
 | `[RateLimit(Max = 60, Per = 60)]` | Sliding per-client-IP window (`Max` requests per `Per` seconds; positional `[RateLimit(60, 60)]` also works). Works on pages, RPCs and endpoints. Behind a proxy, set [`trusted_proxies`](#behind-a-proxy-trusted_proxies--the-real-client-ip) or every user shares the proxy's IP. IPv6 clients are counted by `/64` network. With a `FileStore` or `RedisStore` in `LynCache`, calls also count together across processes | `429 Too Many Requests` |
-| `[Middleware(typeof(MyMw))]` | Attaches a custom `ILynMiddleware` class | Whatever the middleware returns |
+| `[Middleware(typeof(MyMw))]` | Runs the target inside a custom `ILynMiddleware` class (with a public constructor without parameters), after the checks above. Also when the Admin Console calls it | Whatever the middleware returns |
+
+Where guards apply:
+
+- On a **layout**, `[Auth]`, `[Permission]`, `[RateLimit]` and `[Middleware]` cover every page inside it. Keep the login page outside a layout with `[Auth]`.
+- On a **component inside a page**, `[Auth]` and `[Permission]` are checked when it renders: a visitor without access gets nothing in its place. `[RateLimit]` and `[Middleware]` would do nothing there, so they are a compile error.
+- Guards check **calls from outside** (browser, HTTP, Admin Console). When your own C# calls a guarded function, for example a page while it renders, the guard doesn't run: guard the page too.
+- A guard that can't work is a **compile error**: a misspelled name next to another Lyn attribute, an unknown option, an unreadable limit, or no function below it.
 
 ---
 
@@ -437,8 +444,8 @@ Fix the typo in your rule string. Every rule name and `min`/`max` argument is ch
 **`[RateLimit]` blocks everyone at once in production**
 Your app is behind a proxy and every request seems to come from the proxy's IP. Add the proxy to `"trusted_proxies"` (see [Behind a Proxy](#behind-a-proxy-trusted_proxies--the-real-client-ip)).
 
-**`[RateLimit(Max = 30, WindowSeconds = 60)]` does not set a 60-second window**
-The property name on `RateLimitAttribute` is `Per` (in seconds): write `[RateLimit(Max = 30, Per = 60)]` or `[RateLimit(30, 60)]`.
+**`[RateLimit] has no option '...'`**
+The options are `Max` and `Per` (in seconds): write `[RateLimit(Max = 30, Per = 60)]` or `[RateLimit(30, 60)]`.
 
 **`app.Use(async (req, next) => ...)` fails to compile**
 `LynMiddleware` is synchronous (`LynResponse Handle(LynRequest req, Func<LynRequest, LynResponse> next)`). Remove `async`/`await` and call `var res = next(req);`.

@@ -205,6 +205,9 @@ Nothing here changes your `.lyncs` code for most apps. Check these points first:
 - **Admin users sign in once more** if they use a database account. From now on a password change, role change or deletion ends or changes their session at once. After 20 failed sign-ins in 10 minutes an account is locked to new addresses.
 - **`Permissions.Grant(...)` is per request.** It used to stay for every later visitor. If you call it at startup, use `Permissions.ResolveUsing(...)` or roles instead.
 
+- **Guards that did nothing now work or don't compile.** `[Middleware(typeof(...))]` runs (it was ignored), `[Auth]` on a layout covers its pages and on a component inside a page hides it, and misspelled, misplaced or unreadable guards are compile errors. Run `lyncs check` and look at every function it names: until now it was not protected. See [Auth](auth-and-middleware.md#4-declarative-attributes-auth-permission-ratelimit-middleware).
+- **A mail goes to one address.** `LynMail.Send("a@x.test, b@y.test", ...)` throws: call it once for each recipient.
+
 **HTTP**
 
 - Responses without `Cache-Control` get `private, no-cache`. Set the header yourself where a CDN should cache.
@@ -213,6 +216,7 @@ Nothing here changes your `.lyncs` code for most apps. Check these points first:
 - `/admin ` (with a space or line break at the end) is no longer the page `/admin`.
 - Of two cookies with one name, the first counts. Forms may have 10,000 fields. `NaN`, `Infinity`, `1e999` and out-of-range numbers are a `400`.
 - At most 1,000 live streams are open at once (`"max_live_streams"`).
+- `LynAuth.Login(...)` or `Impersonate(...)` at startup no longer signs in every visitor of `DevServer`.
 - Invalid response header names are dropped with a log line, and an invalid cookie name throws.
 - IPv6 clients are rate-limited by `/64` network.
 
@@ -229,6 +233,7 @@ Nothing here changes your `.lyncs` code for most apps. Check these points first:
 
 **Tools**
 
+- A guard set with `ServerRegistry.Configure(...)` also holds for server functions called from the Admin Console.
 - Studio impersonation applies only to the browser that started it. Read-only queries refuse several statements and most `PRAGMA` writes.
 - UI bundles install completely or not at all, with at most 500 files of 1 MiB each.
 - In production, the browser runtime isn't looked up in the working directory or its parents; use the files built into the assembly or `BrowserRuntime.SetDistDir(...)`.

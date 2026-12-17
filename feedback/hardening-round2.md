@@ -3,13 +3,19 @@
 Second security round, after [`hardening-baseline.md`](hardening-baseline.md) (H-01 to H-35). Date: 2026-12-17, branch
 `hardening-round-2` from `main` at `e3d1fa6`.
 
-Tests are in `tests/Lyn.Cs.Tests/HardeningRound2Tests.cs`, 50 tests named after their item. They reach new members by
-reflection, so the file also compiles against the code before this round: all 50 fail there. Suite: 133 tests, 1106
+Tests are in `tests/Lyn.Cs.Tests/HardeningRound2Tests.cs`, 56 tests named after their item. They reach new members by
+reflection, so the file also compiles against the code before this round: all 56 fail there. Suite: 139 tests, 1178
 assertions, all passing (.NET SDK 11.0.101, macOS, sqlite3 and Node installed).
 
 | Item | Finding in the old code | Fix | Test |
 | --- | --- | --- | --- |
 | **H-45 Admin entry** (critical) | In `Authenticate` mode without `Ability`, any signed-in user of the app got the console, its actions and the RBAC editor. An unguarded console gave an Admin session to any app account. | Only an Admin session counts; accounts need an admin role, `*` or `Can("admin")` (`AdminPanel.cs`). | `H-45 an app login is not…`, `H-45 signing in to an unguarded…` |
+| **H-13 Middleware** (high) | `[Middleware(typeof(X))]`, documented for pages, endpoints and server functions, was read but never run: a check in it protected nothing. | Runs everywhere, also in the Admin Console and in batches; can refuse the call (`ServerRegistry.Wrap`). | `H-13 [Middleware] runs…` |
+| **H-13 Auth on components** (high) | `[Auth]` on a layout or on a component inside a page was ignored without a word (`[Permission]` was checked). | A layout's guards cover its pages; components are checked as they render (`LynApp.cs`, `LynProject.cs`). | `H-13 [Auth] on a layout…` |
+| H-13 Ignored guards | `[Route("/x"), Auht("admin")]`, unknown options, `[RateLimit("5/min")]`, guards above nothing: dropped, target public. | Compile errors (`Analyzer.cs`). | `H-13 guards that would be ignored…` |
+| H-45 Global guard | `ServerRegistry.Configure(guard)` didn't hold for server functions called from the Admin Console. | Checked there too. | `H-45 the guard for all…` |
+| H-45 Startup login | `LynAuth.Login`/`Impersonate` at startup signed in every visitor of `DevServer`, in production too. Kestrel not affected. | The server starts without the caller's context. | `H-45 a user signed in while…` |
+| H-38 Recipients | `"me@x, other@y"` in one recipient field went to mail APIs as it was, which may send to both. | One address for each mail (`LynMail.cs`). | `H-38 one mail recipient…` |
 | **H-45 RBAC** (high) | Whoever could enter the console could write roles, so also give themselves `*`. | Admin role, `*`, or `admin.rbac` limited to what its holder has. | `H-45 console access alone…` |
 | **H-53 Carry-over** (high) | `LynAuth.Login` and `Permissions.Grant` during one request stayed for later requests. | Each request runs in its own execution context; grants are per flow (`LynApp.cs`, `Permissions.cs`). | `H-45 who one request signs in…` |
 | **H-45 Impersonation** (dev only) | Studio impersonation was process-wide: every visitor of the dev server became that user. | Signed HttpOnly cookie for the browser that started it, 1 hour (`LynStudio.cs`). | `H-45 Studio impersonation…` |
@@ -52,6 +58,8 @@ assertions, all passing (.NET SDK 11.0.101, macOS, sqlite3 and Node installed).
   each). Attribute names, `on*` and `srcdoc` are static.
 - H-37: `X_Forwarded_For` (underscores) isn't taken for `X-Forwarded-For`.
 - H-45: the quick dev sign-in needs a local `Host`, so DNS rebinding doesn't reach it.
+- H-53: live streams end after 25 s and the browser's next request is checked again, so they outlive a sign-out only briefly.
+- H-40: there are no webhooks and no `traceparent` handling in this port.
 - H-49: unknown and private RPC names get the same 404; batches of at most 50, guards and limits per call.
 - H-50: compiled code is never loaded back from disk. H-51: no absolute URL is built from `Host`.
 - Static files, storage paths, SQL identifiers, token purposes and redirects (round 1) held.
@@ -62,6 +70,8 @@ The full list is in [`docs/limits.md`](../docs/limits.md#10-upgrading-hardening-
 
 - The Admin Console without `Ability`/`Guard`/`Authenticate` takes an admin account. Access Control takes an admin or
   `admin.rbac`. Admins with a database account sign in once more.
+- `[Middleware]`, and `[Auth]` on layouts and inner components, now work; guards that can't are compile errors.
+- `LynMail.Send` takes one address.
 - `Permissions.Grant(...)` is per request. At startup, use `Permissions.ResolveUsing(...)`.
 - Responses get `Cache-Control: private, no-cache` by default.
 - In ASP.NET Core, Lyn's headers now reach the browser.
