@@ -134,9 +134,96 @@ public LynNode Counter(int start = 0) {
 - **Top-level only**: Declare `state(...)`, `context(...)`, `live(...)`, and `call(...)` directly inside the component body — never inside an `if`, `for`, or lambda.
 - **JSON-serializable values**: State is embedded as JSON for hydration, so use `int`, `long`, `double`, `bool`, `string`, `null`, `List<T>`, and `Dict` (`Dictionary<string, object?>`). Never put a `DbConnection` or `Stream` in state.
 - **Reassign to trigger updates**: Update state with assignment (`count = count + 1`, `items = concat(items, newItem)`, `item = withKey(item, "done", true)`). Never mutate a list in-place (`items.Add(...)`) inside a browser handler.
-- **Derived locals update automatically**: Any top-level local variable that reads a state variable (`doubled`, `label`) is automatically re-evaluated in the browser whenever that state changes.
+- **Derived locals update automatically**: a local that reads state (`doubled`, `label`), or that an `if`, `else` or `switch` on state assigns, is computed again in the browser whenever that state changes (see [Conditions: `if`](#conditions-if)). A value the browser can't follow, such as one a loop on state builds up, is a compile error where browser code reads it.
 - **Keyed rows keep their elements**: give list rows a `key={...}` (`<li key={get(item, "id")}>`) and a row that moves keeps its element, and the focus and caret of an input inside it, when the list is reordered.
-- **Automatic server-local forwarding**: If a non-reactive server local (e.g. `int taxRate = LoadTaxRate();`) is referenced by browser code, Lyn automatically copies only that referenced variable into the island's props (`__pMap`). Unused server locals never leave the server.
+- **Automatic server-local forwarding**: If a non-reactive server local (e.g. `int taxRate = LoadTaxRate();`) is referenced by browser code, Lyn automatically copies only that referenced variable into the island's props (`__pMap`). Unused server locals and parameters never leave the server, nor do values that only a branch the server ruled out reads.
+
+### Conditions: `if`
+
+An `if` that reads state works the way it reads. Values assigned in its branches update in the browser, and so does the markup the component returns from them:
+
+```csharp
+// ui/pages/inbox.lyncs
+private List<Dict> load_messages() => new() { dict("id", 1, "subject", "Hello", "body", "Lunch at noon?") };
+
+public LynNode Inbox() {
+    List<Dict> messages = state(load_messages());
+    int open = state(-1);
+
+    string label;
+    if (messages.Count > 9) {
+        label = "Lots of messages";
+    } else if (messages.Count > 0) {
+        label = $"{messages.Count} messages";
+    } else {
+        label = "No messages";
+    }
+
+    if (open >= 0) {
+        return (
+            <article>
+                <button onClick={() => { open = -1; }}>Back</button>
+                <p>{get(find(messages, m => eq(get(m, "id"), open)), "body")}</p>
+            </article>
+        );
+    }
+    return (
+        <section>
+            <h2>{label}</h2>
+            <ul>{map(messages, m => <li key={get(m, "id")} onClick={() => { open = toInt(get(m, "id")); }}>{get(m, "subject")}</li>)}</ul>
+        </section>
+    );
+}
+```
+
+The browser turns the branches into `?:`: `label` is computed from them, and when `open` changes, it renders the markup of the return that now applies. All of these work:
+
+- `else if`, nested `if`s, branches without braces, and `return null;`.
+- A value before the `if` or none (`string label;`), `+=` and `++` in a branch, and a value read between two of its assignments.
+- Markup assigned in a branch (`LynNode panel = <p>...</p>;`), with its handlers.
+- `switch` statements with constant `case`s that each end in `break`, `return` or `throw`.
+- `return open ? <A/> : <B/>;` with HTML elements.
+
+`Page.title()`, `Page.head()` and `Page.redirect()` follow the same paths: after `if (open >= 0) return ...;`, a title applies only while that return doesn't.
+
+A component that returns in several places is interactive whichever return the server picks, also when only its parameters decide. Markup that state chooses between sits in a `<div style="display:contents">`, which takes no part in the page's layout.
+
+#### Branches for Some Visitors Only
+
+The server decides a condition that reads no state. The browser gets the answer, and the page carries nothing that only the other branch reads:
+
+```csharp
+// ui/components/Salaries.lyncs
+private List<Dict> load_staff() => new() { dict("name", "Ann", "salary", 5100) };
+
+public LynNode Salaries(bool isAdmin = false) {
+    bool open = state(false);
+    if (!isAdmin) {
+        return <p onClick={() => { open = !open; }}>{open ? "Ask your manager for access." : "Not for you"}</p>;
+    }
+    List<Dict> rows = load_staff();
+    if (open) {
+        return <ul>{map(rows, r => <li key={get(r, "name")}>{get(r, "name")}: {get(r, "salary")}</li>)}</ul>;
+    }
+    return <button onClick={() => { open = true; }}>Show salaries</button>;
+}
+```
+
+A visitor who isn't an admin gets no `rows`. The same goes for values assigned in branches (`if (isAdmin) label = secret;`), for the part of a condition that reads no state (`if (open && isAdmin)`, also when a local holds it), for `?:` and `&&` in markup, and for elements with `permission="..."`. Such a condition can use any C#, as it never runs in the browser. The server decides once, when it renders the page, also for a condition behind an `if` on state that the page doesn't show yet.
+
+> **Security:** the code of every branch that the browser can render, with the text written in it, is in the page's JavaScript for every visitor. Keep a secret in a variable the server fills, never in the markup or code as a literal. An event handler gets every value its code reads, whatever its own `if`s say: put the condition around the element. Inside a lambda's `{ ... }` body, some values are sent regardless too (see [Limits](limits.md)).
+
+#### What Can't Be Followed
+
+The compiler reports each of these with its line, when browser code reads the value or the return depends on state:
+
+- A value that a loop, a `try` or a `switch` on anything but constants changes depending on state, or that is changed in place (`rows.Add(x)`). Assign it with `=` in `if`/`else`, or compute it in one expression (`map`, `filter`, `sum`, `?:`).
+- A `return` inside a loop, a `try` or such a `switch`, when what the component returns depends on state.
+- A local computed by server code after a return that depends on state, when a later return reads it: the browser has no value for it when it switches to that markup. Compute it before that `if`. (After a return the server decides, like `if (!isAdmin)` above, it is fine.)
+- `state()`, `context()`, `live()` or `call()` in a branch, or after a return that depends on state.
+- A component (`<Badge />`) or `{children}` in markup the browser renders: the server renders those. Write the markup in place, or keep them in markup that stays and hide it: `<div hidden={!open}><Badge /></div>`. The same goes for `<html>`, `<head>` and `<body>`.
+- An event handler that assigns to a value computed from state: change the state instead.
+- Conditions that depend on each other in too many ways for the compiler to tell what the server may send (hundreds of them, each built on the ones before): compute some of them before the first `if` that reads state, or split the component.
 
 ### Nested Data in JSX (Lists Inside a `Dict`, Typed `context()`, Conditional Elements)
 
@@ -357,7 +444,8 @@ public LynNode AvatarUploader() {
 | --- | --- | --- |
 | Static component (no state, no events) | Server SSR only | Finished HTML only (**0 bytes** of component JS) |
 | `state(...)` initial expression | Server SSR once | Initial value serialized as JSON inside `data-pe-state` |
-| Derived local reading state | Server SSR + Browser JS | Compiled expression shipped in `__lyn.register(...)` |
+| Derived local reading state, or assigned in an `if` on state | Server SSR + Browser JS | Compiled expression shipped in `__lyn.register(...)` |
+| Condition that reads no state | Server SSR only | Only `true` or `false`, and no value that only the ruled-out branch reads |
 | Plain server local NOT read by browser | Server SSR only | **Never sent** to the browser |
 | Plain server local read by handler/reactive JSX | Server SSR -> Props | Serialized into `data-pe-state` `props` |
 | Lowercase `public` method called in handler | Server RPC (`/_lyn/rpc`) | Only function name + arguments sent; C# body **never** leaves server |
@@ -383,7 +471,7 @@ public LynNode AvatarUploader() {
 ## Common Mistakes & Troubleshooting
 
 **Putting `state()` inside an `if` block or loop**
-`Analyzer` only detects `state()`, `context()`, `live()`, and `call()` at the **top level** of the component body. Always declare all reactive hooks at the top of the method, then branch in your JSX (`{show ? <Panel /> : null}`).
+`Analyzer` only detects `state()`, `context()`, `live()`, and `call()` at the **top level** of the component body. Always declare all reactive hooks at the top of the method, then branch with `if` or in your JSX (`{show ? <p>...</p> : null}`). To show and hide another component, which only the server renders, use an attribute: `<div hidden={!show}><Panel /></div>`.
 
 **Writing JavaScript template literals `` `Count: ${count}` ``**
 Roslyn compiles `.lyncs` files as C#. Always write C# interpolated strings: `$"Count: {count}"`.

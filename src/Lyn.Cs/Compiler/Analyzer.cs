@@ -43,16 +43,14 @@ public sealed class Analyzer
     public sealed record ContextVar(string Name, string KeyCode, string DefaultCode);
     public sealed record LiveVar(string Name, string? ChannelCode, string InitCode);
     public sealed record CallSpec(string VarName, string TargetCode, Dictionary<string, string> Options, bool IsCallback);
-    public sealed record DerivedVar(string Name, string ExprCode);
-    public sealed record PageBinding(string Kind, string ExprCode);
 
     public sealed class CompDef
     {
         public string Name { get; }
         public List<Param> Params { get; }
         public string Body { get; }
-        public List<string> Stmts { get; }
-        public List<int> StmtLines { get; set; } = new();
+        /// <summary>The .lyncs line the body's text starts on.</summary>
+        public int BodyLine { get; set; }
         public int Line { get; }
         public RouteAnn? Route { get; }
         public AuthAnn? Auth { get; }
@@ -63,23 +61,19 @@ public sealed class Analyzer
         public List<ContextVar> ContextVars { get; } = new();
         public List<LiveVar> LiveVars { get; } = new();
         public List<CallSpec> CallSpecs { get; } = new();
-        public List<DerivedVar> DerivedVars { get; } = new();
-        public List<string> ServerLocals { get; } = new();
-        public List<PageBinding> PageBindings { get; } = new();
         public bool UsesPagePath { get; set; }
         public bool UsesNav { get; set; }
         public bool IsInteractive { get; set; }
         public bool UsesServer { get; set; }
 
         public CompDef(
-            string name, List<Param> parameters, string body, List<string> stmts, int line,
+            string name, List<Param> parameters, string body, int line,
             RouteAnn? route, AuthAnn? auth, RateLimitAnn? rateLimit,
             List<PermissionAnn> permissions, List<MiddlewareAnn> middlewares)
         {
             Name = name;
             Params = parameters;
             Body = body;
-            Stmts = stmts;
             Line = line;
             Route = route;
             Auth = auth;
@@ -332,7 +326,7 @@ public sealed class Analyzer
                     if (char.IsUpper(name[0]))
                     {
                         var cd = AnalyzeComponent(name, parameters, body, line, pendingRoute, pendingAuth, pendingRate, pendingPerms, pendingMws, jsx);
-                        cd.StmtLines = StatementLines(body, bodyLine);
+                        cd.BodyLine = bodyLine;
                         components.Add(cd);
                     }
                     else
@@ -399,28 +393,12 @@ public sealed class Analyzer
         List<PermissionAnn> perms, List<MiddlewareAnn> mws, List<JsxNode> jsx)
     {
         var stmts = SplitTopStatements(body);
-        var cd = new CompDef(name, parameters, body, stmts, line, route, auth, rate, perms, mws);
-        var reactive = new HashSet<string>(StringComparer.Ordinal);
+        var cd = new CompDef(name, parameters, body, line, route, auth, rate, perms, mws);
 
         foreach (string rawStmt in stmts)
         {
             string s = rawStmt.Trim();
             if (s.EndsWith(';')) s = s[..^1].Trim();
-            if (s.Length == 0 || s.StartsWith("return ", StringComparison.Ordinal) || s.StartsWith("return(", StringComparison.Ordinal))
-                continue;
-
-            var pm = PageCallRe.Match(s);
-            if (pm.Success)
-            {
-                string kind = pm.Groups[1].Value.ToLowerInvariant();
-                string expr = pm.Groups[2].Value.Trim();
-                if (ReadsAny(expr, reactive) || expr.Contains("Page.path", StringComparison.Ordinal) || expr.Contains("Page.Path", StringComparison.Ordinal))
-                {
-                    cd.PageBindings.Add(new PageBinding(kind, expr));
-                }
-                continue;
-            }
-
             var vm = VarDeclRe.Match(s);
             if (!vm.Success) continue;
             string vName = vm.Groups[1].Value;
@@ -430,7 +408,6 @@ public sealed class Analyzer
             {
                 string inner = ExtractCallArgs(rhs);
                 cd.StateVars.Add(new StateVar(vName, inner.Length == 0 ? "null" : inner));
-                reactive.Add(vName);
             }
             else if (IsCallNamed(rhs, "context"))
             {
@@ -438,7 +415,6 @@ public sealed class Analyzer
                 if (args.Count == 0)
                     throw new LynErrors.CompileError("context() requires a key", _file, line, 1);
                 cd.ContextVars.Add(new ContextVar(vName, args[0], args.Count > 1 ? args[1] : "null"));
-                reactive.Add(vName);
             }
             else if (IsCallNamed(rhs, "live"))
             {
@@ -447,7 +423,6 @@ public sealed class Analyzer
                     throw new LynErrors.CompileError("live() requires at least 1 argument", _file, line, 1);
                 if (args.Count >= 2) cd.LiveVars.Add(new LiveVar(vName, args[0], args[1]));
                 else cd.LiveVars.Add(new LiveVar(vName, null, args[0]));
-                reactive.Add(vName);
             }
             else if (IsCallNamed(rhs, "call"))
             {
@@ -468,21 +443,6 @@ public sealed class Analyzer
                 }
                 bool isCb = target.Contains("=>", StringComparison.Ordinal);
                 cd.CallSpecs.Add(new CallSpec(vName, target, opts, isCb));
-                reactive.Add(vName);
-            }
-            else if (ReadsAny(rhs, reactive)
-                || rhs.Contains("Page.path", StringComparison.Ordinal)
-                || rhs.Contains("Page.Path", StringComparison.Ordinal)
-                || rhs.Contains("isAllowed(", StringComparison.Ordinal)
-                || rhs.Contains("is_allowed(", StringComparison.Ordinal)
-                || rhs.Contains("Permissions.Allowed(", StringComparison.Ordinal))
-            {
-                cd.DerivedVars.Add(new DerivedVar(vName, rhs));
-                reactive.Add(vName);
-            }
-            else if (!cd.ServerLocals.Contains(vName))
-            {
-                cd.ServerLocals.Add(vName);
             }
         }
 
@@ -493,11 +453,11 @@ public sealed class Analyzer
             || BodyMentions(body, jsx, c => c.Contains("navigate(", StringComparison.Ordinal));
         bool hasEvents = BodyHasEvents(body, jsx);
         cd.IsInteractive = cd.StateVars.Count > 0 || cd.ContextVars.Count > 0 || cd.LiveVars.Count > 0
-            || cd.CallSpecs.Count > 0 || cd.PageBindings.Count > 0 || hasEvents || cd.UsesPagePath;
+            || cd.CallSpecs.Count > 0 || hasEvents || cd.UsesPagePath;
         return cd;
     }
 
-    private static bool IsCallNamed(string rhs, string fn)
+    internal static bool IsCallNamed(string rhs, string fn)
     {
         if (!rhs.StartsWith(fn, StringComparison.Ordinal) || !rhs.EndsWith(')')) return false;
         int i = fn.Length;
@@ -1155,30 +1115,6 @@ public sealed class Analyzer
             pos = end > pos ? end : pos + 1;
         }
         return outList;
-    }
-
-    public static List<int> StatementLines(string body, int bodyStartLine)
-    {
-        var lines = new List<int>();
-        int pos = 0, len = body.Length;
-        while (pos < len)
-        {
-            pos = SkipWsAndComments(body, pos);
-            if (pos >= len) break;
-            int ln = bodyStartLine + CountNewlines(body, 0, pos);
-            string stmt = ReadStatement(body, pos, out int end).Trim();
-            if (stmt.Length > 0)
-            {
-                if (!(lines.Count > 0 && (stmt.StartsWith("else", StringComparison.Ordinal)
-                    || stmt.StartsWith("catch", StringComparison.Ordinal)
-                    || stmt.StartsWith("finally", StringComparison.Ordinal))))
-                {
-                    lines.Add(ln);
-                }
-            }
-            pos = end > pos ? end : pos + 1;
-        }
-        return lines;
     }
 
     private static int CountNewlines(string s, int from, int to)

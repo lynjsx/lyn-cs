@@ -128,7 +128,7 @@ public static class DocChallengeTests
     }
 
     /// <summary>The code block of a doc that starts with this line (its file comment), without the fences.</summary>
-    private static string DocSnippet(string doc, string firstLine)
+    internal static string DocSnippet(string doc, string firstLine)
     {
         string text = File.ReadAllText(Path.Combine(RepoRoot()!, "docs", doc)).Replace("\r\n", "\n");
         int at = text.IndexOf("```csharp\n" + firstLine, StringComparison.Ordinal);

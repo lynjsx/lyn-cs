@@ -23,31 +23,31 @@ public sealed class CSharpEmitter
     private static readonly Regex RpcCallRe = new(@"\A([a-z_][A-Za-z0-9_]*)\s*\((.*)\)\z", RegexOptions.Singleline | RegexOptions.Compiled);
     private static readonly string[] CallSlotNames = { "data", "status", "error", "loading", "progress", "errorData", "code" };
 
-    public sealed record EventBind(int El, string Event, string Code);
-    public sealed record TextBind(int Slot, string Code);
-    public sealed record AttrBind(int El, string Attr, string Code);
-    public sealed record BlockBind(int Slot, string Code);
+    /// <summary>Something in the markup of a return that the browser runs or computes: its code, as of that return.</summary>
+    internal abstract record Bind(Code Code, BodyFlow.Exit Exit, string Mark);
+    internal sealed record EventBind(int El, string Event, Code Code, BodyFlow.Exit Exit) : Bind(Code, Exit, $"e{El}");
+    internal sealed record TextBind(int Slot, Code Code, BodyFlow.Exit Exit) : Bind(Code, Exit, $"t{Slot}");
+    internal sealed record AttrBind(int El, string Attr, Code Code, BodyFlow.Exit Exit) : Bind(Code, Exit, $"e{El}");
+    internal sealed record BlockBind(int Slot, Code Code, BodyFlow.Exit Exit) : Bind(Code, Exit, $"b{Slot}");
 
+    /// <summary>What a component's browser code is made from; its slots are the places in the C# that depend on that code.</summary>
     public sealed class BindingPlan
     {
         public Analyzer.CompDef Comp { get; }
         public HashSet<string> StateVars { get; } = new(StringComparer.Ordinal);
-        public Dictionary<string, string> DerivedVars { get; } = new(StringComparer.Ordinal);
-        public HashSet<string> PropVars { get; } = new(StringComparer.Ordinal);
         public Dictionary<string, int> CallVars { get; } = new(StringComparer.Ordinal);
-        public List<EventBind> Events { get; } = new();
-        public List<TextBind> Texts { get; } = new();
-        public List<AttrBind> Attrs { get; } = new();
-        public List<BlockBind> Blocks { get; } = new();
+        internal BodyFlow? Flow { get; set; }
+        internal List<EventBind> Events { get; } = new();
+        internal List<TextBind> Texts { get; } = new();
+        internal List<AttrBind> Attrs { get; } = new();
+        internal List<BlockBind> Blocks { get; } = new();
         public int ElSeq;
         public int TextSeq;
         public int BlockSeq;
-        public bool RootTagged;
 
         public BindingPlan(Analyzer.CompDef comp)
         {
             Comp = comp;
-            foreach (var p in comp.Params) if (!IsRequestType(p.Type)) PropVars.Add(p.Name);
             foreach (var sv in comp.StateVars) StateVars.Add(sv.Name);
             foreach (var cv in comp.ContextVars) StateVars.Add(cv.Name);
             foreach (var lv in comp.LiveVars) StateVars.Add(lv.Name);
@@ -58,17 +58,53 @@ public sealed class CSharpEmitter
                 foreach (string slot in CallSlotNames)
                     StateVars.Add(cs.VarName + "_" + slot);
             }
-            foreach (var dv in comp.DerivedVars) DerivedVars[dv.Name] = dv.ExprCode;
         }
     }
 
     public sealed record LineMark(int GenLine, int SrcLine, bool Linear);
-    public sealed record EmitResult(string ClassName, string CSharpCode, Dictionary<string, BindingPlan> Plans, List<LineMark> LineMarks);
+    public sealed record EmitResult(string ClassName, string CSharpCode, Dictionary<string, BindingPlan> Plans, List<LineMark> LineMarks)
+    {
+        internal List<BodyStmt.Slot> Slots { get; init; } = new();
+
+        /// <summary>The C# with its slots filled, once the browser's code is made (it decides what is in them).</summary>
+        public (string Code, List<LineMark> Marks) Complete()
+        {
+            var sb = new StringBuilder(CSharpCode.Length + 1024);
+            var marks = new List<LineMark>(LineMarks.Count);
+            int line = 1, added = 0, next = 0;
+            void Pass()
+            {
+                for (; next < LineMarks.Count && LineMarks[next].GenLine <= line; next++)
+                    marks.Add(LineMarks[next] with { GenLine = LineMarks[next].GenLine + added });
+            }
+            Pass();
+            for (int i = 0; i < CSharpCode.Length; i++)
+            {
+                char c = CSharpCode[i];
+                if (c == SlotStart)
+                {
+                    int end = CSharpCode.IndexOf(SlotEnd, i);
+                    string code = Slots[int.Parse(CSharpCode.AsSpan(i + 1, end - i - 1), System.Globalization.CultureInfo.InvariantCulture)].Code;
+                    sb.Append(code);
+                    added += code.Count(x => x == '\n'); // (in a string literal)
+                    i = end;
+                    continue;
+                }
+                sb.Append(c);
+                if (c == '\n') { line++; Pass(); }
+            }
+            return (sb.ToString(), marks);
+        }
+    }
+
+    private const char SlotStart = '\u0003', SlotEnd = '\u0004';
+    private static string Place(BodyStmt.Slot? slot) => slot is null ? "" : $"{SlotStart}{slot.Id}{SlotEnd}";
 
     private readonly Analyzer.Analysis _analysis;
     private readonly string _className;
     private readonly List<JsxNode> _jsx;
     private readonly List<LineMark> _marks = new();
+    private readonly List<BodyStmt.Slot> _slots = new();
     private int _scannedUpTo;
     private int _scannedLine = 1;
 
@@ -153,7 +189,7 @@ public sealed class CSharpEmitter
         sb.Append("}\n");
 
         var (code, lineMarks) = ApplyJsxLineMarks(sb.ToString(), new List<LineMark>(_marks));
-        return new EmitResult(_className, code, plans, lineMarks);
+        return new EmitResult(_className, code, plans, lineMarks) { Slots = _slots };
     }
 
     /// <summary>The generated method that returns the classes named by a target's [Middleware(typeof(...))].</summary>
@@ -188,9 +224,12 @@ public sealed class CSharpEmitter
     private void EmitComponent(StringBuilder sb, Analyzer.CompDef comp, BindingPlan plan)
     {
         bool interactive = comp.IsInteractive;
-        var reactive = new HashSet<string>(plan.StateVars, StringComparer.Ordinal);
-        foreach (var k in plan.DerivedVars.Keys) reactive.Add(k);
-        foreach (var k in plan.CallVars.Keys) reactive.Add(k);
+        if (interactive)
+        {
+            plan.Flow = new BodyFlow(comp, _jsx, _analysis.File, _slots);
+            plan.Flow.Run();
+            foreach (var r in plan.Flow.Regions) r.Block = ++plan.BlockSeq;
+        }
 
         Mark(sb, comp.Line, false);
         sb.Append($"    public LynNode {comp.Name}(Dictionary<string, object?>? __props)\n    {{\n");
@@ -220,177 +259,199 @@ public sealed class CSharpEmitter
             sb.Append("        string __lynId = __ctx != null ? __ctx.NextIslandId() : \"i1\";\n");
             sb.Append("        var __lynLive = new Dictionary<string, object?>(StringComparer.Ordinal);\n");
             sb.Append("        var __lynState = new Dictionary<string, object?>(StringComparer.Ordinal);\n");
+            sb.Append("        var __lynSeen = new HashSet<string>(StringComparer.Ordinal);\n");
         }
 
-        for (int i = 0; i < comp.Stmts.Count; i++)
-        {
-            string s = comp.Stmts[i].Trim();
-            if (s.Length == 0) continue;
-            int stmtLine = i < comp.StmtLines.Count ? comp.StmtLines[i] : comp.Line;
-            Mark(sb, stmtLine, false);
-            string noSemi = s.EndsWith(';') ? s[..^1].Trim() : s;
+        if (interactive) sb.Append(Place(plan.Flow!.Head)).Append('\n');
+        var stmts = interactive ? plan.Flow!.Stmts : BodyParser.Parse(comp.Body, comp.BodyLine);
+        Mark(sb, comp.BodyLine, true);
+        EmitStatements(sb, stmts, 0, comp.Body.Length, plan, true);
 
-            if (noSemi.StartsWith("return ", StringComparison.Ordinal) || noSemi.StartsWith("return(", StringComparison.Ordinal))
-            {
-                string retExpr = noSemi[6..].Trim();
-                string compiledRet = ReplaceJsx(retExpr, plan, reactive, interactive, true);
-                if (interactive)
-                {
-                    EmitStatePopulators(sb, comp);
-                    sb.Append($"        string __html = _renderChild({compiledRet});\n");
-                    if (!plan.RootTagged)
-                    {
-                        sb.Append($"        __html = \"<div data-pe-id=\\\"\" + __lynId + \"\\\" data-pe-comp=\\\"{comp.Name}\\\">\" + __html + \"</div>\";\n");
-                    }
-                    sb.Append("        if (__ctx != null)\n        {\n");
-                    sb.Append("            var __pMap = new Dictionary<string, object?>(StringComparer.Ordinal);\n");
-                    foreach (var p in comp.Params)
-                    {
-                        if (p.Name != "children" && !IsRequestType(p.Type))
-                            sb.Append($"            __pMap[{LynJson.Quote(p.Name)}] = {p.Name};\n");
-                    }
-                    foreach (string sl in CollectUsedServerLocals(comp, plan))
-                    {
-                        plan.PropVars.Add(sl);
-                        sb.Append($"            __pMap[{LynJson.Quote(sl)}] = {sl};\n");
-                    }
-                    sb.Append($"            __html += __ctx.RegisterIsland(__lynId, {LynJson.Quote(comp.Name)}, __lynState, __pMap, __lynLive, __metaModules({LynJson.Quote(comp.Name)}), __metaCs({LynJson.Quote(comp.Name)}));\n");
-                    sb.Append("        }\n");
-                    sb.Append("        return rawHtml(__html);\n");
-                }
-                else
-                {
-                    sb.Append($"        return rawHtml(_renderChild({compiledRet}));\n");
-                }
-                continue;
-            }
-
-            var vm = VarDeclRe.Match(noSemi);
-            if (vm.Success)
-            {
-                string declType = vm.Groups[1].Value.Trim();
-                string vn = vm.Groups[2].Value.Trim();
-                string rhs = vm.Groups[3].Value.Trim();
-
-                if (IsCall(rhs, "state"))
-                {
-                    string init = ReplaceStaticJsx(Analyzer.ExtractCallArgs(rhs));
-                    if (init.Length == 0) init = "null";
-                    string emitType = (declType == "var" && init == "null") ? "object?" : declType;
-                    sb.Append($"        {emitType} {vn} = ({init});\n");
-                    continue;
-                }
-                if (IsCall(rhs, "context"))
-                {
-                    var args = Analyzer.SplitArgs(Analyzer.ExtractCallArgs(rhs));
-                    string k = args[0];
-                    string def = args.Count > 1 ? args[1] : "null";
-                    string targetType = declType == "var" ? "object?" : declType;
-                    sb.Append($"        {targetType} {vn} = _contextGet<{targetType}>({k}, {def});\n");
-                    continue;
-                }
-                if (IsCall(rhs, "live"))
-                {
-                    var args = Analyzer.SplitArgs(Analyzer.ExtractCallArgs(rhs));
-                    string? chCode = args.Count >= 2 ? args[0] : null;
-                    string initCode = args.Count >= 2 ? args[1] : args[0];
-                    var (rpcName, rpcArgs) = ExtractRpcCall(initCode);
-                    string rpcLit = rpcName is not null ? LynJson.Quote(rpcName) : "null";
-                    string argsList = !string.IsNullOrWhiteSpace(rpcArgs)
-                        ? $"new List<object?> {{ {rpcArgs} }}"
-                        : "new List<object?>()";
-
-                    if (chCode is not null)
-                    {
-                        sb.Append($"        {declType} {vn} = ({initCode});\n");
-                        if (interactive)
-                        {
-                            sb.Append($"        __lynLive[{LynJson.Quote(vn)}] = _liveSpec({chCode}, {rpcLit}, {argsList});\n");
-                        }
-                    }
-                    else
-                    {
-                        // Auto-track queried DB tables & row IDs during SSR evaluation!
-                        string trackedVar = $"__tracked_{vn}";
-                        string fallbackCh = rpcName is not null ? LynJson.Quote(rpcName) : LynJson.Quote(vn);
-                        string valType = declType == "var" ? "object?" : declType;
-                        sb.Append($"        {valType} {vn} = default!;\n");
-                        sb.Append($"        var {trackedVar} = LiveHub.CaptureTrackedChannels(() => {{ {vn} = ({initCode}); }});\n");
-                        if (interactive)
-                        {
-                            sb.Append($"        __lynLive[{LynJson.Quote(vn)}] = _liveSpecMany({trackedVar}, {fallbackCh}, {rpcLit}, {argsList});\n");
-                        }
-                    }
-                    continue;
-                }
-                if (IsCall(rhs, "call"))
-                {
-                    sb.Append($"        var {vn} = new LynCall();\n");
-                    continue;
-                }
-            }
-
-            string compiled = ReplaceStaticJsx(s);
-            if (!compiled.EndsWith(';') && !compiled.EndsWith('}')) compiled += ";";
-            Mark(sb, stmtLine, true);
-            sb.Append("        ").Append(compiled).Append('\n');
-        }
-
+        sb.Append('\n');
         Mark(sb, comp.Line, false);
         sb.Append("    }\n");
     }
 
-    internal static bool IsRequestType(string type) => type.Trim().TrimEnd('?') is "LynRequest" or "Lyn.Http.LynRequest";
-
-    private List<string> CollectUsedServerLocals(Analyzer.CompDef comp, BindingPlan plan)
+    /// <summary>Copies the body's text from..to; a line it starts is the .lyncs line it was.</summary>
+    private void CopyBody(StringBuilder sb, Analyzer.CompDef comp, int from, int to)
     {
-        if (comp.ServerLocals.Count == 0) return new List<string>();
-        var candidates = new HashSet<string>(comp.ServerLocals, StringComparer.Ordinal);
-        var found = new HashSet<string>(StringComparer.Ordinal);
-
-        void ScanCode(string? code)
-        {
-            if (string.IsNullOrEmpty(code)) return;
-            foreach (string c in candidates)
-            {
-                if (!found.Contains(c) && Regex.IsMatch(code, $@"\b{Regex.Escape(c)}\b"))
-                    found.Add(c);
-            }
-            foreach (Match m in JsxRefRe.Matches(code))
-            {
-                int idx = int.Parse(m.Groups[1].Value);
-                if (idx >= 0 && idx < _jsx.Count) ScanJsx(_jsx[idx]);
-            }
-        }
-
-        void ScanJsx(JsxNode node)
-        {
-            switch (node)
-            {
-                case JsxExpr ex: ScanCode(ex.Code); break;
-                case JsxElement el:
-                    foreach (var a in el.Attrs) if (a.Kind == "expr") ScanCode(a.Value);
-                    foreach (var ch in el.Children) ScanJsx(ch);
-                    break;
-                case JsxComponent cp:
-                    foreach (var a in cp.Attrs) if (a.Kind == "expr") ScanCode(a.Value);
-                    foreach (var ch in cp.Children) ScanJsx(ch);
-                    break;
-                case JsxFragment fr:
-                    foreach (var ch in fr.Children) ScanJsx(ch);
-                    break;
-            }
-        }
-
-        foreach (var ev in plan.Events) ScanCode(ev.Code);
-        foreach (var tx in plan.Texts) ScanCode(tx.Code);
-        foreach (var at in plan.Attrs) ScanCode(at.Code);
-        foreach (var bl in plan.Blocks) ScanCode(bl.Code);
-        foreach (var pb in comp.PageBindings) ScanCode(pb.ExprCode);
-        foreach (var dv in plan.DerivedVars.Values) ScanCode(dv);
-
-        return comp.ServerLocals.Where(found.Contains).ToList();
+        if (to <= from) return;
+        string text = comp.Body[from..to];
+        int nl = text.IndexOf('\n');
+        if (nl < 0) { sb.Append(ReplaceStaticJsx(text)); return; }
+        sb.Append(ReplaceStaticJsx(text[..(nl + 1)]));
+        int line = comp.BodyLine;
+        for (int i = 0; i <= from + nl; i++) if (comp.Body[i] == '\n') line++;
+        Mark(sb, line, true);
+        sb.Append(ReplaceStaticJsx(text[(nl + 1)..]));
     }
+
+    private void EmitStatements(StringBuilder sb, List<BodyStmt> stmts, int from, int to, BindingPlan plan, bool top)
+    {
+        foreach (var s in stmts)
+        {
+            CopyBody(sb, plan.Comp, from, s.From);
+            sb.Append(Place(s.Before));
+            EmitStatement(sb, s, plan, top);
+            sb.Append(Place(s.After));
+            from = s.To;
+        }
+        CopyBody(sb, plan.Comp, from, to);
+    }
+
+    private void EmitBranch(StringBuilder sb, BodyStmt.Branch b, BindingPlan plan)
+    {
+        if (b.Braced)
+        {
+            sb.Append('{').Append(Place(b.Start));
+            EmitStatements(sb, b.Stmts, b.From + 1, b.To - 1, plan, false);
+            sb.Append('}');
+            return;
+        }
+        sb.Append(b.Section ? "" : "{ ").Append(Place(b.Start));
+        EmitStatements(sb, b.Stmts, b.From, b.To, plan, false);
+        if (!b.Section) sb.Append(" }");
+    }
+
+    private void EmitStatement(StringBuilder sb, BodyStmt s, BindingPlan plan, bool top)
+    {
+        if (s.Kind == StmtKind.Return)
+        {
+            EmitReturn(sb, s, plan);
+            return;
+        }
+        if (s.Kind == StmtKind.Block && s.Bodies.Count == 0)
+        {
+            sb.Append('{');
+            EmitStatements(sb, s.Body, s.From + 1, s.To - 1, plan, false);
+            sb.Append('}');
+            return;
+        }
+        if (s.Kind is StmtKind.Block or StmtKind.If or StmtKind.Opaque)
+        {
+            int from = s.From;
+            foreach (var b in s.Branches())
+            {
+                CopyBody(sb, plan.Comp, from, b.From);
+                EmitBranch(sb, b, plan);
+                from = b.To;
+            }
+            CopyBody(sb, plan.Comp, from, s.To);
+            return;
+        }
+        if (top && s.Kind == StmtKind.Simple && EmitHook(sb, s, plan.Comp)) return;
+        CopyBody(sb, plan.Comp, s.From, s.To);
+    }
+
+    private void EmitReturn(StringBuilder sb, BodyStmt s, BindingPlan plan)
+    {
+        string name = plan.Comp.Name;
+        string expr = s.Text.Length == 0 ? "null" : s.Text;
+        if (s.Exit is not { Island: true } exit)
+        {
+            sb.Append($"return rawHtml(_renderChild({ReplaceStaticJsx(expr)}));");
+            return;
+        }
+        sb.Append("{ ");
+        EmitStatePopulators(sb, plan.Comp, exit.Hooks);
+        if (exit.Region is { } region)
+        {
+            // The browser renders this return itself when state chooses another one: it is a block of its own
+            sb.Append($"string __html = \"<div data-pe-id=\\\"\" + __lynId + \"\\\" data-pe-comp=\\\"{name}\\\" style=\\\"display:contents\\\"><!--pe:b:{region.Block}-->\" + _renderChild({ReplaceStaticJsx(expr)}) + \"<!--/pe:b:{region.Block}--></div>\"; ");
+        }
+        else
+        {
+            exit.Late = plan.Flow!.NewSlot();
+            exit.Binds = exit.Code with { Anchor = exit.Late };
+            sb.Append($"string __html = _renderChild({EmitRoot(expr, plan, exit)}); ");
+        }
+        exit.Caps = plan.Flow!.NewSlot();
+        sb.Append("if (__ctx != null) { var __pMap = new Dictionary<string, object?>(StringComparer.Ordinal); ");
+        sb.Append(Place(exit.Late)).Append(Place(exit.Caps));
+        sb.Append($"__html += __ctx.RegisterIsland(__lynId, {LynJson.Quote(name)}, __lynState, __pMap, __lynLive, __metaModules({LynJson.Quote(name)}), __metaCs({LynJson.Quote(name)})); }} ");
+        sb.Append("return rawHtml(__html); }");
+    }
+
+    /// <summary>What a return that the server chooses renders: each element it can be is the island's root.</summary>
+    private string EmitRoot(string code, BindingPlan plan, BodyFlow.Exit exit)
+    {
+        code = CSharpScan.StripParens(code);
+        if (CSharpScan.Ternary(code) is { } t) return $"({ReplaceStaticJsx(t[0])} ? {EmitRoot(t[1], plan, exit)} : {EmitRoot(t[2], plan, exit)})";
+        var m = JsxRefRe.Match(code);
+        if (m.Success && m.Length == code.Length && _jsx[int.Parse(m.Groups[1].Value)] is JsxElement el)
+            return EmitInteractiveJsx(el, plan, exit, true);
+        return $"rawHtml(string.Concat(\"<div data-pe-id=\\\"\", __lynId, \"\\\" data-pe-comp=\\\"{plan.Comp.Name}\\\">\", _renderChild({EmitInteractiveExpr(code, plan, exit)}), \"</div>\"))";
+    }
+
+    /// <summary>state(), context(), live() and call() declarations.</summary>
+    private bool EmitHook(StringBuilder sb, BodyStmt s, Analyzer.CompDef comp)
+    {
+        bool interactive = comp.IsInteractive;
+        var vm = VarDeclRe.Match(s.Text);
+        if (!vm.Success) return false;
+        string declType = vm.Groups[1].Value.Trim();
+        string vn = vm.Groups[2].Value.Trim();
+        string rhs = vm.Groups[3].Value.Trim();
+
+        if (IsCall(rhs, "state"))
+        {
+            string init = ReplaceStaticJsx(Analyzer.ExtractCallArgs(rhs));
+            if (init.Length == 0) init = "null";
+            string emitType = (declType == "var" && init == "null") ? "object?" : declType;
+            sb.Append($"{emitType} {vn} = ({init}); ");
+            return true;
+        }
+        if (IsCall(rhs, "context"))
+        {
+            var args = Analyzer.SplitArgs(Analyzer.ExtractCallArgs(rhs));
+            string k = args[0];
+            string def = args.Count > 1 ? args[1] : "null";
+            string targetType = declType == "var" ? "object?" : declType;
+            sb.Append($"{targetType} {vn} = _contextGet<{targetType}>({k}, {def}); ");
+            return true;
+        }
+        if (IsCall(rhs, "live"))
+        {
+            var args = Analyzer.SplitArgs(Analyzer.ExtractCallArgs(rhs));
+            string? chCode = args.Count >= 2 ? args[0] : null;
+            string initCode = args.Count >= 2 ? args[1] : args[0];
+            var (rpcName, rpcArgs) = ExtractRpcCall(initCode);
+            string rpcLit = rpcName is not null ? LynJson.Quote(rpcName) : "null";
+            string argsList = !string.IsNullOrWhiteSpace(rpcArgs)
+                ? $"new List<object?> {{ {rpcArgs} }}"
+                : "new List<object?>()";
+
+            if (chCode is not null)
+            {
+                sb.Append($"{declType} {vn} = ({initCode}); ");
+                if (interactive)
+                {
+                    sb.Append($"__lynLive[{LynJson.Quote(vn)}] = _liveSpec({chCode}, {rpcLit}, {argsList}); ");
+                }
+            }
+            else
+            {
+                // Auto-track queried DB tables & row IDs during SSR evaluation!
+                string trackedVar = $"__tracked_{vn}";
+                string fallbackCh = rpcName is not null ? LynJson.Quote(rpcName) : LynJson.Quote(vn);
+                string valType = declType == "var" ? "object?" : declType;
+                sb.Append($"{valType} {vn} = default!; ");
+                sb.Append($"var {trackedVar} = LiveHub.CaptureTrackedChannels(() => {{ {vn} = ({initCode}); }}); ");
+                if (interactive)
+                {
+                    sb.Append($"__lynLive[{LynJson.Quote(vn)}] = _liveSpecMany({trackedVar}, {fallbackCh}, {rpcLit}, {argsList}); ");
+                }
+            }
+            return true;
+        }
+        if (IsCall(rhs, "call"))
+        {
+            sb.Append($"var {vn} = new LynCall(); ");
+            return true;
+        }
+        return false;
+    }
+    internal static bool IsRequestType(string type) => type.Trim().TrimEnd('?') is "LynRequest" or "Lyn.Http.LynRequest";
 
     private static bool IsCall(string rhs, string fn)
     {
@@ -402,36 +463,20 @@ public sealed class CSharpEmitter
         return end == rhs.Length;
     }
 
-    private static void EmitStatePopulators(StringBuilder outSb, Analyzer.CompDef comp)
+    private static void EmitStatePopulators(StringBuilder outSb, Analyzer.CompDef comp, List<string> declared)
     {
-        foreach (var sv in comp.StateVars)
-            outSb.Append($"        __lynState[{LynJson.Quote(sv.Name)}] = {sv.Name};\n");
-        foreach (var cv in comp.ContextVars)
-            outSb.Append($"        __lynState[{LynJson.Quote(cv.Name)}] = {cv.Name};\n");
-        foreach (var lv in comp.LiveVars)
-            outSb.Append($"        __lynState[{LynJson.Quote(lv.Name)}] = {lv.Name};\n");
+        foreach (string name in comp.StateVars.Select(v => v.Name).Concat(comp.ContextVars.Select(v => v.Name)).Concat(comp.LiveVars.Select(v => v.Name)))
+            if (declared.Contains(name)) outSb.Append($"__lynState[{LynJson.Quote(name)}] = {name}; ");
         foreach (var cs in comp.CallSpecs)
-        {
-            string vn = cs.VarName;
-            outSb.Append($"        __lynState[{LynJson.Quote(vn + "_data")}] = {vn}.data;\n");
-            outSb.Append($"        __lynState[{LynJson.Quote(vn + "_status")}] = {vn}.status;\n");
-            outSb.Append($"        __lynState[{LynJson.Quote(vn + "_error")}] = {vn}.error;\n");
-            outSb.Append($"        __lynState[{LynJson.Quote(vn + "_loading")}] = {vn}.loading;\n");
-            outSb.Append($"        __lynState[{LynJson.Quote(vn + "_progress")}] = {vn}.progress;\n");
-            outSb.Append($"        __lynState[{LynJson.Quote(vn + "_errorData")}] = {vn}.errorData;\n");
-            outSb.Append($"        __lynState[{LynJson.Quote(vn + "_code")}] = {vn}.code;\n");
-        }
+            foreach (string slot in CallSlotNames)
+                if (declared.Contains(cs.VarName)) outSb.Append($"__lynState[{LynJson.Quote(cs.VarName + "_" + slot)}] = {cs.VarName}.{slot}; ");
     }
 
     private string ReplaceStaticJsx(string code) =>
         JsxRefRe.Replace(code, m => EmitStaticJsx(_jsx[int.Parse(m.Groups[1].Value)]));
 
-    private string ReplaceJsx(string code, BindingPlan plan, HashSet<string> reactive, bool interactive, bool isRoot) =>
-        JsxRefRe.Replace(code, m =>
-        {
-            var node = _jsx[int.Parse(m.Groups[1].Value)];
-            return interactive ? EmitInteractiveJsx(node, plan, reactive, isRoot) : EmitStaticJsx(node);
-        });
+    private string ReplaceJsx(string code, BindingPlan plan, BodyFlow.Exit exit) =>
+        JsxRefRe.Replace(code, m => EmitInteractiveJsx(_jsx[int.Parse(m.Groups[1].Value)], plan, exit, false));
 
     // Put before the code of each JSX node; Emit turns it into a line break that maps to the node's .lyncs line, so a
     // compile error or a stack frame inside JSX names its own line (not the line of `return (`)
@@ -440,8 +485,8 @@ public sealed class CSharpEmitter
 
     private string EmitStaticJsx(JsxNode node) => JsxLineMark(node) + EmitStaticJsxCore(node);
 
-    private string EmitInteractiveJsx(JsxNode node, BindingPlan plan, HashSet<string> reactive, bool isRoot) =>
-        JsxLineMark(node) + EmitInteractiveJsxCore(node, plan, reactive, isRoot);
+    private string EmitInteractiveJsx(JsxNode node, BindingPlan plan, BodyFlow.Exit exit, bool isRoot) =>
+        JsxLineMark(node) + EmitInteractiveJsxCore(node, plan, exit, isRoot);
 
     /// <summary>
     /// Turns the JSX line marks in the generated code into line breaks, each with a line mark of its own; the line
@@ -557,13 +602,13 @@ public sealed class CSharpEmitter
                 return permExpr is not null ? $"(isAllowed(str({permExpr})) ? {rendered} : rawHtml(\"\"))" : rendered;
             }
             case JsxComponent cp:
-                return EmitComponentCall(cp, null, null, false);
+                return EmitComponentCall(cp, null, null);
             default:
                 return "rawHtml(\"\")";
         }
     }
 
-    private string EmitInteractiveJsxCore(JsxNode node, BindingPlan plan, HashSet<string> reactive, bool isRoot)
+    private string EmitInteractiveJsxCore(JsxNode node, BindingPlan plan, BodyFlow.Exit exit, bool isRoot)
     {
         switch (node)
         {
@@ -572,32 +617,11 @@ public sealed class CSharpEmitter
             case JsxFragment fr:
             {
                 if (fr.Children.Count == 0) return "rawHtml(\"\")";
-                var parts = fr.Children.Select(c => $"_renderChild({EmitInteractiveJsx(c, plan, reactive, false)})");
+                var parts = fr.Children.Select(c => $"_renderChild({EmitInteractiveJsx(c, plan, exit, false)})");
                 return $"rawHtml(string.Concat({string.Join(", ", parts)}))";
             }
             case JsxExpr ex:
-            {
-                string code = ex.Code;
-                bool hasJsx = JsxRefRe.IsMatch(code);
-                bool isReact = ExprReactive(code, reactive);
-                if (hasJsx)
-                {
-                    if (isReact || ExprHasEvents(code))
-                    {
-                        int bid = ++plan.BlockSeq;
-                        plan.Blocks.Add(new BlockBind(bid, code));
-                        return $"rawHtml(string.Concat({LynJson.Quote($"<!--pe:b:{bid}-->")}, _renderChild({ReplaceStaticJsx(code)}), {LynJson.Quote($"<!--/pe:b:{bid}-->")}))";
-                    }
-                    return $"rawHtml(_renderChild({ReplaceJsx(code, plan, reactive, true, false)}))";
-                }
-                if (isReact)
-                {
-                    int tid = ++plan.TextSeq;
-                    plan.Texts.Add(new TextBind(tid, code));
-                    return $"rawHtml(string.Concat({LynJson.Quote($"<!--pe:t:{tid}-->")}, _renderChild({code}), {LynJson.Quote($"<!--/pe:t:{tid}-->")}))";
-                }
-                return $"rawHtml(_renderChild({code}))";
-            }
+                return EmitInteractiveExpr(ex.Code, plan, exit, ex.Line);
             case JsxElement el:
             {
                 string? permExpr = null;
@@ -608,9 +632,8 @@ public sealed class CSharpEmitter
                 }
 
                 var parts = new List<string> { LynJson.Quote("<" + el.Tag) };
-                if (isRoot && !plan.RootTagged)
+                if (isRoot)
                 {
-                    plan.RootTagged = true;
                     parts.Add($"\" data-pe-id=\\\"\" + __lynId + \"\\\" data-pe-comp=\\\"{plan.Comp.Name}\\\"\"");
                 }
 
@@ -620,20 +643,21 @@ public sealed class CSharpEmitter
                 {
                     if (a.Name == "permission") continue;
                     if (EventAttrRe.IsMatch(a.Name)) evAttrs.Add(a);
-                    else if (a.Kind == "expr" && ExprReactive(a.Value, reactive)) reactAttrs.Add(a);
+                    else if (a.Kind == "expr" && plan.Flow!.LevelOf(a.Value, exit.Code.Env) >= Level.Permission) reactAttrs.Add(a);
                 }
                 if (evAttrs.Count > 0 || reactAttrs.Count > 0)
                 {
                     int elId = ++plan.ElSeq;
-                    parts.Add(LynJson.Quote($" data-pe-e=\"{elId}\""));
+                    parts.Add(Seen($"e{elId}", $" data-pe-e=\"{elId}\""));
+                    var code = exit.Binds! with { Line = el.Line };
                     foreach (var ea in evAttrs)
                     {
                         string evName = ea.Name[2..].ToLowerInvariant();
-                        plan.Events.Add(new EventBind(elId, evName, ea.Value));
+                        plan.Events.Add(new EventBind(elId, evName, code with { Text = ea.Kind == "expr" ? ea.Value : "" }, exit));
                     }
                     foreach (var ra in reactAttrs)
                     {
-                        plan.Attrs.Add(new AttrBind(elId, ra.Name, ra.Value));
+                        plan.Attrs.Add(new AttrBind(elId, ra.Name, code with { Text = ra.Value }, exit));
                     }
                 }
 
@@ -662,20 +686,20 @@ public sealed class CSharpEmitter
                     if (htmlAttr is not null)
                         parts.Add($"str({htmlAttr})");
                     else
-                        foreach (var c in el.Children) parts.Add($"_renderChild({EmitInteractiveJsx(c, plan, reactive, false)})");
+                        foreach (var c in el.Children) parts.Add($"_renderChild({EmitInteractiveJsx(c, plan, exit, false)})");
                     parts.Add(LynJson.Quote($"</{el.Tag}>"));
                 }
                 string rendered = $"rawHtml(string.Concat({string.Join(", ", parts)}))";
                 return permExpr is not null ? $"(isAllowed(str({permExpr})) ? {rendered} : rawHtml(\"\"))" : rendered;
             }
             case JsxComponent cp:
-                return EmitComponentCall(cp, plan, reactive, true);
+                return EmitComponentCall(cp, plan, exit);
             default:
                 return "rawHtml(\"\")";
         }
     }
 
-    private string EmitComponentCall(JsxComponent cp, BindingPlan? plan, HashSet<string>? reactive, bool interactive)
+    private string EmitComponentCall(JsxComponent cp, BindingPlan? plan, BodyFlow.Exit? exit)
     {
         string? permExpr = null;
         var kv = new List<string>();
@@ -695,51 +719,39 @@ public sealed class CSharpEmitter
         if (cp.Children.Count > 0)
         {
             var kids = cp.Children.Select(c =>
-                $"_renderChild({(interactive && plan is not null && reactive is not null ? EmitInteractiveJsx(c, plan, reactive, false) : EmitStaticJsx(c))})");
+                $"_renderChild({(plan is not null && exit is not null ? EmitInteractiveJsx(c, plan, exit, false) : EmitStaticJsx(c))})");
             kv.Add($"\"children\", rawHtml(string.Concat({string.Join(", ", kids)}))");
         }
         string rendered = $"renderComponent({LynJson.Quote(cp.Name)}, _dict({string.Join(", ", kv)}))";
         return permExpr is not null ? $"(isAllowed(str({permExpr})) ? {rendered} : rawHtml(\"\"))" : rendered;
     }
 
-    private bool ExprReactive(string code, HashSet<string> reactive)
+    /// <summary>{code} in a return that the server chooses: static, or marked as a text or block the browser updates.</summary>
+    private string EmitInteractiveExpr(string code, BindingPlan plan, BodyFlow.Exit exit, int line = 0)
     {
-        if (code.Contains("Page.path", StringComparison.Ordinal)
-            || code.Contains("Page.Path", StringComparison.Ordinal)
-            || code.Contains("isAllowed(", StringComparison.Ordinal)
-            || code.Contains("is_allowed(", StringComparison.Ordinal)
-            || code.Contains("Permissions.Allowed(", StringComparison.Ordinal))
-            return true;
-        if (Analyzer.ReadsAny(code, reactive)) return true;
-        foreach (Match m in JsxRefRe.Matches(code))
-            if (JsxReactive(_jsx[int.Parse(m.Groups[1].Value)], reactive)) return true;
-        return false;
+        var flow = plan.Flow!;
+        var env = exit.Code.Env;
+        var level = flow.LevelOf(code, env);
+        var bind = exit.Binds! with { Text = code, Line = line > 0 ? line : exit.Code.Line };
+        if (!BodyFlow.IsMarkup(code, env))
+        {
+            if (level < Level.Permission) return $"rawHtml(_renderChild({code}))";
+            int tid = ++plan.TextSeq;
+            plan.Texts.Add(new TextBind(tid, bind, exit));
+            return $"rawHtml(string.Concat({Seen($"t{tid}", $"<!--pe:t:{tid}-->")}, _renderChild({code}), {LynJson.Quote($"<!--/pe:t:{tid}-->")}))";
+        }
+        bool events = flow.HasEvents(code, env);
+        if (level < Level.Permission && (!events || !flow.HasEventsElsewhere(code, env)))
+            return $"rawHtml(_renderChild({ReplaceJsx(code, plan, exit)}))"; // its elements are there to stay: each keeps its handlers
+        if (level == Level.Permission && !events && flow.HasComponent(code, env))
+            return $"rawHtml(_renderChild({ReplaceStaticJsx(code)}))"; // the server's decision, and only it renders components
+        int bid = ++plan.BlockSeq;
+        plan.Blocks.Add(new BlockBind(bid, bind, exit));
+        return $"rawHtml(string.Concat({Seen($"b{bid}", $"<!--pe:b:{bid}-->")}, _renderChild({ReplaceStaticJsx(code)}), {LynJson.Quote($"<!--/pe:b:{bid}-->")}))";
     }
 
-    private bool JsxReactive(JsxNode node, HashSet<string> reactive) => node switch
-    {
-        JsxElement el => el.Attrs.Any(a => a.Kind == "expr" && ExprReactive(a.Value, reactive)) || el.Children.Any(c => JsxReactive(c, reactive)),
-        JsxComponent cp => cp.Attrs.Any(a => a.Kind == "expr" && ExprReactive(a.Value, reactive)) || cp.Children.Any(c => JsxReactive(c, reactive)),
-        JsxFragment fr => fr.Children.Any(c => JsxReactive(c, reactive)),
-        JsxExpr ex => ExprReactive(ex.Code, reactive),
-        _ => false
-    };
-
-    private bool ExprHasEvents(string code)
-    {
-        foreach (Match m in JsxRefRe.Matches(code))
-            if (JsxHasEvents(_jsx[int.Parse(m.Groups[1].Value)])) return true;
-        return false;
-    }
-
-    private bool JsxHasEvents(JsxNode node) => node switch
-    {
-        JsxElement el => el.Attrs.Any(a => EventAttrRe.IsMatch(a.Name)) || el.Children.Any(JsxHasEvents),
-        JsxComponent cp => cp.Attrs.Any(a => EventAttrRe.IsMatch(a.Name)) || cp.Children.Any(JsxHasEvents),
-        JsxFragment fr => fr.Children.Any(JsxHasEvents),
-        JsxExpr ex => ExprHasEvents(ex.Code),
-        _ => false
-    };
+    /// <summary>html, which marks something the browser updates: what that reads is only sent when the server rendered it.</summary>
+    private static string Seen(string mark, string html) => $"_seen(__lynSeen, {LynJson.Quote(mark)}, {LynJson.Quote(html)})";
 
     private static (string? FnName, string? Args) ExtractRpcCall(string? code)
     {

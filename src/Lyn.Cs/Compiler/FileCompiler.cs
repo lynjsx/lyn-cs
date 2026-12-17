@@ -52,11 +52,12 @@ public static class FileCompiler
         var js = new JsEmitter(analysis, emitted.Plans, projectServerFns).Emit();
 
         string metaBlock = EmitMetaMethods(js.Meta);
-        string csCode = emitted.CSharpCode.Replace("    // __LYN_META_SLOT__", metaBlock, StringComparison.Ordinal);
+        var (completed, marks) = emitted.Complete();
+        string csCode = completed.Replace("    // __LYN_META_SLOT__", metaBlock, StringComparison.Ordinal);
 
         var cf = new CompiledFile(
             file, cls, "Lyn.Compiled." + cls, hash, csCode, js.Components, js.Meta, analysis);
-        cf.LineMap = BuildLineMap(emitted.LineMarks, csCode);
+        cf.LineMap = BuildLineMap(marks, csCode);
         return cf;
     }
 

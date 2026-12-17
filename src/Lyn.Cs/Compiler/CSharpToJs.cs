@@ -10,11 +10,15 @@ namespace Lyn.Compiler;
 /// and inline JSX vnodes into minimal ES2020 JavaScript backed by tree-shaken __pe.cs.* helpers.
 /// Code it can't translate is a compile error (UnsupportedCodeException), never JavaScript that fails in the browser.
 /// </summary>
-public sealed class CSharpToJs
+public sealed partial class CSharpToJs
 {
     public sealed class UnsupportedCodeException : Exception
     {
         public string Needle { get; }
+        /// <summary>The line of the statement or JSX the code is in, when known: Needle is looked for from there.</summary>
+        public int Line { get; set; }
+        /// <summary>Line is the place to report.</summary>
+        public bool AtLine { get; init; }
         public UnsupportedCodeException(string message, string needle) : base(message) => Needle = needle;
     }
 
@@ -210,6 +214,10 @@ public sealed class CSharpToJs
     {
         if (name.StartsWith('@')) name = name[1..];
         _locals.Add(name);
+        _inits = _inits.Remove(name);
+        _types.Remove(name);
+        _fixed.Remove(name);
+        _deferred.Remove(name);
         if (RenamedNames.Contains(name) || name.StartsWith("__", StringComparison.Ordinal) || name.StartsWith("_l_", StringComparison.Ordinal))
         {
             string js = $"_l_{name.TrimStart('_')}{++_renameSeq}";
@@ -244,8 +252,10 @@ public sealed class CSharpToJs
         bool prevAsync = _needsAsync;
         bool prevInHandler = _inHandler;
         int prevLambdaDepth = _lambdaDepth;
+        bool prevOwn = _handlerText;
         _needsAsync = false;
         _inHandler = true;
+        _handlerText = true;
         _lambdaDepth = 0;
 
         string paramName = defaultParam;
@@ -294,6 +304,7 @@ public sealed class CSharpToJs
         {
             RestoreScope(saved);
             _inHandler = prevInHandler;
+            _handlerText = prevOwn;
             _lambdaDepth = prevLambdaDepth;
         }
 
@@ -307,13 +318,22 @@ public sealed class CSharpToJs
 
     private string Block(string raw, bool returnLast)
     {
-        var stmts = Analyzer.SplitTopStatements(raw);
-        if (stmts.Count == 0) return "";
+        return Statements(Analyzer.SplitTopStatements(raw), 0, returnLast);
+    }
+
+    private string Statements(List<string> stmts, int from, bool returnLast)
+    {
         var outSb = new StringBuilder();
-        for (int i = 0; i < stmts.Count; i++)
+        for (int i = from; i < stmts.Count; i++)
         {
             string st = stmts[i].Trim();
             if (outSb.Length > 0) outSb.Append(' ');
+            if (Follows && Followed(stmts, i, returnLast, out bool rest) is string js)
+            {
+                outSb.Append(js);
+                if (rest) break;
+                continue;
+            }
             // do { ... } while (cond); comes as two statements
             if (LeadingWord(st) == "do")
             {
@@ -339,7 +359,7 @@ public sealed class CSharpToJs
         string b = raw.Trim();
         if (b.StartsWith('{') && Analyzer.FindMatchingBrace(b, 0) == b.Length - 1)
             return "{ " + Scoped(() => Block(b[1..^1], asReturn)) + " }";
-        return "{ " + Scoped(() => Stmt(b, asReturn)) + " }";
+        return "{ " + Scoped(() => Statements(new List<string> { b }, 0, asReturn)) + " }";
     }
 
     private static string LeadingWord(string s)
@@ -425,6 +445,7 @@ public sealed class CSharpToJs
     {
         var outSb = new StringBuilder();
         int pos = 0, len = st.Length;
+        var chain = Follows ? new Chain(this) : null;
         while (true)
         {
             pos = Analyzer.SkipWsAndComments(st, pos);
@@ -433,7 +454,8 @@ public sealed class CSharpToJs
             if (pOpen >= len || st[pOpen] != '(') throw Unsupported("This `if`", "if");
             string cond = Analyzer.ReadParens(st, pOpen, out int pEnd);
             var (body, next) = ReadBody(st, pEnd);
-            outSb.Append($"if ({Truthy(cond)}) {Body(body, asReturn)}");
+            outSb.Append(chain is null ? $"if ({Truthy(cond)}) {Body(body, asReturn)}"
+                : $"if ({chain.Test(cond)}) {chain.Branch(cond, body, () => Body(body, asReturn))}");
             pos = Analyzer.SkipWsAndComments(st, next);
             if (pos >= len || LeadingWord(st[pos..]) != "else") break;
             int afterElse = Analyzer.SkipWsAndComments(st, pos + 4);
@@ -444,11 +466,12 @@ public sealed class CSharpToJs
                 continue;
             }
             var (elseBody, elseEnd) = ReadBody(st, afterElse);
-            outSb.Append($" else {Body(elseBody, asReturn)}");
+            outSb.Append($" else {(chain is null ? Body(elseBody, asReturn) : chain.Branch(null, elseBody, () => Body(elseBody, asReturn)))}");
             pos = Analyzer.SkipWsAndComments(st, elseEnd);
             break;
         }
         if (pos < len && st[pos..].Trim().TrimEnd(';').Length > 0) throw Unsupported("This `if`", "if");
+        chain?.End();
         return outSb.ToString();
     }
 
@@ -549,15 +572,7 @@ public sealed class CSharpToJs
         if (bClose < 0) throw Unsupported("This `switch`", "switch");
         string body = st[(bOpen + 1)..bClose];
 
-        var sb = new StringBuilder($"switch ({Expr(subject)}) {{");
-        var stmts = new List<string>();
-        void Flush()
-        {
-            if (stmts.Count == 0) return;
-            string joined = string.Join("\n", stmts);
-            sb.Append(" { ").Append(Scoped(() => Block(joined, false))).Append(" }");
-            stmts.Clear();
-        }
+        var sections = new List<(List<string> Labels, List<string> Stmts)>();
         int pos = 0;
         while (true)
         {
@@ -570,21 +585,36 @@ public sealed class CSharpToJs
                 if (colon < 0) throw Unsupported("This `switch`", "switch");
                 string label = body[(pos + word.Length)..colon].Trim();
                 if (word == "default" && label.Length > 0) throw Unsupported("This `switch`", "switch");
-                Flush();
-                if (word == "default") sb.Append(" default:");
-                else
-                {
-                    if (!IsConstantLabel(label)) throw Unsupported($"The pattern `case {label}:`", "case " + label);
-                    sb.Append($" case {Expr(label)}:");
-                }
+                if (word == "case" && !IsConstantLabel(label)) throw Unsupported($"The pattern `case {label}:`", "case " + label);
+                if (sections.Count == 0 || sections[^1].Stmts.Count > 0) sections.Add((new(), new()));
+                sections[^1].Labels.Add(label);
                 pos = colon + 1;
                 continue;
             }
+            if (sections.Count == 0) throw Unsupported("This `switch`", "switch");
             string one = Analyzer.ReadStatement(body, pos, out int end);
-            stmts.Add(one);
+            sections[^1].Stmts.Add(one);
             pos = end > pos ? end : pos + 1;
         }
-        Flush();
+
+        var sb = new StringBuilder($"switch ({Expr(subject)}) {{");
+        var chain = Follows ? new Chain(this) : null;
+        string Is(IEnumerable<string> labels) => string.Join(" || ", labels.Where(l => l.Length > 0).Select(l => $"({subject}) == ({l})"));
+        foreach (var (labels, stmts) in sections)
+        {
+            foreach (string label in labels) sb.Append(label.Length == 0 ? " default:" : $" case {Expr(label)}:");
+            if (stmts.Count == 0) continue;
+            string joined = string.Join("\n", stmts);
+            string Section() => Scoped(() => Block(joined, false));
+            string any = Is(sections.SelectMany(x => x.Labels));
+            sb.Append(" { ").Append(chain is null ? Section()
+                : chain.Section(!labels.Contains("") ? Is(labels) : any.Length == 0 ? "true" : $"!({any}) || {(Is(labels) is { Length: > 0 } own ? own : "false")}", joined, Section)).Append(" }");
+        }
+        if (chain is not null)
+        {
+            if (!sections.Any(x => x.Labels.Contains(""))) chain.None(Is(sections.SelectMany(x => x.Labels)));
+            chain.End(st, sections.All(x => x.Stmts.Count == 0 || !CSharpScan.Tokens(string.Join("\n", x.Stmts.SkipLast(1))).Any(t => t.IsWord("break")) && LeadingWord(x.Stmts[^1]) is "break" or "return" or "throw"));
+        }
         sb.Append(" }");
         return sb.ToString();
     }
@@ -788,14 +818,17 @@ public sealed class CSharpToJs
     }
 
     /// <summary>`Type a = 1, b`, `var x = ...`, `const int N = 3`: the declared names and their values.</summary>
-    private static bool TryParseDecl(string st, out List<(string Name, string? Init)> decls)
+    private static bool TryParseDecl(string st, out List<(string Name, string? Init)> decls) => TryParseDecl(st, out decls, out _);
+
+    internal static bool TryParseDecl(string st, out List<(string Name, string? Init)> decls, out string type)
     {
+        type = "";
         decls = new List<(string, string?)>();
         int i = 0;
         if (st.StartsWith("const ", StringComparison.Ordinal)) i = Analyzer.SkipWsAndComments(st, 6);
         int typeStart = i;
         if (!TryReadType(st, ref i)) return false;
-        string type = st[typeStart..i];
+        type = st[typeStart..i];
         if (NotTypeWords.Contains(type)) return false;
         if (i >= st.Length) return false;
         if (!char.IsWhiteSpace(st[i]) && !(st[i - 1] is '>' or ']' or '?')) return false;
@@ -879,6 +912,7 @@ public sealed class CSharpToJs
             string lhs = code[..opStart].Trim();
             if (AssignTargetRe.IsMatch(lhs))
             {
+                CheckAssignable(lhs, true);
                 string op = code.Substring(opStart, asg - opStart + 1);
                 if (op == "=" && lhs.EndsWith(']'))
                 {
@@ -893,6 +927,8 @@ public sealed class CSharpToJs
                     _usedCs.Add("put");
                     return $"__pe.cs.put({TranspileTokens(lhs[..open])}, {Expr(lhs[(open + 1)..^1])}, {Expr(code[(asg + 1)..])})";
                 }
+                if (op is "&=" or "|=" or "^=" && IdentRe.IsMatch(lhs) && (IsBool(lhs) || IsBool(code[(asg + 1)..])))
+                    return $"{TranspileTokens(lhs)} = !!({TranspileTokens(lhs)} {op[..1]} ({Expr(code[(asg + 1)..])}))";
                 return $"{TranspileTokens(lhs)} {op} {Expr(code[(asg + 1)..])}";
             }
             if (lhs.StartsWith('(')) throw Unsupported("This assignment", lhs.Length > 30 ? lhs[..30] : lhs);
@@ -901,6 +937,12 @@ public sealed class CSharpToJs
         int arrow = FindLambdaArrow(code);
         if (arrow >= 0) return EmitLambdaExpr(code, arrow);
 
+        if (_flow is not null)
+        {
+            CheckAssignable(code);
+            if (!_handlerText && FlowExpr(code) is string js) return js;
+        }
+
         var tern = SplitTernary(code);
         if (tern is not null)
         {
@@ -908,7 +950,8 @@ public sealed class CSharpToJs
             return $"(__pe.cs.truthy({Expr(tern[0])}) ? ({Expr(tern[1])}) : ({Expr(tern[2])}))";
         }
 
-        return TranspileTokens(code);
+        // In JavaScript, true | false is 1
+        return CSharpScan.BitOperands(code) is { } bits && bits.Any(IsBool) ? $"!!({TranspileTokens(code)})" : TranspileTokens(code);
     }
 
     private string EmitLambdaExpr(string code, int arrow)
@@ -930,7 +973,10 @@ public sealed class CSharpToJs
         _lambdaDepth++;
         try
         {
+            Forget(rhs);
             var jsParams = parameters.Select(p => p == "_" ? "_" : DeclareLocal(p)).ToList();
+            var changed = CSharpScan.Changes(rhs).Select(c => c.Name).ToHashSet(StringComparer.Ordinal);
+            foreach (string p in parameters) if (p != "_" && !changed.Contains(p)) _fixed.Add(p);
             string bodyJs = rhs.StartsWith('{') && Analyzer.FindMatchingBrace(rhs, 0) == rhs.Length - 1
                 ? $"{{ {Block(rhs[1..^1], true)} }}"
                 : $"({Expr(rhs)})";
@@ -940,6 +986,7 @@ public sealed class CSharpToJs
         {
             _lambdaDepth--;
             RestoreScope(saved);
+            Forget(rhs);
         }
     }
 
@@ -1644,6 +1691,8 @@ public sealed class CSharpToJs
             }
             if (_serverFns.Contains(word))
             {
+                if (_late is not null)
+                    throw new UnsupportedCodeException($"{word}() would run again for it, as a request of its own.", word + "(");
                 _usedModules.Add("server");
                 if (_inHandler)
                 {
@@ -1958,7 +2007,9 @@ public sealed class CSharpToJs
     private string ResolveVar(string word)
     {
         if (word is "true" or "false" or "null") return word;
+        if (_locals.Contains(word) && _deferred.TryGetValue(word, out var reads)) reads.Add(GuardNow());
         if (_locals.Contains(word)) return _localRename.TryGetValue(word, out var rn) ? rn : word;
+        if (_env is not null && _env.TryGetValue(word, out var val) && Read(val) is string read) return read;
         if (_stateVars.Contains(word)) return "s." + word;
         if (_derivedVars.TryGetValue(word, out string? derivedExpr) && !_derivedActive.Contains(word))
         {
@@ -1987,6 +2038,16 @@ public sealed class CSharpToJs
 
     public string EmitJsxVnode(JsxNode node)
     {
+        try { return JsxVnode(node); }
+        catch (UnsupportedCodeException u) when (u.Line == 0)
+        {
+            u.Line = node.Line;
+            throw;
+        }
+    }
+
+    private string JsxVnode(JsxNode node)
+    {
         _usedModules.Add("blocks");
         switch (node)
         {
@@ -1995,74 +2056,67 @@ public sealed class CSharpToJs
             case JsxExpr ex:
                 return Expr(ex.Code);
             case JsxFragment fr:
-                return $"__pe.frag({string.Join(", ", fr.Children.Select(EmitJsxVnode))})";
+                return $"__pe.frag({Children(fr.Children)})";
             case JsxElement el:
             {
-                string? permJs = null;
-                var pairs = new List<string>();
-                foreach (var a in el.Attrs)
-                {
-                    if (a.Name == "permission")
-                    {
-                        permJs = a.Kind == "string" ? LynJson.Quote(a.Value) : Expr(a.Value);
-                        continue;
-                    }
-                    string k = LynJson.Quote(a.Name);
-                    string v;
-                    if (EventAttrRe.IsMatch(a.Name))
-                    {
-                        v = a.Kind == "expr" ? EmitHandler(a.Value, a.Name == "onMount" ? "el" : "e").Code : "null";
-                    }
-                    else if (a.Kind == "string") v = LynJson.Quote(a.Value);
-                    else if (a.Kind == "bool") v = "true";
-                    else v = Expr(a.Value);
-                    pairs.Add($"{k}: {v}");
-                }
-                string attrsJs = pairs.Count == 0 ? "null" : $"{{ {string.Join(", ", pairs)} }}";
-                var args = new List<string> { LynJson.Quote(el.Tag), attrsJs };
-                args.AddRange(el.Children.Select(EmitJsxVnode));
-                string vnode = $"__pe.h({string.Join(", ", args)})";
-                if (permJs is not null)
-                {
-                    _usedCs.Add("is_allowed");
-                    return $"(__pe.cs.is_allowed({permJs}) ? {vnode} : null)";
-                }
-                return vnode;
+                if (el.Tag.ToLowerInvariant() is "html" or "head" or "body")
+                    throw new UnsupportedCodeException($"The browser can't render <{el.Tag}> again, and here it would: what is returned depends on state. Return one <{el.Tag}>, and put what changes inside it", "<" + el.Tag) { Line = el.Line, AtLine = true };
+                var perm = el.Attrs.LastOrDefault(a => a.Name == "permission");
+                if (perm is null) return Element(el);
+                string key = perm.Kind == "string" ? LynJson.Quote(perm.Value) : perm.Value;
+                string permJs = Expr(key);
+                _usedCs.Add("is_allowed");
+                // The server leaves the element out without the permission, and then what it reads too
+                return $"(__pe.cs.is_allowed({permJs}) ? {Guarded(() => Truth($"isAllowed(str({key}))"), () => Element(el))} : null)";
             }
             case JsxComponent cp:
-            {
-                _usedModules.Add("components");
-                string? permJs = null;
-                var pairs = new List<string>();
-                foreach (var a in cp.Attrs)
-                {
-                    if (a.Name == "permission")
-                    {
-                        permJs = a.Kind == "string" ? LynJson.Quote(a.Value) : Expr(a.Value);
-                        continue;
-                    }
-                    string k = LynJson.Quote(a.Name);
-                    string v = a.Kind == "string" ? LynJson.Quote(a.Value)
-                        : a.Kind == "bool" ? "true"
-                        : EventAttrRe.IsMatch(a.Name) ? EmitHandler(a.Value, "e").Code
-                        : Expr(a.Value);
-                    pairs.Add($"{k}: {v}");
-                }
-                if (cp.Children.Count > 0)
-                {
-                    pairs.Add($"\"children\": __pe.frag({string.Join(", ", cp.Children.Select(EmitJsxVnode))})");
-                }
-                string vnode = $"__pe.comp({LynJson.Quote(cp.Name)}, {{ {string.Join(", ", pairs)} }})";
-                if (permJs is not null)
-                {
-                    _usedCs.Add("is_allowed");
-                    return $"(__pe.cs.is_allowed({permJs}) ? {vnode} : null)";
-                }
-                return vnode;
-            }
+                throw new UnsupportedCodeException(
+                    $"<{cp.Name}> is in markup the browser renders again (it depends on state, or is in a list with event handlers), and components render on the server only. Write its markup here, or keep <{cp.Name}> in markup that stays and hide it with an attribute: <div hidden={{...}}><{cp.Name} /></div>",
+                    "<" + cp.Name) { Line = cp.Line, AtLine = true };
             default:
                 return "null";
         }
+    }
+
+    private string Element(JsxElement el)
+    {
+        var pairs = new List<string>();
+        foreach (var a in el.Attrs)
+        {
+            if (a.Name == "permission") continue;
+            string v;
+            if (EventAttrRe.IsMatch(a.Name)) v = a.Kind == "expr" ? EmitHandler(a.Value, a.Name == "onMount" ? "el" : "e").Code : "null";
+            else if (a.Kind == "string") v = LynJson.Quote(a.Value);
+            else if (a.Kind == "bool") v = "true";
+            else v = Expr(a.Value);
+            pairs.Add($"{LynJson.Quote(a.Name)}: {v}");
+        }
+        string attrsJs = pairs.Count == 0 ? "null" : $"{{ {string.Join(", ", pairs)} }}";
+        string children = Children(el.Children);
+        return $"__pe.h({LynJson.Quote(el.Tag)}, {attrsJs}{(children.Length > 0 ? ", " + children : "")})";
+    }
+
+    /// <summary>
+    /// Text next to text ({first} {last}) is one text node in the server's page: it has to be one in the browser's
+    /// markup too, or the block would add to it the pieces it doesn't find when it takes the server's nodes over.
+    /// </summary>
+    private const string Kids = "const __kids = (...all) => { const out = []; let text = null; "
+        + "const flush = () => { if (text !== null) out.push(text); text = null; }; "
+        + "const add = (v) => { if (v === null || v === undefined || typeof v === \"boolean\") return; "
+        + "if (Array.isArray(v)) v.forEach(add); "
+        + "else if (typeof v === \"object\" && v.tag !== null) { flush(); out.push(v); } "
+        + "else text = (text ?? \"\") + (typeof v === \"object\" ? v.text : __pe.php.strval(v)); }; "
+        + "all.forEach(add); flush(); return out; };";
+
+    private string Children(List<JsxNode> children)
+    {
+        string js = string.Join(", ", children.Select(EmitJsxVnode));
+        static bool MayBeText(JsxNode n) => n is JsxText or JsxExpr or JsxFragment;
+        bool run = false;
+        for (int k = 1; k < children.Count; k++) run = run || (MayBeText(children[k - 1]) && MayBeText(children[k]));
+        if (!run) return js;
+        if (!Shared.Contains(Kids)) Shared.Insert(0, Kids);
+        return $"__kids({js})";
     }
 
     private static readonly Regex NumEntRe = new(@"&#(\d+);", RegexOptions.Compiled);
@@ -2108,7 +2162,7 @@ public sealed class CSharpToJs
         return -1;
     }
 
-    private static int FindLambdaArrow(string code)
+    internal static int FindLambdaArrow(string code)
     {
         int pd = 0, bd = 0, sd = 0;
         for (int i = 0; i + 1 < code.Length; i++)

@@ -66,7 +66,7 @@ public static class HardeningRound2Tests
     private static void SetIfPresent(object target, string property, object value) =>
         target.GetType().GetProperty(property)?.SetValue(target, value);
 
-    private static string NewApp(string source = "public LynNode Home() => <p>hi</p>;\n", string? apiSource = null)
+    internal static string NewApp(string source = "public LynNode Home() => <p>hi</p>;\n", string? apiSource = null)
     {
         string dir = MakeTempDir("lyncs_h2_");
         Directory.CreateDirectory(Path.Combine(dir, "ui", "pages"));
@@ -803,7 +803,7 @@ public static class HardeningRound2Tests
         """;
 
     /// <summary>Runs a scenario in Node with runtime/dist, in the fake browser of test/js, on the given pages.</summary>
-    private static void InBrowser(Dictionary<string, object?> pages, string scenario, string before = "")
+    internal static void InBrowser(Dictionary<string, object?> pages, string scenario, string before = "")
     {
         string root = RepoRoot() ?? throw new InvalidOperationException("repository not found");
         string dir = MakeTempDir("lyncs_rt_");
@@ -839,14 +839,14 @@ public static class HardeningRound2Tests
         AssertEqual("ok", run.Stdout.Trim(), run.Stdout + run.Stderr);
     }
 
-    private static Dictionary<string, object?> PageOf(LynApp app, string path, string query = "")
+    internal static Dictionary<string, object?> PageOf(LynApp app, string path, string query = "")
     {
         var res = app.Handle(new LynRequest("GET", path, query));
         AssertEqual(200, res.Status, res.Body());
         return Map("status", 200, "headers", res.Headers.ToDictionary(h => h.Key, h => (object?)h.Value), "body", res.Body());
     }
 
-    private static bool HasNode()
+    internal static bool HasNode()
     {
         try { return ChildProcess.Run(new ProcessStartInfo("node", "--version"), null, TimeSpan.FromSeconds(10)).ExitCode == 0; }
         catch (InvalidOperationException) { Console.WriteLine("    (node not installed: skipped)"); return false; }
@@ -923,13 +923,15 @@ public static class HardeningRound2Tests
 
         Test("H-48 an HTML comment in a prop leaves the component's state readable", () =>
         {
-            string body = PageOf(LynApp.FromDir(NewApp(RuntimeCounter)), "/", "note=" + Uri.EscapeDataString("<!-- x --></script><b>"))["body"]!.ToString()!;
+            // (a prop goes to the browser when its code reads it)
+            string counter = RuntimeCounter.Replace("class=\"inc\"", "class=\"inc\" title={n > 9 ? note : \"\"}");
+            string body = PageOf(LynApp.FromDir(NewApp(counter)), "/", "note=" + Uri.EscapeDataString("<!-- x --></script><b>"))["body"]!.ToString()!;
             string json = Regex.Match(body, "<script type=\"application/json\" data-pe-state=\"[^\"]*\">(.*?)</script>").Groups[1].Value;
             AssertNotContains("<", json);
             var state = (Dictionary<string, object?>)LynJson.Parse(json)!;
             AssertEqual("<!-- x --></script><b>", ((Dictionary<string, object?>)state["props"]!)["note"]);
             if (!HasNode()) return;
-            InBrowser(Map("/", PageOf(LynApp.FromDir(NewApp(RuntimeCounter)), "/", "note=" + Uri.EscapeDataString("<!-- x -->"))), """
+            InBrowser(Map("/", PageOf(LynApp.FromDir(NewApp(counter)), "/", "note=" + Uri.EscapeDataString("<!-- x -->"))), """
                 $('.inc').dispatchEvent({ type: 'click' });
                 await settle();
                 assert.strictEqual($('.inc').textContent, '1', 'the component hydrated');
