@@ -1,0 +1,70 @@
+// Heavy SSR: deep nesting, recursion, conditional chains, 3-deep loops, edge values.
+
+public LynNode RenderPage(int depth = 60, int fan = 32, string mode = "all") {
+    Page.title("Heavy render");
+    var tree = App.Data.Tree(depth, fan);
+    var empty = new List<Dict>();
+    long big = 9007199254740993L;
+    double tenth = 0.1 + 0.2;
+    double negZero = -0.0;
+    string? nothing = null;
+    int zero = 0;
+    var matrix = new List<object?>();
+    for (int a = 0; a < 4; a++) {
+        var plane = new List<object?>();
+        for (int b = 0; b < 4; b++) {
+            var row = new List<object?>();
+            for (int c = 0; c < 6; c++) row.Add(a * 100 + b * 10 + c);
+            plane.Add(row);
+        }
+        matrix.Add(plane);
+    }
+    var scores = new List<double> { 450, 350, 250, 150, 50, -50, -150, -250, -350, -450, 0, -0.0 };
+
+    return (
+        <article>
+            <h1>Heavy render ({mode})</h1>
+            <N9 label="deep"><span id="deepest">level-9 content &amp; {"<escaped>"}</span></N9>
+
+            <section id="edge">
+                <p id="big">big={big}</p>
+                <p id="tenth">tenth={tenth}</p>
+                <p id="negzero">negZero={negZero}</p>
+                <p id="nothing">nothing=[{nothing}]</p>
+                <p id="zero">zero={zero} truthy={truthy(zero) ? "yes" : "no"} and={zero > 0 && big > 0 ? "both" : "not-both"}</p>
+                <p id="shortc">{nothing == null ? <i>null-short-circuit</i> : null}</p>
+                <p id="shortc2">{zero != 0 ? <i>should-not-show</i> : null}</p>
+                <p id="boolrender">[{true}][{false}]</p>
+                <p id="nan">nan={double.NaN} inf={double.PositiveInfinity}</p>
+                <p id="empty">{empty.Count == 0 ? <em>no rows</em> : map(empty, r => <b>{get(r, "x")}</b>)}</p>
+                <ul id="emptymap">{map(empty, r => <li>{get(r, "x")}</li>)}</ul>
+            </section>
+
+            <section id="grades">
+                {map(scores, s => <Grade score={s} />)}
+            </section>
+
+            <section id="loops">
+                {map(matrix, (plane, ai) => (
+                    <div class="plane" key={ai}>
+                        {map((List<object?>)plane!, (row, bi) => bi == 2 ? null : (
+                            <div class="row" key={bi}>
+                                {map(filter((List<object?>)row!, v => toInt(v) % 2 == 0), v => toInt(v) % 10 >= 4 ? null : <span key={v}>{v},</span>)}
+                            </div>
+                        ))}
+                    </div>
+                ))}
+            </section>
+
+            <section id="nestedcond">
+                {mode == "all" ? (
+                    depth > 50 ? (
+                        fan > 30 ? <p>deep+wide</p> : <p>deep+narrow</p>
+                    ) : depth > 10 ? <p>medium</p> : <p>shallow</p>
+                ) : mode == "none" ? null : <p>other mode</p>}
+            </section>
+
+            <ul id="tree"><TreeView node={tree} depth={0} /></ul>
+        </article>
+    );
+}

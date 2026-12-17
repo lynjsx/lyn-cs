@@ -1,0 +1,17 @@
+public LynNode NumProbe() {
+    double x = state(0.1 + 0.2);
+    long big = state(9007199254740993L);
+    return (
+        <div>
+            <p id="x">{x}</p>
+            <p id="xs">{str(x)}</p>
+            <p id="xi">{$"{x}"}</p>
+            <p id="big">{big}</p>
+            <p id="third">{1.0 / 3.0}|{1e21}</p>
+            <p id="attr" title={x}>attr</p>
+            <button id="set" onClick={() => { x = 0.1 + 0.2; big = big + 0; }}>set</button>
+            <button id="set2" onClick={() => { x = 1.0 / 3.0; }}>set2</button>
+            <button id="set3" onClick={() => { x = 1e21; }}>set3</button>
+        </div>
+    );
+}

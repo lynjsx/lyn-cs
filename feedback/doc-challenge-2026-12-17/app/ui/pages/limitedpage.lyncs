@@ -1,0 +1,2 @@
+[RateLimit(Max = 3, Per = 60)]
+public LynNode LimitedPage() { return <h1>limited</h1>; }

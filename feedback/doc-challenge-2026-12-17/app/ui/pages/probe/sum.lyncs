@@ -1,0 +1,18 @@
+public LynNode SumProbe() {
+    var items = state(new List<Dict> {
+        dict("id", 1, "qty", 2, "price", 9.99),
+        dict("id", 3, "qty", 3, "price", 0.2),
+        dict("id", 2, "qty", 1, "price", 0.1),
+        dict("id", 4, "qty", 2, "price", 0.7),
+        dict("id", 5, "qty", 2, "price", 1.25),
+        dict("id", 6, "qty", 3, "price", 0.1)
+    });
+    double total = sum(items, it => num(get(it, "qty")) * num(get(it, "price")));
+    return (
+        <div>
+            <p id="total">{total}</p>
+            <p id="totalStr">{str(total)}</p>
+            <button id="rm1" onClick={() => { items = filter(items, x => ne(get(x, "id"), 1)); }}>rm1</button>
+        </div>
+    );
+}

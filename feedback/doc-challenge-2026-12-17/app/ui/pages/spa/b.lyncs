@@ -1,0 +1,11 @@
+public LynNode SpaB(string from = "", int x = 0) {
+    Page.title($"SPA B from {from}");
+    List<Dict> cart = context("cart", new List<Dict>());
+    return (
+        <section id="pageB">
+            <h1>Page B from [{from}] x={x}</h1>
+            <ul id="cartlist">{map(cart, c => <li key={get(c, "sku")}>{get(c, "sku")} {get(c, "name")}</li>)}</ul>
+            <button id="clear" onClick={() => { cart = new List<Dict>(); }}>clear</button>
+        </section>
+    );
+}

@@ -1,0 +1,2 @@
+[Auth("admin")]
+public LynNode AdminOnly() { return <h1 id="adminonly">admins only</h1>; }

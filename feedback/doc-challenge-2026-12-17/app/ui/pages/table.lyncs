@@ -1,0 +1,43 @@
+// 10,000-row table: filter, sort and pagination computed on the server from the query string.
+
+public LynNode TablePage(string q = "", string sort = "id", string dir = "asc", int page = 1, int per = 10000, bool activeOnly = false) {
+    Page.title("10k table");
+    var all = App.Data.Rows();
+    IEnumerable<Dictionary<string, object?>> rows = all;
+    if (!string.IsNullOrEmpty(q)) {
+        string needle = q.ToLowerInvariant();
+        rows = rows.Where(r => ((string)r["name"]!).ToLowerInvariant().Contains(needle) || ((string)r["city"]!).ToLowerInvariant().Contains(needle));
+    }
+    if (activeOnly) rows = rows.Where(r => (bool)r["active"]!);
+    Func<Dictionary<string, object?>, object?> key = sort switch {
+        "name" => r => r["name"], "city" => r => r["city"], "score" => r => r["score"], _ => r => r["id"]
+    };
+    rows = dir == "desc" ? rows.OrderByDescending(key) : rows.OrderBy(key);
+    var filtered = rows.ToList();
+    int perPage = Math.Clamp(per, 1, 10000);
+    int pages = Math.Max(1, ceilDiv(filtered.Count, perPage));
+    int cur = Math.Clamp(page, 1, pages);
+    var slice = filtered.Skip((cur - 1) * perPage).Take(perPage).ToList();
+    double total = slice.Sum(r => (double)r["score"]!);
+
+    return (
+        <section>
+            <h1 id="summary">{filtered.Count} rows, page {cur}/{pages}, sum={formatNumber(total, 2)}</h1>
+            <table>
+                <thead><tr><th>id</th><th>name</th><th>city</th><th>score</th><th>active</th></tr></thead>
+                <tbody>
+                    {map(slice, r => (
+                        <tr key={r["id"]} class={(bool)r["active"]! ? "on" : "off"}>
+                            <td>{r["id"]}</td>
+                            <td>{r["name"]}</td>
+                            <td>{r["city"]}</td>
+                            <td class={(double)r["score"]! < 0 ? "neg" : "pos"}>{formatNumber(r["score"], 2)}</td>
+                            <td>{(bool)r["active"]! ? "yes" : "no"}</td>
+                        </tr>
+                    ))}
+                </tbody>
+            </table>
+            {cur < pages ? <a href={$"/table?q={Uri.EscapeDataString(q)}&sort={sort}&dir={dir}&page={cur + 1}&per={perPage}"}>next</a> : null}
+        </section>
+    );
+}

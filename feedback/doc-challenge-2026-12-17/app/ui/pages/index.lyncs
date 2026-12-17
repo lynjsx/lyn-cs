@@ -1,0 +1,21 @@
+﻿public Dict greet(string name) {
+    return dict("message", $"Hello from C#, {name}!");
+}
+
+public LynNode Home() {
+    int count = state(0);
+    string note = state("Ready");
+    Page.title($"lyn-cs-app ({count})");
+
+    return (
+        <section class="card">
+            <h1>Welcome to lyn-cs-app</h1>
+            <p>Count: <strong>{count}</strong> &middot; {note}</p>
+            <button onClick={() => { count = count + 1; }}>Increment</button>
+            <button onClick={() => {
+                var res = greet("Lyn C#");
+                note = str(get(res, "message"));
+            }}>Call Server</button>
+        </section>
+    );
+}

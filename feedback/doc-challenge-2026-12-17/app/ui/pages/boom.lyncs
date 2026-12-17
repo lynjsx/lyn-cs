@@ -1,0 +1,6 @@
+public LynNode Boom(int n = 1) {
+    if (n == 1) throw new InvalidOperationException("kaboom <script>alert(1)</script> secret=hunter2");
+    if (n == 2) throw new LynErrors.HttpError("teapot <b>", 418);
+    if (n == 3) { Page.status(410); return <h1>gone</h1>; }
+    return <h1>fine</h1>;
+}

@@ -1,0 +1,27 @@
+public LynNode MembersProbe() {
+    string s = state("  Héllo😀 World  ");
+    var xs = state(list(3, 1, 2));
+    int n = state(42);
+    var res = list(
+        s.Length,
+        "😀".Length,
+        xs.Count,
+        s.ToUpper(),
+        s.ToLower(),
+        s.Trim(),
+        s.Contains("World"),
+        s.StartsWith("  H"),
+        s.EndsWith("  "),
+        s.Replace("l", "L"),
+        n.ToString(),
+        s.Equals("x"),
+        s.Trim().Length,
+        n.ToString().Length
+    );
+    return (
+        <div>
+            <ol id="out">{map(res, (r, i) => <li key={i}>{str(r)}</li>)}</ol>
+            <button id="bump" onClick={() => { n = n + 1; n = n - 1; s = s + ""; }}>bump</button>
+        </div>
+    );
+}

@@ -1,0 +1,10 @@
+{
+  "title": "lyn-cs-app",
+  "ui": "ui",
+  "public": "public",
+  "cache": ".lyn-cache",
+  "navigation": "spa",
+  "dev": true,
+  "studio": true,
+  "login_path": "/login"
+}

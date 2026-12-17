@@ -1,0 +1,42 @@
+// Nine levels of nested components, each passing children and a depth prop.
+public LynNode N1(LynNode? children = null) { return <div class="n1" data-depth="1">{children}</div>; }
+public LynNode N2(LynNode? children = null) { return <div class="n2" data-depth="2"><N1>{children}</N1></div>; }
+public LynNode N3(LynNode? children = null) { return <div class="n3" data-depth="3"><N2>{children}</N2></div>; }
+public LynNode N4(LynNode? children = null) { return <div class="n4" data-depth="4"><N3>{children}</N3></div>; }
+public LynNode N5(LynNode? children = null) { return <div class="n5" data-depth="5"><N4>{children}</N4></div>; }
+public LynNode N6(LynNode? children = null) { return <div class="n6" data-depth="6"><N5>{children}</N5></div>; }
+public LynNode N7(LynNode? children = null) { return <div class="n7" data-depth="7"><N6>{children}</N6></div>; }
+public LynNode N8(LynNode? children = null) { return <div class="n8" data-depth="8"><N7>{children}</N7></div>; }
+public LynNode N9(string label, LynNode? children = null) {
+    return <section class="n9" data-depth="9" title={label}><N8><b>{label}</b>{children}</N8></section>;
+}
+
+// Recursive tree renderer.
+public LynNode TreeView(Dict node, int depth = 0) {
+    var kids = (List<object?>)(node["children"] ?? new List<object?>());
+    return (
+        <li class={depth % 2 == 0 ? "even" : "odd"} data-d={depth}>
+            {get(node, "label")}
+            {kids.Count == 0 ? null : (
+                <ul>
+                    {map(kids, k => <TreeView key={get(k, "label")} node={(Dict)k!} depth={depth + 1} />)}
+                </ul>
+            )}
+        </li>
+    );
+}
+
+public LynNode Grade(double score) {
+    string g;
+    if (score >= 400) g = "A+";
+    else if (score >= 300) g = "A";
+    else if (score >= 200) g = "B";
+    else if (score >= 100) g = "C";
+    else if (score >= 0) g = "D";
+    else if (score >= -100) g = "E";
+    else if (score >= -200) g = "F";
+    else if (score >= -300) g = "G";
+    else if (score >= -400) g = "H";
+    else g = "Z";
+    return <span class={$"grade g-{g}"}>{g}</span>;
+}

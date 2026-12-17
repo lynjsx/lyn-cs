@@ -1,0 +1,15 @@
+public LynNode SpaA() {
+    Page.title("SPA A");
+    var cart = context("cart", new List<Dict>());
+    string toast = context("toast", "");
+    int clicks = state(0);
+    return (
+        <section id="pageA">
+            <h1>Page A</h1>
+            <button id="addA" onClick={() => { cart = concat(cart, dict("sku", $"A{size(cart)}", "name", "<i>x</i>")); clicks = clicks + 1; toast = $"added {size(cart)}"; }}>add</button>
+            <span id="clicksA">{clicks}</span>
+            <button id="goB" onClick={() => { navigate("/spa/b?from=a"); }}>go B</button>
+            <button id="shallow" onClick={() => { navigate("/spa/a?tab=2", dict("shallow", true)); }}>shallow</button>
+        </section>
+    );
+}

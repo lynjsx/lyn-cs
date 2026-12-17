@@ -1,0 +1,9 @@
+public LynNode NotFound(string path = "") {
+    Page.title("404 — Page Not Found");
+    return (
+        <section class="card" id="nf">
+            <h1>Page not found</h1>
+            <p>No route matches <code id="nfpath">{path}</code>.</p>
+        </section>
+    );
+}

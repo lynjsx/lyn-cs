@@ -1,0 +1,34 @@
+// Hostile input: user text in text nodes, attributes, URLs, style, title/meta, island state and RPC results.
+
+public string echoBack(string s) => s;
+
+public LynNode Hostile(string x = "", string u = "", string st = "") {
+    Page.title("T:" + x);
+    Page.meta("description", x);
+    string live = state(x);
+    string url = state(u);
+    string got = state("");
+    var bag = state(dict("k" + x, x, "nested", list(x, dict("y", x))));
+
+    return (
+        <section>
+            <p id="text">{x}</p>
+            <p id="attr" title={x} data-x={x} class={x} aria-label={$"label {x}"}>attr</p>
+            <a id="link" href={u}>link</a>
+            <img id="img" src={u} alt={x} />
+            <a id="link2" href={$"/search?q={x}"}>search</a>
+            <form id="form" action={u}><button formaction={u}>f</button></form>
+            <iframe id="ifr" src={u}></iframe>
+            <div id="style" style={st}>style</div>
+            <div id="style2" style={dict("color", x)}>style2</div>
+            <p id="live">{live}</p>
+            <a id="livelink" href={url}>livelink</a>
+            <p id="got">{got}</p>
+            <ul id="bag">{map(keys(bag), k => <li key={k} title={k}>{k}</li>)}</ul>
+            <input id="inp" value={live} onInput={e => { live = e.target.value; }} />
+            <input id="urlinp" value={url} onInput={e => { url = e.target.value; }} />
+            <button id="echo" onClick={() => { got = echoBack(live); }}>echo</button>
+            <textarea id="ta" value={live}></textarea>
+        </section>
+    );
+}

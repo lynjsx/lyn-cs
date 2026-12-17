@@ -1,0 +1,20 @@
+using System.Threading;
+private static int _hits = 0;
+public int slowEcho(int i) {
+    Interlocked.Increment(ref _hits);
+    Thread.Sleep(i % 2 == 0 ? 300 : 20);
+    return i;
+}
+public int hits() => _hits;
+
+public LynNode Rapid() {
+    int clicks = state(0);
+    int last = state(-1);
+    int done = state(0);
+    return (
+        <section>
+            <button id="go" onClick={() => { clicks = clicks + 1; int mine = clicks; last = slowEcho(mine); done = done + 1; }}>go</button>
+            <p id="out">clicks={clicks} last={last} done={done}</p>
+        </section>
+    );
+}

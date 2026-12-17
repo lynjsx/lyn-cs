@@ -1,0 +1,1 @@
+public string sharedHello(string n) => "hello " + n;

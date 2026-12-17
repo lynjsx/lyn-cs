@@ -1,0 +1,19 @@
+public LynNode SpaLayout(LynNode children) {
+    var cart = context("cart", new List<Dict>());
+    string toast = context("toast", "");
+    return (
+        <div class="spa">
+            <nav id="nav">
+                <a id="toA" href="/spa/a" class={eq(Page.path, "/spa/a") ? "active" : ""}>A</a>
+                <a id="toB" href="/spa/b?x=1" class={eq(Page.path, "/spa/b") ? "active" : ""}>B</a>
+                <a id="toMissing" href="/spa/missing">missing</a>
+                <a id="toSecret" href="/secret">secret</a>
+                <a id="toBoom" href="/boom">boom</a>
+                <span id="cartcount">cart={size(cart)}</span>
+                <span id="path">{Page.path}</span>
+                <span id="toast">{toast}</span>
+            </nav>
+            {children}
+        </div>
+    );
+}
