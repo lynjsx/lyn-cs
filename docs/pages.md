@@ -232,7 +232,7 @@ By default (`"navigation": "spa"` in `lyn.json`), clicking any same-origin `<a h
 1. Fetches the destination page HTML in the background.
 2. Merges `<title>` and `<head>` metadata.
 3. Swaps only the innermost changed `<lyn-slot>` so shared layouts do not blink or lose scroll/state.
-4. Hydrates any new islands on the target page, with the runtime modules they need (a page's modules come inline with its components, so a page reached by navigation brings its own), and re-renders islands that read `Page.path` (a layout's active link follows the route).
+4. Loads the runtime module files (`blocks.js`, `call.js`, ...) the target page has and the current one doesn't, once each, then hydrates its new islands, and re-renders islands that read `Page.path` (a layout's active link follows the route). Each module is a file of its own under `/_lyn/assets`, which the browser caches (`?v=` changes with the runtime). The state of the new islands replaces any state of the same island ids.
 
 To opt a single link out of SPA swapping, add `target="_blank"` or `data-lyn-no-spa`. To disable SPA globally and use traditional full-page loads (0 JS on static pages), set `"navigation": "mpa"` in `lyn.json`.
 

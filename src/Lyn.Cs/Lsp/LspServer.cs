@@ -16,7 +16,7 @@ public sealed class LspServer
         ("state", "T state(T initial)", "Declare reactive component state at top level of a component."),
         ("context", "T context(string key, T fallback)", "Read and subscribe to shared cross-island context."),
         ("live", "T live(string channel, T initial)", "Subscribe to realtime LiveHub updates with automatic SSR + browser re-fetch."),
-        ("call", "LynCall call(string urlOrCallback, Dict? opts)", "Reactive async fetch / multipart upload wrapper with .data, .status, .error, .loading, .progress, .run()."),
+        ("call", "LynCall call(string urlOrCallback, Dict? opts)", "Reactive async fetch / multipart upload wrapper with .data, .status, .error, .errorData, .code, .loading, .progress, .run()."),
         ("validate", "Dict validate(Dict data, Dictionary<string,string> rules)", "Validate input rules and throw HTTP 422 ValidationError with field errors."),
         ("isAllowed", "bool isAllowed(string permission)", "Check granular RBAC permission in SSR and browser hydration."),
         ("navigate", "void navigate(string url, Dict? opts)", "Navigate via SPA swap, shallow URL update (shallow: true), or full reload."),

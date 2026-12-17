@@ -286,6 +286,19 @@ Most apps need no changes. Check these points:
 
 ---
 
+## 12. Upgrading: Shared Browser Runtime (2026-12-17)
+
+The browser runtime files Lyn C# shares with Lyn PHP (`call.js`, `components.js`, `hmr.js`, `nav.js`) were brought up to date, and `lyn.js` and `blocks.js` gained the same fixes. Nothing needs changing; check these points:
+
+- **`call()` has `code` and `errorData`.** `req.code` is the HTTP status of the last response (`0` before one), and `req.errorData` what a failed response said beyond its message (a `422`'s `{ "errors": {...} }`). `LynCall` has both members, so server-side rendering shows `0` and `null` before a call runs. A `call(() => fn())` callback's value is now `req.data` (it was always `null`).
+- **Runtime modules are files of their own again** (`<script src="/_lyn/assets/blocks.js?v=...">`), which the browser caches, instead of coming inline with each page's components. SPA navigation loads the files a new page needs before its islands hydrate. They come from where `lyn.js` already does (`AssetBase`), so a Content-Security-Policy that allows that one allows them.
+- **One broken island no longer stops the others**: each component's code runs in `__lyn.guard(...)`, and a component that throws while it registers, hydrates or updates, a block that fails to update, or a runtime module that fails to load is reported (`lyn:error`) and the rest of the page keeps working.
+- **A keyed row keeps the focus when it moves**: an input inside a `key={...}` row keeps its focus and caret when the list is reordered.
+- **Hot reload** works with servers that answer `/_lyn/hmr` with a `poll` event as well as with plain JSON.
+- **Test harnesses with a fake DOM**: SPA navigation waits for each new `<script src>` to load. A fake DOM that never fires a script's `onload` must set `__lyn.loadScript = async (src) => ...` (as `test/js/fake-browser.cjs` and the tests do).
+
+---
+
 ## Common Mistakes & Troubleshooting
 
 **Every user was signed out after upgrading**

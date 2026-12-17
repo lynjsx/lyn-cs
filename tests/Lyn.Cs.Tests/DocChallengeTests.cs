@@ -76,6 +76,7 @@ public static class DocChallengeTests
             const dist = {{LynJson.Quote(Path.Combine(root, "runtime", "dist"))}};
             const b = installBrowser(JSON.parse(fs.readFileSync(__dirname + '/pages.json', 'utf8')), {{LynJson.Quote(start)}});
             const { $, $$, errors } = b;
+            const loadedScripts = [];
             const logged = [];
             console.error = (...a) => { logged.push(a.map(String).join(' ')); };
             console.warn = console.error;
@@ -84,7 +85,12 @@ public static class DocChallengeTests
                 const src = s.getAttribute('src');
                 if (s.getAttribute('type') === 'application/json' || (src && src.includes('/hmr.js'))) continue;
                 (0, eval)(src ? fs.readFileSync(dist + '/' + src.split('?')[0].split('/').pop(), 'utf8') : s.textContent);
-                if (window.__lyn) { __lyn.parseHtml = (html) => new FakeDocument(html); __lyn.evalScript = (code) => (0, eval)(code); }
+                if (window.__lyn) {
+                  __lyn.parseHtml = (html) => new FakeDocument(html);
+                  __lyn.evalScript = (code) => (0, eval)(code);
+                  // A script file SPA navigation loads (a runtime module the new page has and this one doesn't), from runtime/dist
+                  __lyn.loadScript = async (src) => { loadedScripts.push(src); (0, eval)(fs.readFileSync(dist + '/' + new URL(src).pathname.split('/').pop(), 'utf8')); };
+                }
               }
               await settle();
               {{scenario}}
@@ -143,6 +149,8 @@ public static class DocChallengeTests
         Suite("Docs-only challenge 2026-12-17: the browser runtime (DC-05, DC-06, DC-14, DC-15, DC-16)", BrowserTests);
         LynReset.All();
         Suite("Docs-only challenge 2026-12-17: the examples added to the docs (DC-13, DC-21, DC-22, browser statements)", DocExampleTests);
+        LynReset.All();
+        Suite("Shared browser runtime from Lyn PHP: call() code and errorData (DC-20), island isolation, focus on keyed moves", SharedRuntimeTests);
         LynReset.All();
     }
 
@@ -541,6 +549,181 @@ public static class DocChallengeTests
 
     // ---------------------------------------------------------------------------------------------------------------
 
+    private static void SharedRuntimeTests()
+    {
+        Test("DC-20 call() keeps the HTTP status (code) and what a failed response said (errorData)", () =>
+        {
+            if (!HasNode()) return;
+            var app = LynApp.FromDir(Project(
+                "ui/pages/index.lyncs", """
+                    public LynNode Home() {
+                        var c = call("/api/ok", dict("lazy", true));
+                        var s = call(() => save(), dict("lazy", true));
+                        return (<div><p class="code">{c.code}</p><p class="st">{c.status}</p><p class="ed">{c.errorData == null ? "none" : str(c.errorData)}</p>
+                            <p class="scode">{s.code}</p><p class="sdata">{s.data}</p><p class="sed">{s.errorData == null ? "none" : str(s.errorData)}</p>
+                            <button class="ok" onClick={() => c.run("/api/ok")}>ok</button>
+                            <button class="bad" onClick={() => c.run("/api/bad")}>bad</button>
+                            <button class="save" onClick={() => s.run()}>save</button></div>);
+                    }
+                    public string save() => "saved";
+                    """));
+            string body = Regex.Replace(new LynAppTester(app).Get("/").Body, "<!--.*?-->", "");
+            // Before a call has run, on the server as in the browser
+            AssertContains(body, "<p class=\"code\">0</p>");
+            AssertContains(body, "<p class=\"ed\">none</p>");
+            InBrowser(Map("/", PageOf(app, "/"),
+                "/api/ok", JsonPage("{\"id\":7}", 201),
+                "/api/bad", JsonPage("{\"ok\":false,\"error\":\"Invalid\",\"errors\":{\"name\":\"required\"}}", 422)), """
+                const text = (sel) => $(sel).textContent;
+                // The server function's answers: one that fails with its data, then one that works
+                const realFetch = window.fetch;
+                let rpc = { status: 409, body: { ok: false, error: 'Taken', data: { field: 'name' } } };
+                window.fetch = async (url, opts) => !String(url).includes('/_lyn/rpc') ? realFetch(url, opts)
+                  : { ok: rpc.status < 300, status: rpc.status, headers: { get: () => 'application/json' }, text: async () => JSON.stringify(rpc.body), json: async () => rpc.body };
+                $('.save').dispatchEvent({ type: 'click' });
+                await settle(20);
+                assert.strictEqual(text('.scode'), '409', 'a server function that failed: its HTTP status');
+                assert.strictEqual(text('.sed'), '{"field":"name"}');
+                assert.strictEqual(text('.code'), '0', 'no response yet');
+                $('.ok').dispatchEvent({ type: 'click' });
+                await settle(20);
+                assert.strictEqual(text('.code'), '201');
+                assert.strictEqual(text('.st'), 'success');
+                assert.strictEqual(text('.ed'), 'none');
+                $('.bad').dispatchEvent({ type: 'click' });
+                await settle(20);
+                assert.strictEqual(text('.code'), '422');
+                assert.strictEqual(text('.st'), 'error');
+                assert.strictEqual(text('.ed'), '{"errors":{"name":"required"}}');
+                $('.ok').dispatchEvent({ type: 'click' });
+                await settle(20);
+                assert.strictEqual(text('.code'), '201');
+                assert.strictEqual(text('.ed'), 'none', 'a new call starts without the last one\'s error data');
+                rpc = { status: 200, body: { ok: true, result: 'saved' } };
+                $('.save').dispatchEvent({ type: 'click' });
+                await settle(20);
+                assert.strictEqual(text('.scode'), '200', 'a callback that resolved to a value: 200');
+                assert.strictEqual(text('.sdata'), 'saved', "the callback's value is the call's data");
+                assert.strictEqual(text('.sed'), 'none');
+                assert.ok(logged.some((l) => l.includes('Invalid')) && logged.some((l) => l.includes('Taken')), logged.join('\n'));
+                logged.length = 0;
+                """);
+        });
+
+        string[] twoIslands = { "ui/pages/index.lyncs", "public LynNode Home() => <div><Ca /><Cb /></div>;\n", "ui/components/Ca.lyncs", """
+            public LynNode Ca() {
+                var n = state(0);
+                var items = state(list("p", "q"));
+                return (<section><button class="a" onClick={() => { n = n + 1; items = concat(items, list("r")); }}>{n}</button>
+                    <ul class="x">{map(items, it => <li>{it}</li>)}</ul><ul class="y">{map(items, it => <li>{it}</li>)}</ul></section>);
+            }
+            """, "ui/components/Cb.lyncs", """
+            public LynNode Cb() {
+                var m = state(0);
+                return (<button class="b" onClick={() => { m = m + 1; }}>{m}</button>);
+            }
+            """ };
+
+        Test("Island isolation: a component whose code throws while it registers or hydrates leaves the others working", () =>
+        {
+            if (!HasNode()) return;
+            var app = LynApp.FromDir(Project(twoIslands));
+            var page = PageOf(app, "/");
+            string body = (string)page["body"]!;
+            AssertContains(body, "__lyn.guard(\"Ca\", () => {");
+            AssertTrue(body.IndexOf("__lyn.guard(\"Ca\"", StringComparison.Ordinal) < body.IndexOf("__lyn.guard(\"Cb\"", StringComparison.Ordinal), "Ca comes first");
+            const string bScenario = """
+                $('.b').dispatchEvent({ type: 'click' });
+                await settle(20);
+                assert.strictEqual($('.b').textContent, '1', 'the other island works');
+                $('.a').dispatchEvent({ type: 'click' });
+                await settle(20);
+                assert.strictEqual($('.a').textContent, '0', 'the broken island stays as the server rendered it');
+                """;
+            // Its code throws while it registers: reported, and the components after it register
+            page["body"] = body.Replace("__lyn.guard(\"Ca\", () => {\n", "__lyn.guard(\"Ca\", () => {\nnoSuchFunction();\n");
+            InBrowser(Map("/", page), bScenario + """
+                assert.deepStrictEqual(errors.map((e) => [e.component, e.where]), [['Ca', 'registering']]);
+                logged.length = 0;
+                """);
+            // Its hydration throws: reported as hydrating that component
+            page["body"] = body.Replace("__lyn.guard(\"Ca\", () => {\n", """
+                __lyn.guard("Ca", () => {
+                const reg = __lyn.register; __lyn.register = (n, d) => { __lyn.register = reg; reg(n, Object.defineProperty(d, 'context', { get() { throw new Error('boom'); } })); };
+
+                """);
+            InBrowser(Map("/", page), bScenario + """
+                assert.deepStrictEqual(errors.map((e) => [e.component, e.where]), [['Ca', 'hydrating']]);
+                // A runtime module that fails to load is reported, and left out
+                __lyn.extend('broken', () => { throw new Error('no module'); });
+                assert.strictEqual(errors[1].where, 'loading the "broken" runtime module');
+                logged.length = 0;
+                """);
+        });
+
+        Test("Island isolation: a block that fails to update leaves the island's other blocks updating", () =>
+        {
+            if (!HasNode()) return;
+            var app = LynApp.FromDir(Project(twoIslands));
+            InBrowser(Map("/", PageOf(app, "/")), """
+                const x = $('.x');
+                x.insertBefore = () => { throw new Error('the list x refuses rows'); };
+                $('.a').dispatchEvent({ type: 'click' });
+                await settle(20);
+                assert.strictEqual($('.a').textContent, '1');
+                assert.deepStrictEqual($('.y').querySelectorAll('li').map((li) => li.textContent), ['p', 'q', 'r'], 'the next block updated');
+                assert.strictEqual(errors.length, 1, JSON.stringify(errors.map((e) => e.where)));
+                assert.strictEqual(errors[0].component, 'Ca');
+                assert.ok(/^updating block /.test(errors[0].where), errors[0].where);
+                $('.b').dispatchEvent({ type: 'click' });
+                await settle(20);
+                assert.strictEqual($('.b').textContent, '1');
+                logged.length = 0;
+                """);
+        });
+
+        Test("A focused keyed row keeps its focus when it moves (template rows and element rows)", () =>
+        {
+            if (!HasNode()) return;
+            var app = LynApp.FromDir(Project("ui/pages/index.lyncs", """
+                public LynNode Home() {
+                    var rows = state(list(dict("id", 1, "n", "a"), dict("id", 2, "n", "b"), dict("id", 3, "n", "c"), dict("id", 4, "n", "d")));
+                    var on = state(true);
+                    return (<div>
+                        <ul class="tl">{map(rows, r => <li key={get(r, "id")}><input value={get(r, "n")} /></li>)}</ul>
+                        <div class="vn">{on ? <ol><input class="head" />{map(rows, r => <li key={get(r, "id")}><input value={get(r, "n")} /></li>)}</ol> : null}</div>
+                    </div>);
+                }
+                """));
+            InBrowser(Map("/", PageOf(app, "/")), """
+                const S = $$('[data-pe-comp]').map((el) => el.__peState).find(Boolean);
+                const R = (...ids) => ids.map((id) => ({ id, n: 'abcd'[id - 1] }));
+                const value = (el) => el.value !== undefined ? el.value : el.getAttribute('value');
+                const tl = () => $('.tl').querySelectorAll('input');
+                const vn = () => $('.vn').querySelector('ol').children.slice(1).map((li) => li.querySelector('input'));
+                for (const [rows, why] of [[R(4, 3, 2, 1), 'reversed'], [R(3, 2, 1, 4), 'moved up'], [R(2, 1, 4, 3), 'rotated']]) {
+                  for (const [inputs, which] of [[tl, 'template rows'], [vn, 'element rows']]) {
+                    const before = inputs().find((el) => value(el) === 'c');
+                    before.focus();
+                    S.rows = rows;
+                    await settle();
+                    assert.deepStrictEqual(inputs().map(value), rows.map((r) => r.n), which + ' ' + why);
+                    assert.ok(inputs().includes(before), which + ': the row keeps its element');
+                    assert.strictEqual(document.activeElement, before, which + ': the focused row keeps the focus when ' + why);
+                    S.rows = R(1, 2, 3, 4);
+                    await settle();
+                  }
+                }
+                // A focused row that goes away gives the focus to no other row
+                tl()[2].focus();
+                S.rows = R(1, 2, 4);
+                await settle();
+                assert.ok(!tl().includes(document.activeElement), 'no other row takes the focus');
+                assert.deepStrictEqual(errors, []);
+                """);
+        });
+    }
+
     private static void BrowserTests()
     {
         Test("DC-05/DC-06 SPA navigation brings the runtime modules the new page needs; Page.path follows in a layout", () =>
@@ -567,6 +750,9 @@ public static class DocChallengeTests
             var a = PageOf(app, "/a");
             var bPage = PageOf(app, "/b");
             AssertNotContains((string)a["body"]!, "blocks.js");
+            // B's modules are files of their own, which a browser caches; navigation loads them (nav.js loadScripts)
+            AssertContains((string)bPage["body"]!, "<script src=\"/_lyn/assets/blocks.js?v=");
+            AssertNotContains((string)bPage["body"]!, "__lyn.extend(");
             InBrowser(Map("/a", a, "/b", bPage), """
                 assert.strictEqual($('span[data-path]').textContent, '/a');
                 assert.strictEqual($('a[data-nav]').getAttribute('class'), 'active');
@@ -578,6 +764,8 @@ public static class DocChallengeTests
                 $('.add').dispatchEvent({ type: 'click' });
                 await settle(20);
                 assert.strictEqual($$('li').length, 3, 'the island of B did not hydrate');
+                assert.ok(loadedScripts.some((src) => src.includes('/_lyn/assets/blocks.js?v=')), 'navigation loaded blocks.js: ' + loadedScripts);
+                assert.ok(!loadedScripts.some((src) => /\/(lyn|nav)\.js/.test(src)), 'the files the page has are not loaded again');
                 """, "/a");
         });
 

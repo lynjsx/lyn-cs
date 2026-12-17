@@ -135,6 +135,7 @@ public LynNode Counter(int start = 0) {
 - **JSON-serializable values**: State is embedded as JSON for hydration, so use `int`, `long`, `double`, `bool`, `string`, `null`, `List<T>`, and `Dict` (`Dictionary<string, object?>`). Never put a `DbConnection` or `Stream` in state.
 - **Reassign to trigger updates**: Update state with assignment (`count = count + 1`, `items = concat(items, newItem)`, `item = withKey(item, "done", true)`). Never mutate a list in-place (`items.Add(...)`) inside a browser handler.
 - **Derived locals update automatically**: Any top-level local variable that reads a state variable (`doubled`, `label`) is automatically re-evaluated in the browser whenever that state changes.
+- **Keyed rows keep their elements**: give list rows a `key={...}` (`<li key={get(item, "id")}>`) and a row that moves keeps its element, and the focus and caret of an input inside it, when the list is reordered.
 - **Automatic server-local forwarding**: If a non-reactive server local (e.g. `int taxRate = LoadTaxRate();`) is referenced by browser code, Lyn automatically copies only that referenced variable into the island's props (`__pMap`). Unused server locals never leave the server.
 
 ### Nested Data in JSX (Lists Inside a `Dict`, Typed `context()`, Conditional Elements)
@@ -334,11 +335,14 @@ public LynNode AvatarUploader() {
 | Member or Option | Type | Description |
 | --- | --- | --- |
 | `req.data` | `object?` | Parsed JSON or text response from the latest completed call |
-| `req.status` | `string` | Where the call is: `"idle"` (not run yet), `"loading"`, `"success"` or `"error"`. The HTTP status code isn't kept: return it in the body if the page needs it |
+| `req.status` | `string` | Where the call is: `"idle"` (not run yet), `"loading"`, `"success"` or `"error"`. The HTTP status code is `req.code` |
+| `req.code` | `int` | The HTTP status of the last response (`200`, `201`, `404`, `422`, ...). `0` before the first response, while a call runs, and after a network error. A callback that returns a value (`call(() => save())`) counts as `200`; a failed server function gives its RPC response's status |
 | `req.error` | `string?` | Error message if the request failed |
+| `req.errorData` | `object?` | What a failed response said beyond its message: its JSON `"data"`, or `{ "errors": {...} }` from its `"errors"` (a `422`'s fields; a server function's `HttpError` data). `null` otherwise, and reset to `null` when a call starts |
 | `req.loading` | `bool` | `true` while the request is in flight |
 | `req.progress` | `int` | Upload/download completion percentage (`0` to `100`) |
 | `req.run(bodyOrArgs...)` | method | Triggers or re-runs the request (aborts stale races and cleans up on unmount) |
+| `call(() => fn(...))` | callback | Instead of a URL: the callback's value is `req.data` (a server function's result, `"saved"` for `call(() => save())`) |
 | Option `method` | `string` | HTTP verb (`"GET"`, `"POST"`, `"PUT"`, `"DELETE"`) |
 | Option `body` | `object` | Default request payload (JSON object or `FormData`) |
 | Option `headers` | `Dict` | Extra request headers |
@@ -391,6 +395,9 @@ Either mark the method `public` (and add `[Auth]` / `validate(...)` if it mutate
 
 **`<button onclick={...}>` fails compilation**
 Always use camelCase event names: `onClick`, `onInput`, `onChange`, `onSubmit`.
+
+**One component's browser code throws**
+Each island is on its own: a component whose code throws while it registers, hydrates or updates (or a block of it that fails to update) is reported with `console.error` and a `lyn:error` event on `window` (`detail: { error, component, where }`) and stays as it was, and every other island keeps working. Listen for `lyn:error` to send these reports to your logging.
 
 **Calling `new SqlConnection()` or `new FileStream()` inside `onClick`**
 Browser event handlers compile to JavaScript and cannot instantiate server-only .NET classes. Put database and file I/O inside a lowercase `public` server function and call that function from `onClick`.

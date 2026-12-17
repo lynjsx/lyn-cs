@@ -228,6 +228,8 @@ function installBrowser(pages, startUrl, origin) {
       }
       global.__lyn.parseHtml = (html) => new FakeDocument(html);
       global.__lyn.evalScript = (code) => (0, eval)(code);
+      // A script file navigation loads (nav.js loadScripts): from that folder too, as a browser would run it
+      global.__lyn.loadScript = async (src) => { require(dir + '/' + new URL(src).pathname.split('/').pop()); };
       runComponents(doc);
     },
   };
