@@ -170,7 +170,7 @@ public static class LynSchedule
             catch (Exception e)
             {
                 failed.Add(t.Name);
-                Console.Error.WriteLine($"[lyn] scheduled task '{t.Name}' failed: {e.Message}");
+                Console.Error.WriteLine($"[lyn] scheduled task '{t.Name}' failed: {Lyn.Http.LynResponse.LogBlock(e.Message)}");
             }
             finally
             {

@@ -33,7 +33,7 @@ public static class LynMail
     {
         private readonly TextWriter _out;
         public LogDriver(TextWriter? output = null) => _out = output ?? Console.Out;
-        public void Deliver(Message msg) => _out.WriteLine($"[LynMail] To: {msg.To} | From: {msg.From} | Subject: {msg.Subject}");
+        public void Deliver(Message msg) => _out.WriteLine($"[LynMail] To: {Lyn.Http.LynResponse.LogSafe(msg.To)} | From: {Lyn.Http.LynResponse.LogSafe(msg.From)} | Subject: {Lyn.Http.LynResponse.LogSafe(msg.Subject)}");
     }
 
     public sealed class HttpApiDriver : IDriver
@@ -157,7 +157,7 @@ public static class LynMail
 
         private static void CheckHeader(string name, string val)
         {
-            if (string.IsNullOrEmpty(val) || val.Contains('\r') || val.Contains('\n'))
+            if (string.IsNullOrEmpty(val) || val.Any(c => c < 0x20 && c != '\t' || c == 0x7f))
                 throw new ArgumentException($"Invalid SMTP {name} header");
         }
 
@@ -165,7 +165,11 @@ public static class LynMail
         {
             int lt = addr.IndexOf('<');
             int gt = addr.IndexOf('>');
-            return lt >= 0 && gt > lt ? addr.Substring(lt + 1, gt - lt - 1).Trim() : addr.Trim();
+            string box = lt >= 0 && gt > lt ? addr.Substring(lt + 1, gt - lt - 1).Trim() : addr.Trim();
+            // "a@b.c> NOTIFY=..." would end the address and add parameters to the SMTP command
+            if (box.Length == 0 || box.Any(c => c is '<' or '>' || char.IsWhiteSpace(c) || char.IsControl(c)))
+                throw new ArgumentException("Invalid SMTP mailbox address");
+            return box;
         }
 
         /// <summary>

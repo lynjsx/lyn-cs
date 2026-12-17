@@ -96,6 +96,8 @@ public sealed class ServerRegistry
         // If annotated with [Service("billing")] and service mesh target registered, forward over signed RPC!
         if (entry.Service is not null && LynService.HasService(entry.Service.Name) && !LynService.IsLocalService(entry.Service.Name))
         {
+            // Who is calling is known here only: the signed call carries no user
+            Authorize(entry.Auth, entry.Permissions, user);
             // The caller's own limit applies before the call leaves this node
             if (entry.RateLimit is not null)
                 CheckRateLimit(fnName, remoteAddr, entry.RateLimit.Max, entry.RateLimit.PerSeconds);
@@ -105,6 +107,23 @@ public sealed class ServerRegistry
         return InvokeMethod(entry.Name, entry.Target, entry.Method, entry.Params,
             entry.Auth, entry.Permissions, entry.RateLimit,
             args ?? new List<object?>(), null, user, remoteAddr, req);
+    }
+
+    private void Authorize(Analyzer.AuthAnn? auth, List<Analyzer.PermissionAnn>? permissions, object? user)
+    {
+        int authSt = AuthStatus(auth, user);
+        if (authSt == 401) throw new LynErrors.HttpError("Authentication required", 401);
+        if (authSt == 403) throw new LynErrors.HttpError("Forbidden", 403);
+
+        if (permissions is { Count: > 0 })
+        {
+            foreach (var p in permissions)
+            {
+                if (!p.Enforce) continue;
+                if (!Permissions.Allowed(p.Key, user))
+                    throw new LynErrors.HttpError(user is null ? "Authentication required" : $"Missing permission '{p.Key}'", user is null ? 401 : 403);
+            }
+        }
     }
 
     public object? InvokeNamed(
@@ -122,19 +141,7 @@ public sealed class ServerRegistry
         List<object?>? positionalArgs, Dictionary<string, object?>? namedArgs,
         object? user, string remoteAddr, LynRequest? req)
     {
-        int authSt = AuthStatus(auth, user);
-        if (authSt == 401) throw new LynErrors.HttpError("Authentication required", 401);
-        if (authSt == 403) throw new LynErrors.HttpError("Forbidden", 403);
-
-        if (permissions is { Count: > 0 })
-        {
-            foreach (var p in permissions)
-            {
-                if (!p.Enforce) continue;
-                if (!Permissions.Allowed(p.Key, user))
-                    throw new LynErrors.HttpError(user is null ? "Authentication required" : $"Missing permission '{p.Key}'", user is null ? 401 : 403);
-            }
-        }
+        Authorize(auth, permissions, user);
 
         if (rateLimit is not null)
         {
@@ -232,7 +239,7 @@ public sealed class ServerRegistry
 
     public static void CheckRateLimit(string key, string remoteAddr, int max, int perSeconds)
     {
-        string bucketKey = $"{key}:{remoteAddr}";
+        string bucketKey = $"{key}:{TrustedProxies.RateKey(remoteAddr)}";
         long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         long windowMs = Math.Max(1, perSeconds) * 1000L;
         if (RateBuckets.Count > MaxRateKeys || now - Interlocked.Read(ref _lastSweepMs) > 60_000)
@@ -249,9 +256,11 @@ public sealed class ServerRegistry
                 if (q.Count >= max)
                     throw new LynErrors.HttpError("Too many requests", 429);
                 q.Enqueue(now);
-                return;
+                break;
             }
         }
+        if (Cache.SharedCounters.Over(bucketKey, max, perSeconds))
+            throw new LynErrors.HttpError("Too many requests", 429);
     }
 
     /// <summary>Drops buckets whose every hit has left its window, so one entry per client IP doesn't pile up forever.</summary>
@@ -305,21 +314,29 @@ public sealed class ServerRegistry
         {
             if (raw is int i) return (long)i;
             if (raw is long l) return l;
-            if (raw is double d && d == Math.Truncate(d)) return (long)d;
+            // Outside this range (1e300, Infinity) the cast gives some other number. 2^63 itself doesn't fit a long.
+            if (raw is double d && d == Math.Truncate(d) && d >= -9223372036854775808.0 && d < 9223372036854775808.0) return (long)d;
             if (raw is string s && long.TryParse(s.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out long pl)) return pl;
             throw new LynErrors.HttpError($"Invalid parameter '{paramName}': expected long", 400);
         }
 
         if (effective == typeof(double))
         {
-            if (raw is int or long or float or double or decimal) return Convert.ToDouble(raw, CultureInfo.InvariantCulture);
-            if (raw is string s && double.TryParse(s.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out double pd)) return pd;
+            // NaN and Infinity (also "1e999") pass every comparison a handler makes the wrong way round: not a number here
+            double pd = 0;
+            bool ok = raw is string s && double.TryParse(s.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out pd);
+            if (raw is int or long or float or double or decimal) { pd = Convert.ToDouble(raw, CultureInfo.InvariantCulture); ok = true; }
+            if (ok && double.IsFinite(pd)) return pd;
             throw new LynErrors.HttpError($"Invalid parameter '{paramName}': expected double", 400);
         }
 
         if (effective == typeof(decimal))
         {
-            if (raw is int or long or float or double or decimal) return Convert.ToDecimal(raw, CultureInfo.InvariantCulture);
+            try
+            {
+                if (raw is int or long or float or double or decimal) return Convert.ToDecimal(raw, CultureInfo.InvariantCulture);
+            }
+            catch (OverflowException) { /* refused below */ }
             if (raw is string s && decimal.TryParse(s.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out decimal pm)) return pm;
             throw new LynErrors.HttpError($"Invalid parameter '{paramName}': expected decimal", 400);
         }
@@ -341,7 +358,7 @@ public sealed class ServerRegistry
         if (effective == typeof(Dictionary<string, object?>))
         {
             if (raw is Dictionary<string, object?> d) return d;
-            if (raw is string s && s.TrimStart().StartsWith('{')) return Json.LynJson.ParseObject(s);
+            if (raw is string s && s.TrimStart().StartsWith('{')) { if (TryJson(() => Json.LynJson.ParseObject(s)) is { } po) return po; }
             throw new LynErrors.HttpError($"Invalid parameter '{paramName}': expected object", 400);
         }
 
@@ -350,7 +367,7 @@ public sealed class ServerRegistry
             if (raw is List<object?> list) return list;
             if (raw is System.Collections.IEnumerable en && raw is not string)
                 return en.Cast<object?>().ToList();
-            if (raw is string s && s.TrimStart().StartsWith('[')) return Json.LynJson.ParseArray(s);
+            if (raw is string s && s.TrimStart().StartsWith('[')) { if (TryJson(() => Json.LynJson.ParseArray(s)) is { } pa) return pa; }
             throw new LynErrors.HttpError($"Invalid parameter '{paramName}': expected list", 400);
         }
 
@@ -367,6 +384,12 @@ public sealed class ServerRegistry
         }
 
         throw new LynErrors.HttpError($"Invalid parameter '{paramName}': cannot convert to {effective.Name}", 400);
+    }
+
+    private static object? TryJson(Func<object?> parse)
+    {
+        try { return parse(); }
+        catch (Exception) { return null; }
     }
 
     public static object? ParseDefaultLiteral(string expr)

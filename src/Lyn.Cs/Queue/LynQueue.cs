@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
 using Lyn.Json;
 using Lyn.Runtime;
 
@@ -46,6 +47,15 @@ public static class LynQueue
         private readonly Dictionary<string, HandlerSpec> _handlers = new(StringComparer.Ordinal);
         private readonly Dictionary<string, Dictionary<string, object?>> _jobs = new(StringComparer.Ordinal);
         private readonly List<string> _order = new();
+        // Jobs this process runs now (its copy is the current one) and finished ones, oldest first
+        private readonly HashSet<string> _running = new(StringComparer.Ordinal);
+        private readonly Queue<string> _finished = new();
+        private readonly Dictionary<string, (DateTime Time, long Size)> _seen = new(StringComparer.Ordinal);
+        private long _lastRefresh;
+        private static readonly Regex JobIdRe = new(@"^job_[0-9a-f]{32}\z", RegexOptions.CultureInvariant);
+
+        /// <summary>Completed jobs kept for Progress() and Stats(); older ones are dropped, with their file.</summary>
+        public const int MaxCompleted = 1000;
 
         public Manager(string? storageDir = null)
         {
@@ -53,9 +63,13 @@ public static class LynQueue
             if (!string.IsNullOrEmpty(_storageDir))
             {
                 Lyn.Util.PrivateFiles.EnsureDir(_storageDir); // 0700: job payloads may be private
-                LoadPersisted();
+                lock (_lock) RefreshAll();
             }
         }
+
+        // Several processes may share a storage directory (web and worker): whoever claims or adds a job holds its lock
+        private IDisposable? LockStorage() =>
+            string.IsNullOrEmpty(_storageDir) ? null : Lyn.Util.PrivateFiles.Lock(Path.Combine(_storageDir, ".lock"), TimeSpan.FromSeconds(30));
 
         public void Define(string name, int maxAttempts, Func<Dictionary<string, object?>, JobContext, object?> handler)
         {
@@ -66,8 +80,10 @@ public static class LynQueue
         {
             lock (_lock)
             {
+                using var held = LockStorage();
                 if (!string.IsNullOrEmpty(uniqueKey))
                 {
+                    RefreshAll();
                     foreach (var existing in _jobs.Values)
                     {
                         string st = existing.GetValueOrDefault("status")?.ToString() ?? "";
@@ -122,6 +138,7 @@ public static class LynQueue
         {
             lock (_lock)
             {
+                Refresh(id);
                 if (!_jobs.TryGetValue(id, out var rec)) return null;
                 var outMap = new Dictionary<string, object?>(StringComparer.Ordinal);
                 foreach (string k in ProgressKeys) outMap[k] = rec.GetValueOrDefault(k);
@@ -132,26 +149,23 @@ public static class LynQueue
         public Dictionary<string, object?>? WorkNext(long? nowMs = null)
         {
             long now = nowMs ?? DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-            Dictionary<string, object?>? rec = null;
-            HandlerSpec? spec = null;
+            Dictionary<string, object?>? rec;
+            HandlerSpec? spec;
+            string id;
 
             lock (_lock)
             {
-                var ready = _order
-                    .Select(id => _jobs.GetValueOrDefault(id))
-                    .Where(j => j is not null && j.GetValueOrDefault("status")?.ToString() == "queued"
-                        && Convert.ToInt64(j.GetValueOrDefault("available_at") ?? 0) <= now)
-                    .OrderByDescending(j => Convert.ToInt32(j!.GetValueOrDefault("priority") ?? 0))
-                    .FirstOrDefault();
-
-                if (ready is null) return null;
-                rec = ready;
-                string name = rec["name"]?.ToString() ?? "";
-                _handlers.TryGetValue(name, out spec);
+                using var held = LockStorage();
+                rec = NextReady(now);
+                if (rec is null) return null;
+                id = rec["id"]!.ToString()!;
+                _handlers.TryGetValue(rec["name"]?.ToString() ?? "", out spec);
                 rec["status"] = "running";
                 rec["attempts"] = Convert.ToInt32(rec["attempts"] ?? 0) + 1;
                 rec["message"] = "Running";
-                Persist(rec);
+                // Other workers see the claim in the file: without it the job would run twice, so this one may fail
+                Persist(rec, required: true);
+                _running.Add(id);
                 Publish(rec);
             }
 
@@ -167,21 +181,30 @@ public static class LynQueue
                     rec["message"] = "Completed";
                     rec["result"] = result;
                     rec["error"] = null;
+                    rec.Remove("error_detail");
                     Persist(rec);
+                    _running.Remove(id);
                     Publish(rec);
-                    return Progress(rec["id"]!.ToString()!);
+                    var progress = Progress(id);
+                    Finished(id);
+                    return progress;
                 }
             }
             catch (Exception ex)
             {
+                // Progress goes to browsers: in production they get no exception text (paths, SQL, addresses)
+                string shown = LynConfig.IsProductionEnv() && ex is not LynErrors.HttpError ? "Job failed" : ex.Message;
+                if (shown != ex.Message)
+                    Console.Error.WriteLine($"[lyn] job {id} ({Lyn.Http.LynResponse.LogSafe(rec["name"]?.ToString(), 100)}) failed: {Lyn.Http.LynResponse.LogBlock(ex.ToString())}");
                 lock (_lock)
                 {
                     int attempts = Convert.ToInt32(rec["attempts"] ?? 1);
                     int maxAttempts = Convert.ToInt32(rec["max_attempts"] ?? 3);
-                    rec["error"] = ex.Message;
+                    rec["error"] = shown;
+                    rec["error_detail"] = ex.Message;
                     if (attempts < maxAttempts)
                     {
-                        long backoffMs = (long)Math.Pow(2, attempts) * 1000L;
+                        long backoffMs = (long)Math.Pow(2, Math.Min(attempts, 30)) * 1000L;
                         rec["status"] = "queued";
                         rec["available_at"] = now + backoffMs;
                         rec["message"] = $"Retrying ({attempts}/{maxAttempts})";
@@ -189,12 +212,37 @@ public static class LynQueue
                     else
                     {
                         rec["status"] = "failed";
-                        rec["message"] = "Failed: " + ex.Message;
+                        rec["message"] = "Failed: " + shown;
                     }
                     Persist(rec);
+                    _running.Remove(id);
                     Publish(rec);
-                    return Progress(rec["id"]!.ToString()!);
+                    return Progress(id);
                 }
+            }
+        }
+
+        private Dictionary<string, object?>? NextReady(long now)
+        {
+            bool refreshed = string.IsNullOrEmpty(_storageDir);
+            if (!refreshed && Environment.TickCount64 - _lastRefresh > 1000) { RefreshAll(); refreshed = true; }
+            while (true)
+            {
+                var ready = _order
+                    .Select(id => _jobs.GetValueOrDefault(id))
+                    .Where(j => j is not null && j.GetValueOrDefault("status")?.ToString() == "queued"
+                        && Convert.ToInt64(j.GetValueOrDefault("available_at") ?? 0) <= now)
+                    .OrderByDescending(j => Convert.ToInt32(j!.GetValueOrDefault("priority") ?? 0))
+                    .FirstOrDefault();
+                if (ready is null)
+                {
+                    if (refreshed) return null;
+                    RefreshAll();
+                    refreshed = true;
+                    continue;
+                }
+                // Another worker may have taken it since it was last read
+                if (!Refresh(ready["id"]!.ToString()!)) return ready;
             }
         }
 
@@ -208,15 +256,31 @@ public static class LynQueue
         public List<Dictionary<string, object?>> Failed()
         {
             lock (_lock)
-                return _jobs.Values.Where(j => j.GetValueOrDefault("status")?.ToString() == "failed")
-                    .Select(j => Progress(j["id"]!.ToString()!)!).ToList();
+            {
+                RefreshAll();
+                return _jobs.Values.ToList().Where(j => j.GetValueOrDefault("status")?.ToString() == "failed")
+                    .Select(j =>
+                    {
+                        var p = Progress(j["id"]!.ToString()!)!;
+                        p["error"] = j.GetValueOrDefault("error_detail") ?? p["error"]; // for the app and Studio, not browsers
+                        return p;
+                    }).ToList();
+            }
         }
 
-        public bool Retry(string id)
+        /// <summary>
+        /// Queues a failed job again. False for any other job: a queued or running one would run twice.
+        /// <paramref name="force"/> also takes a job left "running" by a worker that died.
+        /// </summary>
+        public bool Retry(string id, bool force = false)
         {
             lock (_lock)
             {
-                if (!_jobs.TryGetValue(id, out var rec)) return false;
+                using var held = LockStorage();
+                Refresh(id);
+                if (!_jobs.TryGetValue(id, out var rec) || _running.Contains(id)) return false;
+                string status = rec.GetValueOrDefault("status")?.ToString() ?? "";
+                if (status != "failed" && !(force && status == "running")) return false;
                 rec["status"] = "queued";
                 rec["attempts"] = 0;
                 rec["error"] = null;
@@ -233,6 +297,7 @@ public static class LynQueue
         {
             lock (_lock)
             {
+                RefreshAll();
                 int queued = 0, running = 0, completed = 0, failed = 0;
                 foreach (var j in _jobs.Values)
                 {
@@ -257,33 +322,67 @@ public static class LynQueue
             }
         }
 
-        private void Persist(Dictionary<string, object?> rec)
+        private void Persist(Dictionary<string, object?> rec, bool required = false)
         {
             if (string.IsNullOrEmpty(_storageDir)) return;
             try
             {
-                string file = Path.Combine(_storageDir, rec["id"] + ".json");
-                Lyn.Util.PrivateFiles.WriteAllText(file, LynJson.Stringify(rec));
+                string id = rec["id"]!.ToString()!;
+                string file = Path.Combine(_storageDir, id + ".json");
+                Lyn.Util.PrivateFiles.ReplaceAllText(file, LynJson.Stringify(rec));
+                var info = new FileInfo(file);
+                _seen[id] = (info.LastWriteTimeUtc, info.Length);
             }
-            catch { /* ignore */ }
+            catch when (!required) { /* kept in memory */ }
         }
 
-        private void LoadPersisted()
+        private void RefreshAll()
         {
             if (string.IsNullOrEmpty(_storageDir) || !Directory.Exists(_storageDir)) return;
-            foreach (string f in Directory.EnumerateFiles(_storageDir, "job_*.json").OrderBy(x => x, StringComparer.Ordinal))
+            _lastRefresh = Environment.TickCount64;
+            foreach (string f in Directory.EnumerateFiles(_storageDir, "job_*.json").OrderBy(x => x, StringComparer.Ordinal).ToList())
+                Refresh(Path.GetFileNameWithoutExtension(f));
+        }
+
+        // Takes over what another process wrote about a job; true when that changed something here
+        private bool Refresh(string id)
+        {
+            if (string.IsNullOrEmpty(_storageDir) || _running.Contains(id) || !JobIdRe.IsMatch(id)) return false;
+            try
             {
-                try
+                var info = new FileInfo(Path.Combine(_storageDir, id + ".json"));
+                if (!info.Exists)
                 {
-                    var rec = LynJson.ParseObject(File.ReadAllText(f, Encoding.UTF8));
-                    string? id = rec.GetValueOrDefault("id")?.ToString();
-                    if (!string.IsNullOrEmpty(id))
-                    {
-                        _jobs[id] = rec;
-                        _order.Add(id);
-                    }
+                    // Dropped by another process as an old completed job
+                    if (!_seen.Remove(id)) return false;
+                    _order.Remove(id);
+                    return _jobs.Remove(id);
                 }
-                catch { /* ignore */ }
+                var stamp = (info.LastWriteTimeUtc, info.Length);
+                if (_seen.TryGetValue(id, out var known) && known == stamp) return false;
+                var rec = LynJson.ParseObject(File.ReadAllText(info.FullName, Encoding.UTF8));
+                _seen[id] = stamp;
+                if (rec.GetValueOrDefault("id")?.ToString() != id) return false;
+                if (!_jobs.ContainsKey(id)) _order.Add(id);
+                _jobs[id] = rec;
+                if (rec.GetValueOrDefault("status")?.ToString() == "completed") Finished(id);
+                return true;
+            }
+            catch { return false; }
+        }
+
+        private void Finished(string id)
+        {
+            _finished.Enqueue(id);
+            while (_finished.Count > MaxCompleted)
+            {
+                string old = _finished.Dequeue();
+                if (_jobs.GetValueOrDefault(old)?.GetValueOrDefault("status")?.ToString() != "completed") continue;
+                _jobs.Remove(old);
+                _order.Remove(old);
+                _seen.Remove(old);
+                if (!string.IsNullOrEmpty(_storageDir))
+                    try { File.Delete(Path.Combine(_storageDir, old + ".json")); } catch { /* best effort */ }
             }
         }
 
@@ -313,6 +412,6 @@ public static class LynQueue
     public static Dictionary<string, object?>? WorkNext(long? nowMs = null) => _default.WorkNext(nowMs);
     public static int WorkAll(long? nowMs = null) => _default.WorkAll(nowMs);
     public static List<Dictionary<string, object?>> Failed() => _default.Failed();
-    public static bool Retry(string id) => _default.Retry(id);
+    public static bool Retry(string id, bool force = false) => _default.Retry(id, force);
     public static Dictionary<string, object?> Stats() => _default.Stats();
 }

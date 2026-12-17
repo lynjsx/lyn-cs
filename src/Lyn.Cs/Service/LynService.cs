@@ -127,7 +127,10 @@ public static class LynService
                 if (kv.Value < now) Seen.TryRemove(kv.Key, out _);
         }
         if (Seen.Count > MaxSeen) return false;
-        return Seen.TryAdd(sig.ToLowerInvariant(), t + skew);
+        string nonce = sig.ToLowerInvariant();
+        // With a shared cache store a signature counts once for all processes, not once for each
+        return Seen.TryAdd(nonce, t + skew)
+            && Cache.SharedCounters.Claim("lyn:service-sig:" + nonce, (int)Math.Clamp(t + skew - now + 1, 1, int.MaxValue));
     }
 
     public static object? Call(string serviceName, string fnName, List<object?>? args = null)
