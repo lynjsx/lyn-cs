@@ -216,6 +216,10 @@ public static class BrowserRuntime
         return sb.ToString();
     }
 
+    // For JSON in a <script type="application/json">: "<\!--" of EscapeInlineScript is JavaScript but no JSON, and
+    // JSON.parse refuses it, so a value with an HTML comment in it would leave its component without its state
+    internal static string EscapeInlineJson(string json) => json.Replace("<", "\\u003c");
+
     public static string EscapeInlineScript(string? js)
     {
         if (string.IsNullOrEmpty(js)) return "";

@@ -452,6 +452,9 @@ public sealed class CSharpEmitter
                     if (a.Name == "html")
                     {
                         htmlAttr = a.Kind == "string" ? LynJson.Quote(a.Value) : ReplaceStaticJsx(a.Value);
+                        // As lyn.js applyAttr: marks the content as HTML from elsewhere, so that the browser never
+                        // takes data-pe-* attributes or comments in it (sanitizers keep them) for Lyn's own
+                        parts.Add(LynJson.Quote(" data-pe-html=\"\""));
                         continue;
                     }
                     if (a.Kind == "bool")
@@ -561,6 +564,9 @@ public sealed class CSharpEmitter
                     if (a.Name == "html")
                     {
                         htmlAttr = a.Kind == "string" ? LynJson.Quote(a.Value) : ReplaceStaticJsx(a.Value);
+                        // As lyn.js applyAttr: marks the content as HTML from elsewhere, so that the browser never
+                        // takes data-pe-* attributes or comments in it (sanitizers keep them) for Lyn's own
+                        parts.Add(LynJson.Quote(" data-pe-html=\"\""));
                         continue;
                     }
                     if (a.Kind == "bool")

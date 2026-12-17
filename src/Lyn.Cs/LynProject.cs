@@ -615,7 +615,7 @@ public sealed class LynProject : IDisposable
         if (ctxSnap.Count > 0)
         {
             ctx.Modules.Add("context");
-            stateHtml = $"<script type=\"application/json\" data-pe-context>{BrowserRuntime.EscapeInlineScript(LynJson.Stringify(ctxSnap))}</script>\n" + stateHtml;
+            stateHtml = $"<script type=\"application/json\" data-pe-context>{BrowserRuntime.EscapeInlineJson(LynJson.Stringify(ctxSnap))}</script>\n" + stateHtml;
         }
 
         return BrowserRuntime.RuntimeTags(
