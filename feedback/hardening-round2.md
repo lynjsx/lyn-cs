@@ -3,8 +3,8 @@
 Second security round, after [`hardening-baseline.md`](hardening-baseline.md) (H-01 to H-35). Date: 2026-12-17, branch
 `hardening-round-2` from `main` at `e3d1fa6`.
 
-Tests are in `tests/Lyn.Cs.Tests/HardeningRound2Tests.cs`, 56 tests named after their item. They reach new members by
-reflection, so the file also compiles against the code before this round: all 56 fail there. Suite: 139 tests, 1178
+Tests are in `tests/Lyn.Cs.Tests/HardeningRound2Tests.cs`, 62 tests named after their item. They reach new members by
+reflection, so the file also compiles against the code before this round: all 62 fail there. Suite: 145 tests, 1203
 assertions, all passing (.NET SDK 11.0.101, macOS, sqlite3 and Node installed).
 
 | Item | Finding in the old code | Fix | Test |
@@ -44,6 +44,11 @@ assertions, all passing (.NET SDK 11.0.101, macOS, sqlite3 and Node installed).
 | H-47 Across processes | Service signatures and rate limits counted per process even with a shared store: a captured call ran once at each replica. | Counted in `FileStore`/`RedisStore` too (`SharedCounters.cs`). | `H-47 service signatures…` |
 | H-47 ADO connection | Requests used one `DbConnection` at the same time. A write joined another request's transaction and was lost on rollback; inserts returned each other's ids. | One at a time; a transaction keeps the connection (`LynDb.cs`). | `H-47 another request's write…` |
 | H-48 Output | A style value could add declarations. `</SCRIPT>` wasn't escaped under a Turkish locale. | Escaped; culture-invariant patterns. | `H-48 a style value…`, `H-48 </SCRIPT>…` |
+| **H-48 Markers in `html={...}`** (high) | The server never wrote `data-pe-html`, so the browser's check for it did nothing: `data-pe-id`, `data-pe-e` and `data-pe-h` in trusted HTML (sanitizers keep `data-*`) became components or got the handlers of real buttons. | Both emitters write the marker (`CSharpEmitter.cs`). | `H-48 the server marks…` |
+| **H-48 SPA navigation** (high) | Links to a download or a sandboxed answer were swapped in, and its scripts ran as the site's. Scripts the new page's nonces block ran with this page's nonce. | Pages only; nonces of the new page are checked (`nav.js`, from lyn-php). | `H-48 navigation swaps…` |
+| H-48 State JSON | `<!--` in a prop or state value was written as `<\!--`, which isn't JSON: the component stayed static, so a visitor's text could switch it off for others. | `<` is written as `\u003c` (`BrowserRuntime.cs`). | `H-48 an HTML comment…` |
+| H-48 DOM clobbering | Form controls named `getAttribute` or `closest` stopped hydration of the whole page; an element with `id="__lynZ"` broke the z-index helpers. | Native getters, plain object only (`lyn.js`, from lyn-php; `cs.js`). | `H-48 a form in…`, `H-48 an element with id…` |
+| H-48 Row handlers | `data-pe-re` in `html={...}` ran the row's handlers, and a clobbering form could hang the walk. Not reachable here: this port compiles lists without row templates. | Fixed in the shared runtime all the same (`blocks.js`, from lyn-php). | `H-48 html={...} content can't…` |
 | H-49 RPC | `NaN`, `Infinity`, `1e999` and overflowing numbers reached functions. `[Auth]` of a `[Service]` function wasn't checked before the call was signed and sent. | 400; checked first (`ServerRegistry.cs`, `LynRequest.cs`). | `H-49 …` (3) |
 | H-50 Build files | The `csc` fallback built in a shared temp folder and could overwrite the project's own source. In production, the browser runtime could come from the working directory or its parents. | Private folder, copied names; built-in files only. | `H-50 …` (2) |
 | H-52 CI and package | Actions pinned to tags; the checkout kept its token; the dll held the build machine's path. | Commits, `persist-credentials: false`, `PathMap`. | `H-52 …` |
@@ -62,6 +67,7 @@ assertions, all passing (.NET SDK 11.0.101, macOS, sqlite3 and Node installed).
 - H-40: there are no webhooks and no `traceparent` handling in this port.
 - H-49: unknown and private RPC names get the same 404; batches of at most 50, guards and limits per call.
 - H-50: compiled code is never loaded back from disk. H-51: no absolute URL is built from `Host`.
+- H-48: `data` (as in `<object data>`) was already checked as a URL, on the server and in the browser.
 - Static files, storage paths, SQL identifiers, token purposes and redirects (round 1) held.
 
 ## Upgrade notes
@@ -79,6 +85,7 @@ The full list is in [`docs/limits.md`](../docs/limits.md#10-upgrading-hardening-
 - `LynQueue.Retry` takes failed jobs only; production shows "Job failed".
 - `LynDb.ConnectAdo` runs one statement at a time, and a transaction keeps the connection.
 - With a shared cache store that is down, signed service calls are refused.
+- Lyn components inside an `html={...}` string stay static.
 
 ## Left open
 
@@ -90,6 +97,8 @@ The full list is in [`docs/limits.md`](../docs/limits.md#10-upgrading-hardening-
 - **The per-account login limit** lets someone keep an admin from signing in from a new address. Addresses that signed
   in before still can, until the server restarts.
 - **An open raw `BEGIN`** on an ADO connection blocks other requests until it ends. Use `Transaction(...)`.
+- **`rawHtml(...)` as a child, and HTML a Razor host writes itself,** have no element of their own to mark, so `data-pe-*` in
+  them is still taken for Lyn's. Use `html={...}` for HTML from elsewhere.
 - **SMTP and Redis replies** have timeouts but no size limit: the servers are the operator's own.
 - **Not tested:** Windows, and a real ADO.NET driver (the tests use a small fake connection, as the suite has no
   packages) or Redis server.

@@ -220,6 +220,12 @@ Nothing here changes your `.lyncs` code for most apps. Check these points first:
 - Invalid response header names are dropped with a log line, and an invalid cookie name throws.
 - IPv6 clients are rate-limited by `/64` network.
 
+**In the browser**
+
+- Elements with `html={...}` carry a `data-pe-html` attribute. `data-pe-*` attributes and comments in that HTML are ignored, so Lyn components rendered to a string and passed to `html={...}` stay static.
+- SPA navigation leaves downloads and answers with `Content-Security-Policy: sandbox` to the browser. If the new page's own policy has script nonces, only its scripts with such a nonce run.
+- A component now works in the browser when one of its values contains `<!--`. Before, its state couldn't be read and it stayed static.
+
 **Data, jobs and services**
 
 - With `FileStore` or `RedisStore`, rate limits, Admin login limits and service replay checks are shared between processes. If the store is down, signed service calls are refused.
