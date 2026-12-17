@@ -14,8 +14,21 @@ public interface ITokenRevocations
     bool IsRevoked(string jti);
 }
 
-public sealed class FileTokenRevocations : ITokenRevocations
+/// <summary>A revocation store that can also end every token a user was given before a moment (LynAuth.RevokeUserTokens).</summary>
+public interface IUserTokenRevocations : ITokenRevocations
 {
+    /// <summary>Tokens for this user issued at or before this moment (Unix milliseconds) are refused.</summary>
+    void RevokeUser(string userId, long issuedAtOrBeforeUnixMs);
+    long UserRevokedAt(string userId);
+}
+
+/// <summary>
+/// Revoked tokens in a JSON file. Several processes may share it: a change is made under a lock file and replaces the
+/// file in one step. A file that can't be read counts every token as revoked, instead of none.
+/// </summary>
+public sealed class FileTokenRevocations : IUserTokenRevocations
+{
+    private const string UserPrefix = "user:";
     private readonly string _path;
     private readonly object _lock = new();
 
@@ -28,36 +41,57 @@ public sealed class FileTokenRevocations : ITokenRevocations
 
     public void Revoke(string jti, long expiresAtUnix)
     {
-        lock (_lock)
-        {
-            var map = ReadAll();
-            long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-            foreach (var k in map.Where(kv => kv.Value < now).Select(kv => kv.Key).ToList()) map.Remove(k);
-            map[jti] = expiresAtUnix;
-            Lyn.Util.PrivateFiles.WriteAllText(_path, LynJson.Stringify(map));
-        }
+        Change(map => map[jti] = expiresAtUnix);
     }
 
     public bool IsRevoked(string jti)
     {
+        Dictionary<string, long> map;
         lock (_lock)
         {
-            var map = ReadAll();
-            return map.TryGetValue(jti, out long exp) && exp >= DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            try { map = ReadAll(); }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"[lyn] token revocations can't be read, refusing all tokens: {Lyn.Http.LynResponse.LogSafe(ex.Message)}");
+                return true;
+            }
+        }
+        return map.TryGetValue(jti, out long exp) && exp >= DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+    }
+
+    public void RevokeUser(string userId, long issuedAtOrBeforeUnixMs) =>
+        Change(map => map[UserPrefix + userId] = Math.Max(issuedAtOrBeforeUnixMs, map.GetValueOrDefault(UserPrefix + userId)));
+
+    public long UserRevokedAt(string userId)
+    {
+        lock (_lock)
+        {
+            try { return ReadAll().GetValueOrDefault(UserPrefix + userId); }
+            catch { return long.MaxValue; }
         }
     }
 
+    private void Change(Action<Dictionary<string, long>> change)
+    {
+        lock (_lock)
+        {
+            using var held = Lyn.Util.PrivateFiles.Lock(_path + ".lock", TimeSpan.FromSeconds(10));
+            var map = ReadAll();
+            long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            foreach (var k in map.Where(kv => kv.Value < now && !kv.Key.StartsWith(UserPrefix, StringComparison.Ordinal)).Select(kv => kv.Key).ToList())
+                map.Remove(k);
+            change(map);
+            Lyn.Util.PrivateFiles.ReplaceAllText(_path, LynJson.Stringify(map));
+        }
+    }
+
+    // Throws when the file is there but can't be read: the callers refuse, rather than forget what was revoked
     private Dictionary<string, long> ReadAll()
     {
         var outMap = new Dictionary<string, long>(StringComparer.Ordinal);
         if (!File.Exists(_path)) return outMap;
-        try
-        {
-            var raw = LynJson.ParseObject(File.ReadAllText(_path, Encoding.UTF8));
-            foreach (var kv in raw)
-                if (kv.Value is not null) outMap[kv.Key] = Convert.ToInt64(kv.Value);
-        }
-        catch { /* ignore */ }
+        using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(_path, Encoding.UTF8));
+        foreach (var p in doc.RootElement.EnumerateObject()) outMap[p.Name] = p.Value.GetInt64();
         return outMap;
     }
 }
@@ -93,6 +127,7 @@ public static class LynAuth
     private static readonly List<Dictionary<string, object?>> RegisteredUsers = new();
     private static readonly object UsersLock = new();
     private static readonly ConcurrentDictionary<string, long> MemRevocations = new(StringComparer.Ordinal);
+    private static readonly ConcurrentDictionary<string, long> MemUserRevocations = new(StringComparer.Ordinal);
     private static ITokenRevocations? _tokenRevocations;
 
     private static readonly AsyncLocal<object?> CurrentUserOverride = new();
@@ -229,7 +264,7 @@ public static class LynAuth
         }
         catch (Exception ex)
         {
-            Console.Error.WriteLine("[lyn] password rehash failed: " + ex.Message);
+            Console.Error.WriteLine("[lyn] password rehash failed: " + Lyn.Http.LynResponse.LogBlock(ex.Message));
         }
     }
 
@@ -280,13 +315,41 @@ public static class LynAuth
         if (row is null) return copy;
         foreach (var kv in row)
         {
-            if (kv.Key.Equals(PasswordColumn, StringComparison.OrdinalIgnoreCase)
-                || kv.Key.Equals("password", StringComparison.OrdinalIgnoreCase)
-                || kv.Key.Equals("password_hash", StringComparison.OrdinalIgnoreCase))
-                continue;
+            if (IsCredentialColumn(kv.Key)) continue;
             copy[kv.Key] = kv.Value;
         }
         return copy;
+    }
+
+    private static readonly HashSet<string> CredentialColumns = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "password", "password_salt", "remember_token", "reset_token", "password_reset_token", "api_token", "api_key",
+        "two_factor_recovery_codes", "recovery_codes"
+    };
+
+    // Columns that sign someone in: the row goes to the browser (session payloads, Admin, Studio's account list)
+    private static bool IsCredentialColumn(string key) =>
+        key.Equals(PasswordColumn, StringComparison.OrdinalIgnoreCase)
+        || CredentialColumns.Contains(key)
+        || key.EndsWith("_hash", StringComparison.OrdinalIgnoreCase)
+        || key.EndsWith("_secret", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>The stored row of an account, password included; null when there is none.</summary>
+    internal static Dictionary<string, object?>? StoredAccount(string id)
+    {
+        if (LynDb.HasConnection() && LynDb.HasTable(TableName))
+        {
+            var row = LynDb.Table(TableName).Where(IdColumn, id).First();
+            if (row is not null) return row;
+        }
+        return RegisteredUsersRaw().FirstOrDefault(u => string.Equals(u.GetValueOrDefault(IdColumn)?.ToString(), id, StringComparison.Ordinal));
+    }
+
+    /// <summary>Changes when the account's password does; says nothing about it without the app secret.</summary>
+    internal static string PasswordFingerprint(Dictionary<string, object?> row)
+    {
+        string stored = (row.GetValueOrDefault(PasswordColumn) ?? row.GetValueOrDefault("password_hash"))?.ToString() ?? "";
+        return HmacHex("password-fingerprint:" + stored, Secret())[..32];
     }
 
     public static string Secret()
@@ -373,7 +436,7 @@ public static class LynAuth
     /// <summary>Purpose of the Lyn Admin session cookie.</summary>
     public const string AdminPurpose = "admin";
 
-    private static readonly HashSet<string> ReservedClaims = new(StringComparer.Ordinal) { "_exp", "_aud", "_jti" };
+    private static readonly HashSet<string> ReservedClaims = new(StringComparer.Ordinal) { "_exp", "_aud", "_jti", "_iat" };
 
     /// <summary>
     /// Signs claims for one purpose ("session", "api", "admin", "password-reset", ...). The token carries the
@@ -387,6 +450,7 @@ public static class LynAuth
         foreach (var kv in claims) if (!ReservedClaims.Contains(kv.Key)) data[kv.Key] = kv.Value;
         data["_aud"] = purpose.Trim();
         data["_jti"] = Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
+        data["_iat"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         data["_exp"] = DateTimeOffset.UtcNow.ToUnixTimeSeconds() + Math.Max(1, ttlSeconds);
         string b64 = Base64UrlEncode(Encoding.UTF8.GetBytes(LynJson.Stringify(data)));
         string sig = HmacHex(b64, Secret());
@@ -400,7 +464,7 @@ public static class LynAuth
         if (parsed is null) return null;
         if (parsed.GetValueOrDefault("_aud") as string != purpose) return null;
         string? jti = parsed.GetValueOrDefault("_jti") as string;
-        if (string.IsNullOrEmpty(jti) || IsRevoked(jti)) return null;
+        if (string.IsNullOrEmpty(jti) || IsRevoked(jti) || IsUserRevoked(parsed)) return null;
         foreach (string k in ReservedClaims) parsed.Remove(k);
         return parsed;
     }
@@ -459,6 +523,38 @@ public static class LynAuth
             MemRevocations[jti] = exp;
             PruneRevocations();
         }
+    }
+
+    /// <summary>
+    /// Ends every session, Bearer and Admin token this app signed for a user so far, on every device: call it when the
+    /// password changes, the account is blocked or its role is lowered. The user is the token's IdColumn ("id") claim.
+    /// Kept in the store set with SetTokenRevocations when that supports it, else in this process only.
+    /// </summary>
+    public static void RevokeUserTokens(object userId)
+    {
+        string uid = userId.ToString()!.Trim();
+        if (uid.Length == 0) throw new ArgumentException("User id is required", nameof(userId));
+        long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        if (_tokenRevocations is IUserTokenRevocations store) store.RevokeUser(uid, now);
+        else
+        {
+            if (_tokenRevocations is not null)
+                Console.Error.WriteLine("[lyn] RevokeUserTokens: the configured store has no IUserTokenRevocations, so this is known to this process only");
+            MemUserRevocations[uid] = now;
+        }
+        // A token signed right after this (the new session of the device that changed the password) counts as newer
+        while (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() <= now) Thread.Sleep(1);
+    }
+
+    private static bool IsUserRevoked(Dictionary<string, object?> claims)
+    {
+        string? uid = (claims.GetValueOrDefault(IdColumn) ?? claims.GetValueOrDefault("id"))?.ToString()?.Trim();
+        if (string.IsNullOrEmpty(uid)) return false;
+        long at = MemUserRevocations.GetValueOrDefault(uid);
+        if (_tokenRevocations is IUserTokenRevocations store) at = Math.Max(at, store.UserRevokedAt(uid));
+        if (at == 0) return false;
+        // Tokens signed before this version carry no issue time: they count as older
+        return claims.GetValueOrDefault("_iat") is not { } iat || Convert.ToInt64(iat) <= at;
     }
 
     private static void PruneRevocations()
@@ -548,6 +644,7 @@ public static class LynAuth
         _tokenRevocations = null;
         Gates.Clear();
         MemRevocations.Clear();
+        MemUserRevocations.Clear();
         lock (UsersLock) RegisteredUsers.Clear();
         CurrentUserOverride.Value = null;
         HasOverride.Value = false;

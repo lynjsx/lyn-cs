@@ -29,15 +29,18 @@ public static class Permissions
     public const string TableGroupRoles = "lyn_group_roles";
     public const string TableUserRoles = "lyn_user_roles";
 
-    private static readonly Regex ValidPermKeyRe = new(@"^[a-z0-9][a-z0-9._:*-]{0,188}$", RegexOptions.Compiled);
+    private static readonly Regex ValidPermKeyRe = new(@"^[a-z0-9][a-z0-9._:*-]{0,188}\z", RegexOptions.Compiled);
     private static readonly Regex JsxPermAttrRe = new(@"<([A-Za-z][A-Za-z0-9_.:-]*)\b[^>]*?\bpermission\s*=\s*(?:""([^""]+)""|'([^']+)')", RegexOptions.Singleline | RegexOptions.Compiled);
     private static readonly Regex CallPermRe = new(@"(?:\b(?:isAllowed|is_allowed)|Permissions\.Allowed)\s*\(\s*(?:""([^""]+)""|'([^']+)')", RegexOptions.Compiled);
     private static readonly Regex SlugBadRe = new(@"[^a-z0-9]+", RegexOptions.Compiled);
 
     private static readonly ConcurrentDictionary<string, Dictionary<string, object?>> DefinedMap = new(StringComparer.Ordinal);
     private static volatile Func<object?, List<string>>? _resolver;
-    private static volatile List<string>? _grantedOverride;
-    private static readonly ConcurrentDictionary<string, List<string>> Cache = new(StringComparer.Ordinal);
+    // Per request / async flow: as one value for the process, a Grant during one request granted it to everyone
+    private static readonly AsyncLocal<List<string>?> GrantedOverride = new();
+    private static readonly ConcurrentDictionary<string, (List<string> Keys, long At)> Cache = new(StringComparer.Ordinal);
+    // Another process may change roles in the shared database: grants read from it are used this long
+    private const long CacheTtlMs = 30_000;
     private static volatile bool _tablesEnsured;
 
     // Thread-safe in-memory fallback store when no LynDb connection is attached
@@ -102,17 +105,13 @@ public static class Permissions
         ClearCache();
     }
 
-    public static void Grant(params string[]? permissions)
-    {
-        _grantedOverride = permissions is null ? null : NormalizeList(permissions);
-        ClearCache();
-    }
+    /// <summary>Replaces the current user's permissions for the rest of this request (or async flow); null ends it.
+    /// For permissions that hold for every request, use ResolveUsing.</summary>
+    public static void Grant(params string[]? permissions) =>
+        GrantedOverride.Value = permissions is null ? null : NormalizeList(permissions);
 
-    public static void Grant(IEnumerable<string>? permissions)
-    {
-        _grantedOverride = permissions is null ? null : NormalizeList(permissions);
-        ClearCache();
-    }
+    public static void Grant(IEnumerable<string>? permissions) =>
+        GrantedOverride.Value = permissions is null ? null : NormalizeList(permissions);
 
     public static void ClearCache() => Cache.Clear();
 
@@ -128,7 +127,7 @@ public static class Permissions
     {
         DefinedMap.Clear();
         _resolver = null;
-        _grantedOverride = null;
+        GrantedOverride.Value = null;
         Cache.Clear();
         _tablesEnsured = false;
         lock (MemLock)
@@ -166,7 +165,7 @@ public static class Permissions
 
     public static List<string> EffectivePermissions()
     {
-        var ov = _grantedOverride;
+        var ov = GrantedOverride.Value;
         if (ov is not null) return new List<string>(ov);
         return EffectivePermissions(LynAuth.User());
     }
@@ -176,15 +175,15 @@ public static class Permissions
         object? target = user ?? LynAuth.User();
         var res = _resolver;
         if (res is not null) return NormalizeList(res(target));
-        var ov = _grantedOverride;
+        var ov = GrantedOverride.Value;
         if (ov is not null) return new List<string>(ov);
         if (target is null) return new List<string>();
 
         object? inline = ExtractField(target, "permissions");
         // Inline grants are part of the user value itself, which the id/role key doesn't capture: not cached
         string? cacheKey = inline is null ? UserCacheKey(target) : null;
-        if (cacheKey is not null && Cache.TryGetValue(cacheKey, out var cached))
-            return new List<string>(cached);
+        if (cacheKey is not null && Cache.TryGetValue(cacheKey, out var cached) && Environment.TickCount64 - cached.At < CacheTtlMs)
+            return new List<string>(cached.Keys);
 
         var perms = new List<string>();
         if (inline is IEnumerable en && inline is not string)
@@ -222,13 +221,17 @@ public static class Permissions
         }
 
         var result = NormalizeList(perms);
-        if (cacheKey is not null) Cache[cacheKey] = result;
+        if (cacheKey is not null)
+        {
+            if (Cache.Count > 10_000) Cache.Clear();
+            Cache[cacheKey] = (result, Environment.TickCount64);
+        }
         return new List<string>(result);
     }
 
     public static bool IsActive()
     {
-        if (_resolver is not null || _grantedOverride is not null || !DefinedMap.IsEmpty) return true;
+        if (_resolver is not null || GrantedOverride.Value is not null || !DefinedMap.IsEmpty) return true;
         if (UseDb()) return HasTables();
         lock (MemLock) return MemRoles.Count > 0 || MemGroups.Count > 0 || MemPerms.Count > 0;
     }
@@ -357,6 +360,8 @@ public static class Permissions
             EnsureTables();
             var upd = new Dictionary<string, object?> { ["name"] = cleanName, ["description"] = description ?? "", ["updated_at"] = NowTs() };
             if (!string.IsNullOrWhiteSpace(slug)) upd["slug"] = Slugify(slug);
+            // Permissions written for a role id that doesn't exist yet would go to whichever role gets that id later
+            if (GetRole(id) is null) throw new ArgumentException($"Role #{id} not found");
             LynDb.Table(TableRoles).Where("id", id).Update(upd);
             if (normPerms is not null) SetRolePermissions(id, normPerms);
             ClearCache();
@@ -500,6 +505,7 @@ public static class Permissions
             EnsureTables();
             var upd = new Dictionary<string, object?> { ["name"] = cleanName, ["description"] = description ?? "", ["updated_at"] = NowTs() };
             if (!string.IsNullOrWhiteSpace(slug)) upd["slug"] = Slugify(slug);
+            if (!LynDb.Table(TableGroups).Where("id", id).Exists()) throw new ArgumentException($"Group #{id} not found");
             LynDb.Table(TableGroups).Where("id", id).Update(upd);
             if (roleIds is not null)
             {
@@ -818,7 +824,7 @@ public static class Permissions
     private static List<string> NormalizeList(IEnumerable<string> list) =>
         list.Select(NormalizeKey).Where(k => k.Length > 0).Distinct(StringComparer.Ordinal).OrderBy(x => x, StringComparer.Ordinal).ToList();
 
-    private static object? ExtractField(object target, string field)
+    internal static object? ExtractField(object target, string field)
     {
         if (target is IDictionary d)
         {
