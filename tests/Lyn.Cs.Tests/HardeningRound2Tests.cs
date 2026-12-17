@@ -1024,6 +1024,161 @@ public static class HardeningRound2Tests
             AssertEqual(200, Send("/_lyn/rpc", "{\"fn\":\"echo\",\"args\":[1e30]}").Status);
             AssertEqual(400, Send("/_lyn/rpc", "{\"fn\":\"echo\",\"args\":[1e999]}").Status);
         });
+        LynReset.All();
+
+        const string Gate = "using Lyn.Http;\npublic sealed class GateMw : ILynMiddleware {\n"
+            + "  public LynResponse Handle(LynRequest req, System.Func<LynRequest, LynResponse> next) {\n"
+            + "    if (req.Header(\"x-pass\") != \"1\") return LynResponse.Json(new System.Collections.Generic.Dictionary<string, object?> { [\"error\"] = \"gate closed\" }, 403);\n"
+            + "    var res = next(req); return res.WithHeader(\"X-Gate\", res.Status.ToString());\n  }\n}\n";
+
+        Test("H-13 [Middleware] runs on pages, layouts, endpoints, server functions and in the Admin Console", () =>
+        {
+            string dir = NewApp("[Middleware(typeof(GateMw))]\npublic LynNode Home() => <p>secret page</p>;\n",
+                "[Middleware(typeof(GateMw))]\npublic string hidden() => \"secret rpc\";\n"
+                + "[Middleware(typeof(GateMw))]\npublic string broken() { throw new LynErrors.HttpError(\"full\", 409); }\n"
+                + "[Route(\"/api/hidden\", \"GET\")]\n[Middleware(typeof(GateMw))]\n[Admin(Title = \"Hidden\")]\npublic Dict hiddenApi() => dict(\"v\", \"secret api\");\n");
+            Directory.CreateDirectory(Path.Combine(dir, "src"));
+            File.WriteAllText(Path.Combine(dir, "src", "GateMw.cs"), Gate);
+            Directory.CreateDirectory(Path.Combine(dir, "ui", "pages", "staff"));
+            File.WriteAllText(Path.Combine(dir, "ui", "pages", "staff", "layout.lyncs"), "[Middleware(typeof(GateMw))]\npublic LynNode StaffLayout(LynNode children) => <main>{children}</main>;\n");
+            File.WriteAllText(Path.Combine(dir, "ui", "pages", "staff", "list.lyncs"), "public LynNode StaffList() => <p>secret list</p>;\n");
+            var app = LynApp.FromDir(dir);
+            app.Admin(new AdminPanel.Config { Guard = _ => true });
+            LynResponse Send(string method, string path, string body, bool pass) => app.Handle(new LynRequest(method, path, "",
+                H("Content-Type", "application/json", "X-Lyn-Rpc", "1", "X-Lyn-Admin", "1", "Host", "localhost", "X-Pass", pass ? "1" : "0"), Encoding.UTF8.GetBytes(body), "127.0.0.1"));
+            foreach (var (method, path, body, secret) in new[]
+            {
+                ("GET", "/", "", "secret page"), ("GET", "/staff/list", "", "secret list"), ("GET", "/api/hidden", "", "secret api"),
+                ("POST", "/_lyn/rpc", "{\"fn\":\"hidden\",\"args\":[]}", "secret rpc"),
+                ("POST", "/_lyn/rpc", "{\"batch\":[{\"fn\":\"hidden\",\"args\":[]}]}", "secret rpc"),
+                ("POST", "/_lyn/admin/api/invoke", "{\"id\":\"" + AdminId(app, "Hidden") + "\",\"args\":{}}", "secret api")
+            })
+            {
+                var no = Send(method, path, body, false);
+                AssertNotContains(no.Body(), secret, $"{method} {path} {body} skipped the middleware");
+                if (!body.Contains("batch")) AssertEqual(403, no.Status, path);
+                AssertContains(no.Body(), "gate closed", path);
+                AssertContains(Send(method, path, body, true).Body(), secret, path);
+            }
+            AssertEqual("200", Send("GET", "/api/hidden", "", true).Headers.GetValueOrDefault("X-Gate"));
+            var failed = Send("POST", "/_lyn/rpc", "{\"fn\":\"broken\",\"args\":[]}", true);
+            AssertEqual(409, failed.Status);
+            AssertContains(failed.Body(), "full");
+        });
+        LynReset.All();
+
+        Test("H-13 [Auth] on a layout or on a component inside a page is checked", () =>
+        {
+            string dir = NewApp("[Auth(\"admin\")]\npublic LynNode Totals() => <b>secret totals</b>;\npublic LynNode Home() => <div>open<Totals /></div>;\n");
+            Directory.CreateDirectory(Path.Combine(dir, "ui", "pages", "staff"));
+            File.WriteAllText(Path.Combine(dir, "ui", "pages", "staff", "layout.lyncs"), "[Auth]\npublic LynNode StaffLayout(LynNode children) => <main>{children}</main>;\n");
+            File.WriteAllText(Path.Combine(dir, "ui", "pages", "staff", "list.lyncs"), "public LynNode StaffList() => <p>secret list</p>;\n");
+            LynAuth.DefineGate("admin", u => u is Dictionary<string, object?> m && Equals(m.GetValueOrDefault("role"), "boss"));
+            var app = LynApp.FromDir(dir);
+            var home = new LynAppTester(app).Get("/");
+            home.AssertOk().AssertSee("open").AssertDontSee("secret totals");
+            new LynAppTester(app).ActingAs(Map("id", 1, "role", "user")).Get("/").AssertDontSee("secret totals");
+            new LynAppTester(app).ActingAs(Map("id", 1, "role", "boss")).Get("/").AssertSee("secret totals");
+            AssertEqual(401, new LynAppTester(app).Get("/staff/list").Status);
+            new LynAppTester(app).ActingAs(Map("id", 1, "role", "user")).Get("/staff/list").AssertSee("secret list");
+        });
+        LynReset.All();
+
+        Test("H-13 guards that would be ignored are compile errors", () =>
+        {
+            const string fn = "public object wipe() => 1;\n";
+            foreach (var (source, want) in new[]
+            {
+                ("[Route(\"/api/a\"), Auht(\"admin\")]\n" + fn, "Auht"),
+                ("[Auth]\npublic int Count = 1;\n" + fn, "[Auth]"),
+                ("[Permission(\"a.b\")]\n[Obsolete]\n" + fn, "[Permission]"),
+                (fn + "[Auth]\n", "[Auth]"),
+                ("[RateLimit(\"5/min\")]\n" + fn, "5/min"),
+                ("[RateLimit(Maximum = 5)]\n" + fn, "Maximum"),
+                ("[Permission(Label = \"See it\")]\n" + fn, "key"),
+                ("[Permission(\"a.view\", \"b.view\")]\n" + fn, "b.view"),
+                ("[Permission(\"a.view\", Enforced = true)]\n" + fn, "Enforced"),
+                ("[Auth(\"staff\", \"admin\")]\n" + fn, "one ability"),
+                ("[Middleware]\n" + fn, "class"),
+                ("[Middleware(typeof(NoSuchMw))]\n" + fn, "NoSuchMw"),
+                ("[Middleware(typeof(System.Text.StringBuilder))]\n" + fn, "ILynMiddleware"),
+                ("[Admin(Title = \"Wipe\", Abilty = \"superuser\")]\n" + fn, "Abilty"),
+                ("[RateLimit(Max = 5)]\npublic LynNode Box() => <i>x</i>;\npublic LynNode View() => <Box />;\n", "neither a page nor a layout")
+            })
+            {
+                var e = AssertThrows<LynErrors.CompileError>(() => LynApp.FromDir(NewApp(apiSource: source)), source);
+                AssertContains(e.Message, want, source);
+            }
+            // As documented, and as C# writes named arguments
+            var app = LynApp.FromDir(NewApp(apiSource: "[Route(\"/api/a\", \"GET\"), RateLimit(max: 1, per: 600)]\npublic object a() => 1;\n"
+                + "[Auth(\"admin\")]\n[Permission(\"a.b\", Label = \"A = B, c\", Group = \"G\", Enforce = false)]\n[RateLimit(Max = 30, Per = 60)]\n" + fn));
+            AssertEqual(200, new LynAppTester(app).Get("/api/a").Status);
+            AssertEqual(429, new LynAppTester(app).Get("/api/a").Status);
+        });
+        LynReset.All();
+
+        Test("H-45 the guard for all server functions also holds in the Admin Console", () =>
+        {
+            var app = LynApp.FromDir(NewApp("public LynNode Home() => <button onClick={() => adminWipe()}>x</button>;\n[Admin(Title = \"Wipe\")]\npublic string adminWipe() => \"wiped\";\n"));
+            app.Admin(new AdminPanel.Config { Guard = _ => true });
+            ServerRegistry.Configure((name, _) => name != "adminWipe");
+            var res = app.Handle(new LynRequest("POST", "/_lyn/admin/api/invoke", "", H("Content-Type", "application/json", "X-Lyn-Admin", "1", "Host", "localhost"),
+                Encoding.UTF8.GetBytes("{\"id\":\"" + AdminId(app, "Wipe") + "\",\"args\":{}}"), "127.0.0.1"));
+            AssertEqual(403, res.Status, res.Body());
+        });
+        LynReset.All();
+
+        Test("H-45 a user signed in while the program starts isn't every visitor's user", () =>
+        {
+            var app = LynApp.FromDir(NewApp("public LynNode Home() => <p>user:{str(get(LynAuth.User(), \"name\"))}</p>;\n"));
+            LynAuth.Impersonate(Map("id", 1, "name", "Root"));
+            var server = new DevServer(app, "127.0.0.1", 0);
+            server.Start();
+            try
+            {
+                string page = RawRequest(server.Port, "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+                AssertContains(page, "user:");
+                AssertNotContains(page, "Root");
+            }
+            finally { server.Stop(); LynAuth.Logout(); }
+
+            LynAuth.Impersonate(Map("id", 1, "name", "Root"));
+            var b = WebApplication.CreateBuilder();
+            b.Logging.ClearProviders();
+            b.WebHost.ConfigureKestrel(k => k.Listen(IPAddress.Loopback, 0));
+            var web = b.Build();
+            var adapter = new AspNetCoreAdapter(app);
+            web.Run(async ctx => await adapter.TryHandleHttpContextAsync(ctx));
+            web.StartAsync().GetAwaiter().GetResult();
+            try
+            {
+                using var http = new HttpClient();
+                AssertNotContains(http.GetStringAsync(web.Urls.First()).GetAwaiter().GetResult(), "Root", "under Kestrel");
+            }
+            finally { web.StopAsync().GetAwaiter().GetResult(); LynAuth.Logout(); }
+        });
+        LynReset.All();
+
+        Test("H-38 one mail recipient field is one recipient", () =>
+        {
+            var sent = LynMail.Fake();
+            foreach (string to in new[] { "me@x.test, other@y.test", "me@x.test;other@y.test", "Me <me@x.test> <other@y.test>", "me@x.test other@y.test" })
+            {
+                AssertThrows<ArgumentException>(() => LynMail.Send(to, "Hi", text: "x"), to);
+                AssertThrows<ArgumentException>(() => LynMail.Queue(to, "Hi", text: "x"), to);
+            }
+            foreach (string to in new[] { "me@x.test", "Me <me@x.test>", "\"Doe, \\\"J\\\" @home\" <me@x.test>" }) LynMail.Send(to, "Hi", text: "x");
+            AssertEqual(3, sent.Sent().Count);
+        });
+        LynReset.All();
+    }
+
+    private static string AdminId(LynApp app, string title)
+    {
+        var res = app.Handle(new LynRequest("GET", "/_lyn/admin/api/schema", "", H("X-Lyn-Admin", "1", "Host", "localhost"), Array.Empty<byte>(), "127.0.0.1"));
+        var m = Regex.Match(res.Body(), "\"id\":\"([^\"]+)\"[^{}]*\"title\":\"" + title + "\"");
+        if (!m.Success) m = Regex.Match(res.Body(), "\"title\":\"" + title + "\"[^{}]*\"id\":\"([^\"]+)\"");
+        return m.Success ? m.Groups[1].Value : throw new Exception("no admin item " + title + ": " + res.Body());
     }
 
     /// <summary>A DbConnection that keeps committed statements, and writes made during a transaction until it commits.</summary>
