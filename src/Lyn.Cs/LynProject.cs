@@ -19,7 +19,8 @@ public sealed class LynProject : IDisposable
     public sealed record CompEntry(
         string Name, object Instance, MethodInfo Method, string Js, JsEmitter.CompMeta? Meta,
         string File, int Line, Analyzer.RouteAnn? Route, Analyzer.AuthAnn? Auth,
-        List<Analyzer.PermissionAnn> Permissions, List<Analyzer.Param> Params, Analyzer.RateLimitAnn? RateLimit = null);
+        List<Analyzer.PermissionAnn> Permissions, List<Analyzer.Param> Params, Analyzer.RateLimitAnn? RateLimit = null,
+        IReadOnlyList<Http.ILynMiddleware>? Middlewares = null);
 
     public sealed record PageRoute(
         string Pattern, Regex Regex, List<string> ParamNames, string Comp,
@@ -29,12 +30,12 @@ public sealed class LynProject : IDisposable
         string Pattern, Regex Regex, List<string> ParamNames, List<string> Methods,
         string Name, object Instance, MethodInfo Method, List<Analyzer.Param> FnParams,
         Analyzer.AuthAnn? Auth, Analyzer.RateLimitAnn? RateLimit, List<Analyzer.PermissionAnn> Permissions,
-        AdminMeta? Admin, string DocSummary, string File, int Line);
+        AdminMeta? Admin, string DocSummary, string File, int Line, IReadOnlyList<Http.ILynMiddleware>? Middlewares = null);
 
     public sealed record AdminFnEntry(
         string Name, object Instance, MethodInfo Method, List<Analyzer.Param> Params,
         Analyzer.AuthAnn? Auth, Analyzer.RateLimitAnn? RateLimit, List<Analyzer.PermissionAnn> Permissions,
-        AdminMeta? Admin, string DocSummary, string File, int Line);
+        AdminMeta? Admin, string DocSummary, string File, int Line, IReadOnlyList<Http.ILynMiddleware>? Middlewares = null);
 
     public sealed record RenderResult(
         string Html, int Status, Dictionary<string, string> Headers,
@@ -225,7 +226,8 @@ public sealed class LynProject : IDisposable
                     cf.Meta.TryGetValue(cd.Name, out var meta);
                     _components[cd.Name] = new CompEntry(
                         cd.Name, instance, method, js ?? "", meta, path, cd.Line,
-                        cd.Route, cd.Auth, cd.Permissions, cd.Params, cd.RateLimit);
+                        cd.Route, cd.Auth, cd.Permissions, cd.Params, cd.RateLimit,
+                        CreateMiddlewares(type, cd.Name, cd.Line, cd.Middlewares, path));
 
                     if (cd.Route is not null)
                     {
@@ -267,7 +269,7 @@ public sealed class LynProject : IDisposable
                         _endpoints.Add(new EndpointRoute(
                             fn.Route.Path, pat.Regex, pat.Names, fn.Route.Methods, fn.Name,
                             instance, m, fn.Params, fn.Auth, fn.RateLimit, fn.Permissions,
-                            fn.Admin, fn.DocSummary, path, fn.Line));
+                            fn.Admin, fn.DocSummary, path, fn.Line, CreateMiddlewares(type, fn.Name, fn.Line, fn.Middlewares, path)));
                     }
                     else if (!fn.IsPrivate)
                     {
@@ -275,21 +277,55 @@ public sealed class LynProject : IDisposable
                         {
                             _adminOnlyFunctions.Add(new AdminFnEntry(
                                 fn.Name, instance, m, fn.Params, fn.Auth, fn.RateLimit,
-                                fn.Permissions, fn.Admin, fn.DocSummary, path, fn.Line));
+                                fn.Permissions, fn.Admin, fn.DocSummary, path, fn.Line, CreateMiddlewares(type, fn.Name, fn.Line, fn.Middlewares, path)));
                         }
                         else
                         {
                             ServerRegistry.Register(new ServerRegistry.Entry(
                                 fn.Name, instance, m, fn.Params, fn.Auth, fn.RateLimit, fn.Service,
-                                fn.Permissions, fn.Admin, fn.DocSummary, path, fn.Line));
+                                fn.Permissions, fn.Admin, fn.DocSummary, path, fn.Line, CreateMiddlewares(type, fn.Name, fn.Line, fn.Middlewares, path)));
                         }
                     }
                 }
             }
 
+            CheckGuardsApply();
+
             // Sort routes: explicit first, static segments before params, catch-all last
             _pageRoutes.Sort(ComparePageRoutes);
             VersionHash = FileCompiler.Sha1Hex(string.Join("|", hashes) + "|" + BrowserRuntime.Version())[..12];
+        }
+    }
+
+    private static IReadOnlyList<Http.ILynMiddleware>? CreateMiddlewares(
+        Type type, string target, int line, List<Analyzer.MiddlewareAnn> declared, string file)
+    {
+        if (declared.Count == 0) return null;
+        var types = (Type[])type.GetMethod(CSharpEmitter.MiddlewareMethod(target, line), BindingFlags.Public | BindingFlags.Static)!.Invoke(null, null)!;
+        var made = new List<Http.ILynMiddleware>();
+        foreach (var t in types)
+        {
+            if (!typeof(Http.ILynMiddleware).IsAssignableFrom(t) || t.IsAbstract || t.GetConstructor(Type.EmptyTypes) is null)
+                throw new LynErrors.CompileError($"[Middleware(typeof({t.Name}))]: the class must implement ILynMiddleware and have a public constructor without parameters (or register it with app.Use(new {t.Name}(...)))", file, line, 1);
+            made.Add((Http.ILynMiddleware)Activator.CreateInstance(t)!);
+        }
+        return made;
+    }
+
+    // [Auth] and [Permission] are checked whenever a component renders. [RateLimit] and [Middleware] belong to a request,
+    // so on a component that is neither page nor layout they would do nothing, and nobody would notice.
+    private void CheckGuardsApply()
+    {
+        var served = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var r in _pageRoutes)
+        {
+            served.Add(r.Comp);
+            served.UnionWith(r.Layouts);
+        }
+        foreach (var c in _components.Values)
+        {
+            if ((c.RateLimit is null && c.Middlewares is null) || served.Contains(c.Name)) continue;
+            throw new LynErrors.CompileError($"{(c.RateLimit is not null ? "[RateLimit]" : "[Middleware]")} does nothing on {c.Name}: it is neither a page nor a layout. Put it on the page, or on the server function it calls", c.File, c.Line, 1);
         }
     }
 
@@ -421,6 +457,10 @@ public sealed class LynProject : IDisposable
         var proj = ActiveLocal.Value ?? throw new InvalidOperationException($"No active LynProject while rendering <{name}>");
         if (!proj._components.TryGetValue(name, out var entry))
             throw new LynErrors.HttpError($"Unknown component <{name}>", 500);
+
+        // A page was checked before it got here. This is for components inside it, layouts and fragments.
+        if (entry.Auth is not null && proj.ServerRegistry.AuthStatus(entry.Auth, ComponentContext.Current?.User ?? Auth.LynAuth.User()) != 0)
+            return new LynNode("");
 
         if (entry.Permissions.Count > 0)
         {
@@ -575,7 +615,7 @@ public sealed class LynProject : IDisposable
         if (ctxSnap.Count > 0)
         {
             ctx.Modules.Add("context");
-            stateHtml = $"<script type=\"application/json\" data-pe-context>{BrowserRuntime.EscapeInlineScript(LynJson.Stringify(ctxSnap))}</script>\n" + stateHtml;
+            stateHtml = $"<script type=\"application/json\" data-pe-context>{BrowserRuntime.EscapeInlineJson(LynJson.Stringify(ctxSnap))}</script>\n" + stateHtml;
         }
 
         return BrowserRuntime.RuntimeTags(
@@ -702,8 +742,8 @@ public sealed class LynProject : IDisposable
 
     private static CompiledPattern CompilePattern(string pattern)
     {
-        string clean = NormalizePath(pattern);
-        if (clean == "/") return new CompiledPattern(new Regex(@"^/$", RegexOptions.Compiled), new List<string>());
+        string clean = NormalizePath(pattern.Trim());
+        if (clean == "/") return new CompiledPattern(new Regex(@"^/\z", RegexOptions.Compiled), new List<string>());
         var names = new List<string>();
         var sb = new StringBuilder("^");
         foreach (string seg in clean.Trim('/').Split('/'))
@@ -732,7 +772,9 @@ public sealed class LynProject : IDisposable
                 sb.Append(Regex.Escape(seg));
             }
         }
-        sb.Append('$');
+        // Not "$", which also matches before a last line break: "/admin%0A" would reach the "/admin" page past anything that
+        // compares the path (a proxy rule, a middleware)
+        sb.Append(@"\z");
         return new CompiledPattern(new Regex(sb.ToString(), RegexOptions.Compiled), names);
     }
 
@@ -750,8 +792,8 @@ public sealed class LynProject : IDisposable
 
     private static string NormalizePath(string path)
     {
-        if (string.IsNullOrWhiteSpace(path)) return "/";
-        string p = path.Trim();
+        if (string.IsNullOrEmpty(path)) return "/";
+        string p = path; // not trimmed: "/admin " and "/admin\n" aren't "/admin"
         if (!p.StartsWith('/')) p = "/" + p;
         if (p.Length > 1 && p.EndsWith('/')) p = p.TrimEnd('/');
         return p;

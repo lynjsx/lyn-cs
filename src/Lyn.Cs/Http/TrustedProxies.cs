@@ -47,6 +47,20 @@ public static class TrustedProxies
             req.IsHttps = true;
     }
 
+    /// <summary>
+    /// What rate limits count an address as: an IPv4 address itself (also when written as ::ffff:a.b.c.d), an IPv6
+    /// address by its /64 network, since one client usually holds a whole /64 and could use a new address per try.
+    /// </summary>
+    public static string RateKey(string? ip)
+    {
+        if (string.IsNullOrWhiteSpace(ip)) return "unknown";
+        if (!TryParse(ip, out var addr)) return ip.Trim();
+        if (addr.AddressFamily != System.Net.Sockets.AddressFamily.InterNetworkV6 || IPAddress.IsLoopback(addr)) return addr.ToString();
+        byte[] b = addr.GetAddressBytes();
+        Array.Clear(b, 8, 8);
+        return new IPAddress(b) + "/64";
+    }
+
     private static string Normalize(string ip)
     {
         string a = ip.Trim();

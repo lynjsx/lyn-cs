@@ -548,7 +548,7 @@ public LynNode UsersPage() {
 ## Common Mistakes & Troubleshooting
 
 - **Using `dict(...)` instead of `stringMap(...)` for validation rules**: `validate(data, rules)` requires `Dictionary<string, string>` for `rules`. Always write `stringMap("field", "required|min:2")`.
-- **Writing `WindowSeconds` on `[RateLimit]`**: The parameter name in `RateLimitAttribute` is `Per` (in seconds): `[RateLimit(Max = 30, Per = 60)]` or `[RateLimit(30, 60)]`.
+- **Misspelling an option of `[RateLimit]`** is a compile error. The options are `Max` and `Per` (in seconds): `[RateLimit(Max = 30, Per = 60)]` or `[RateLimit(30, 60)]`.
 - **Forgetting `e.preventDefault()` in `onDragOver` or `onSubmit`**: Browsers refuse HTML5 drops unless `onDragOver` calls `e.preventDefault()`, and forms trigger full-page reloads unless `onSubmit` calls `e.preventDefault()`.
 - **Mutating a list in place inside a handler**: Always reassign state variables (`cards = concat(cards, item)` or `cards = filter(...)`) instead of calling `.Add(...)` so Lyn's reactive runtime knows to update the DOM.
 

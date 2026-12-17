@@ -17,7 +17,7 @@ public static class BrowserRuntime
         "blocks", "components", "context", "server", "live", "call", "nav", "hmr"
     };
 
-    private static readonly Regex ScriptCloseRe = new("</(script)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex ScriptCloseRe = new("</(script)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
     private static readonly Regex CleanAssetRe = new("[^a-zA-Z0-9_-]", RegexOptions.Compiled);
 
     private static string? _distDir;
@@ -36,10 +36,15 @@ public static class BrowserRuntime
     public static string? ResolveDistDir()
     {
         if (!string.IsNullOrEmpty(_distDir) && Directory.Exists(_distDir)) return _distDir;
-        var cands = new List<string> { Path.GetFullPath("runtime/dist") };
+        var cands = new List<string>();
         string? home = Environment.GetEnvironmentVariable("LYN_CS_HOME");
+        // Looking in the working directory and the folders above the program is for developing Lyn itself. In production
+        // it would serve a runtime/dist/lyn.js someone else put in one of them (/tmp, a shared home): only LYN_CS_HOME,
+        // SetDistDir or the files built into the assembly count there.
+        bool search = !LynConfig.IsProductionEnv();
+        if (search) cands.Add(Path.GetFullPath("runtime/dist"));
         if (!string.IsNullOrWhiteSpace(home)) cands.Add(Path.Combine(home, "runtime", "dist"));
-        string? cur = AppContext.BaseDirectory;
+        string? cur = search ? AppContext.BaseDirectory : null;
         for (int i = 0; i < 6 && !string.IsNullOrEmpty(cur); i++)
         {
             cands.Add(Path.Combine(cur, "runtime", "dist"));
@@ -94,7 +99,10 @@ public static class BrowserRuntime
     {
         string clean = CleanAssetRe.Replace(name ?? "", "");
         if (clean.Length == 0) return "";
-        return AssetCache.GetOrAdd(clean, k => LoadDistFile(k + ".js") ?? "");
+        if (AssetCache.TryGetValue(clean, out var hit)) return hit;
+        // Unknown names aren't kept: there is no end to the names a client can ask for
+        string? js = LoadDistFile(clean + ".js");
+        return js is null ? "" : AssetCache.GetOrAdd(clean, js);
     }
 
     public static string EmitCsHelpers(IEnumerable<string>? usedCs)
@@ -207,6 +215,10 @@ public static class BrowserRuntime
         if (!string.IsNullOrEmpty(stateHtml)) sb.Append(stateHtml);
         return sb.ToString();
     }
+
+    // For JSON in a <script type="application/json">: "<\!--" of EscapeInlineScript is JavaScript but no JSON, and
+    // JSON.parse refuses it, so a value with an HTML comment in it would leave its component without its state
+    internal static string EscapeInlineJson(string json) => json.Replace("<", "\\u003c");
 
     public static string EscapeInlineScript(string? js)
     {

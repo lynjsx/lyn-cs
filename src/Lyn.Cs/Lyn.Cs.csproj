@@ -13,6 +13,8 @@
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <RepositoryUrl>https://github.com/lynjsx/lyn-cs</RepositoryUrl>
     <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <!-- The published assembly doesn't carry the folder (and user name) it was built in -->
+    <PathMap Condition="'$(Configuration)' == 'Release'">$([System.IO.Path]::GetFullPath('$(MSBuildProjectDirectory)/../..'))=/_</PathMap>
   </PropertyGroup>
 
   <ItemGroup>

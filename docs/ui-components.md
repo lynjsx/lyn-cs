@@ -225,7 +225,7 @@ Once your team customizes components in `ui/components/`, package all of them in
 ./bin/lyncs ui:install acme-ui-kit.json ./other-app
 ```
 
-> **Security:** `UiKit.InstallBundle` validates every entry in the JSON bundle, rejecting `..` path traversal, non-`.lyncs` filenames, and paths that escape `ui/components/`.
+> **Security:** `UiKit.InstallBundle` validates every entry in the JSON bundle, rejecting `..` path traversal, non-`.lyncs` filenames, paths that escape `ui/components/` or go through a symbolic link, more than 500 files, and files over 1 MiB. One bad entry means nothing is installed.
 
 ---
 

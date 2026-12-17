@@ -37,6 +37,16 @@ public sealed class AdminPanel
     };
     private static readonly string[] ProxyHeaders = { "forwarded", "x-forwarded-for", "x-forwarded-host", "x-real-ip" };
     private static readonly ConcurrentDictionary<string, Queue<long>> LoginAttempts = new(StringComparer.Ordinal);
+    // Failed sign-ins per account, whatever address they came from
+    private static readonly ConcurrentDictionary<string, Queue<long>> AccountFailures = new(StringComparer.Ordinal);
+    // Addresses that signed in to an account before: someone else's guesses don't lock them out of it
+    private static readonly ConcurrentDictionary<string, bool> KnownSignIns = new(StringComparer.Ordinal);
+    private const int AccountFailureMax = 20;
+    private const long AccountFailureWindowMs = 600_000L;
+
+    /// <summary>Ability (gate or permission) that lets someone who isn't a full admin manage roles and groups, within
+    /// the permissions they have themselves.</summary>
+    public const string RbacAbility = "admin.rbac";
 
     public delegate object? Authenticator(string identifier, string password, LynRequest request);
 
@@ -91,7 +101,12 @@ public sealed class AdminPanel
     public static bool HasEnvCredentials() =>
         !string.IsNullOrEmpty(LynEnv.Get("LYN_ADMIN_PASSWORD_HASH")) || !string.IsNullOrEmpty(LynEnv.Get("LYN_ADMIN_PASSWORD"));
 
-    public static void ClearRateLimits() => LoginAttempts.Clear();
+    public static void ClearRateLimits()
+    {
+        LoginAttempts.Clear();
+        AccountFailures.Clear();
+        KnownSignIns.Clear();
+    }
 
     public Dictionary<string, object?>? ResolveAdminSessionUser(LynRequest? req)
     {
@@ -101,10 +116,20 @@ public sealed class AdminPanel
         {
             // Only a token minted for the Admin cookie: an app session or a Bearer API token is refused
             var decoded = LynAuth.VerifyToken(LynAuth.AdminPurpose, token);
-            return decoded is null ? null : NormalizeUser(decoded);
+            if (decoded is null) return null;
+            if (decoded.GetValueOrDefault(AccountClaim) is not string fingerprint) return NormalizeUser(decoded);
+
+            // Signed in with a stored account: look it up again, so a deleted account, a changed password or a lowered
+            // role counts now and not when the cookie expires
+            string id = Str(decoded.GetValueOrDefault("id"));
+            var row = id.Length == 0 ? null : LynAuth.StoredAccount(id);
+            if (row is null || !LynAuth.SecureCompare(LynAuth.PasswordFingerprint(row), fingerprint)) return null;
+            return NormalizeUser(row);
         }
         catch { return null; }
     }
+
+    private const string AccountClaim = "_account";
 
     public LynResponse Handle(LynRequest req)
     {
@@ -157,7 +182,7 @@ public sealed class AdminPanel
             if (err is not null) return WithSecurityHeaders(err);
         }
 
-        var refused = AccessError(req, isApi, adminSession, rawUser);
+        var refused = AccessError(req, isApi, adminSession is not null, rawUser);
         if (refused is not null) return WithSecurityHeaders(refused);
 
         if (sub == "/")
@@ -168,7 +193,7 @@ public sealed class AdminPanel
         }
 
         if (isApi)
-            return WithSecurityHeaders(HandleApi(sub[5..], req, activeUser, rawUser));
+            return WithSecurityHeaders(HandleApi(sub[5..], req, activeUser, rawUser, adminSession is not null));
 
         return WithSecurityHeaders(LynResponse.Text("Not Found", 404));
     }
@@ -487,10 +512,15 @@ public sealed class AdminPanel
 
     // --- API Handlers ---
 
-    private LynResponse HandleApi(string action, LynRequest req, Dictionary<string, object?>? activeUser, object? rawUser)
+    private LynResponse HandleApi(string action, LynRequest req, Dictionary<string, object?>? activeUser, object? rawUser, bool isAdminSession)
     {
         try
         {
+            if (action == "rbac" || action.StartsWith("rbac/", StringComparison.Ordinal))
+            {
+                var refused = RbacError(action, req, rawUser, isAdminSession);
+                if (refused is not null) return refused;
+            }
             return action switch
             {
                 "schema" => ApiSchema(req, activeUser, rawUser),
@@ -510,7 +540,7 @@ public sealed class AdminPanel
         catch (Exception ex)
         {
             string msg = ShowErrorDetails() ? ex.Message : "Internal Server Error";
-            if (!ShowErrorDetails()) Console.Error.WriteLine("[lyn] admin error: " + ex);
+            if (!ShowErrorDetails()) Console.Error.WriteLine("[lyn] admin error: " + LynResponse.LogBlock(ex.ToString()));
             return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = msg }, 500);
         }
     }
@@ -594,11 +624,14 @@ public sealed class AdminPanel
             {
                 if (target.Registered is not null) return target.Registered.Handler(new Dictionary<string, object?>(args), req);
                 if (target.AdminFn is not null)
-                    return _project.ServerRegistry.InvokeNamed(target.AdminFn.Name, target.AdminFn.Instance, target.AdminFn.Method, target.AdminFn.Params, target.AdminFn.Auth, target.AdminFn.Permissions, target.AdminFn.RateLimit, args, rawUser, req.ClientIp, req);
+                    return _project.ServerRegistry.InvokeNamed(target.AdminFn.Name, target.AdminFn.Instance, target.AdminFn.Method, target.AdminFn.Params, target.AdminFn.Auth, target.AdminFn.Permissions, target.AdminFn.RateLimit, args, rawUser, req.ClientIp, req, target.AdminFn.Middlewares);
                 if (target.Rpc is not null)
-                    return _project.ServerRegistry.InvokeNamed(target.Rpc.Name, target.Rpc.Target, target.Rpc.Method, target.Rpc.Params, target.Rpc.Auth, target.Rpc.Permissions, target.Rpc.RateLimit, args, rawUser, req.ClientIp, req);
+                {
+                    ServerRegistry.CheckGlobalGuard(target.Rpc.Name, rawUser);
+                    return _project.ServerRegistry.InvokeNamed(target.Rpc.Name, target.Rpc.Target, target.Rpc.Method, target.Rpc.Params, target.Rpc.Auth, target.Rpc.Permissions, target.Rpc.RateLimit, args, rawUser, req.ClientIp, req, target.Rpc.Middlewares);
+                }
                 if (target.Endpoint is not null)
-                    return _project.ServerRegistry.InvokeNamed(target.Endpoint.Name, target.Endpoint.Instance, target.Endpoint.Method, target.Endpoint.FnParams, target.Endpoint.Auth, target.Endpoint.Permissions, target.Endpoint.RateLimit, args, rawUser, req.ClientIp, req);
+                    return _project.ServerRegistry.InvokeNamed(target.Endpoint.Name, target.Endpoint.Instance, target.Endpoint.Method, target.Endpoint.FnParams, target.Endpoint.Auth, target.Endpoint.Permissions, target.Endpoint.RateLimit, args, rawUser, req.ClientIp, req, target.Endpoint.Middlewares);
                 throw new LynErrors.HttpError("No handler bound for " + id, 500);
             });
             sw.Stop();
@@ -623,7 +656,7 @@ public sealed class AdminPanel
         catch (Exception ex)
         {
             string msg = ShowErrorDetails() ? ex.Message : "Internal Server Error";
-            if (!ShowErrorDetails()) Console.Error.WriteLine("[lyn] admin error: " + ex);
+            if (!ShowErrorDetails()) Console.Error.WriteLine("[lyn] admin error: " + LynResponse.LogBlock(ex.ToString()));
             return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["status"] = 500, ["error"] = msg, ["durationMs"] = Math.Round(sw.Elapsed.TotalMilliseconds, 2) }, 500);
         }
     }
@@ -748,7 +781,14 @@ public sealed class AdminPanel
         if (password.Length == 0)
             return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = "Password is required" }, 422);
 
+        // Env mode has one account, whatever name was typed
+        string accountKey = AccountKey(_cfg.Authenticate is null && HasEnvCredentials() ? "\0env" : identifier);
+        string knownKey = accountKey + "@" + TrustedProxies.RateKey(req.ClientIp);
+        if (!ReserveAccountAttempt(accountKey) && !KnownSignIns.ContainsKey(knownKey))
+            return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = "Too many failed sign-ins for this account; please try again later" }, 429);
+
         Dictionary<string, object?>? user = null;
+        Dictionary<string, object?>? claims = null;
         if (_cfg.Authenticate is not null)
         {
             object? res = _cfg.Authenticate(identifier, password, req);
@@ -769,21 +809,33 @@ public sealed class AdminPanel
         }
         else
         {
+            // For an unknown account LynAuth.Attempt runs a dummy check at the default cost
             var found = LynAuth.Attempt(identifier, password);
-            if (found is not null) user = NormalizeUser(found);
-            else
+            if (found is not null)
             {
-                // LynAuth.Attempt already ran a dummy check at the default cost for an unknown account
+                user = NormalizeUser(found);
+                string id = Str(found.GetValueOrDefault(LynAuth.IdColumn));
+                var stored = id.Length == 0 ? null : LynAuth.StoredAccount(id);
+                if (stored is not null)
+                    claims = new Dictionary<string, object?> { ["id"] = id, [AccountClaim] = LynAuth.PasswordFingerprint(stored) };
             }
         }
 
         if (user is null)
             return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = "Invalid credentials" }, 401);
+        AccountFailures.TryRemove(accountKey, out _);
+        Cache.SharedCounters.Clear("admin-account:" + accountKey, (int)(AccountFailureWindowMs / 1000));
+        if (KnownSignIns.Count > MaxTrackedLoginIps) KnownSignIns.Clear();
+        KnownSignIns[knownKey] = true;
 
-        if (!string.IsNullOrEmpty(_cfg.Ability) && !LynAuth.Can(_cfg.Ability, user))
+        // Any account of the app can sign in here, so it must be an admin: by the configured ability or by its role
+        bool isAdmin = !string.IsNullOrEmpty(_cfg.Ability)
+            ? LynAuth.Can(_cfg.Ability, user)
+            : _cfg.Guard is not null || _cfg.Authenticate is not null || HasEnvCredentials() || IsFullAdmin(user) || LynAuth.Can("admin", user);
+        if (!isAdmin)
             return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = "Forbidden" }, 403);
 
-        string token = LynAuth.SignToken(LynAuth.AdminPurpose, user, SessionTtlSeconds);
+        string token = LynAuth.SignToken(LynAuth.AdminPurpose, claims ?? user, SessionTtlSeconds);
         return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = true, ["user"] = user })
             .WithCookie(SessionCookie, token, (int)SessionTtlSeconds, "/", httpOnly: true, secure: LynResponse.SecureCookieFor(req), sameSite: "Lax");
     }
@@ -822,30 +874,99 @@ public sealed class AdminPanel
     private bool IsLoginRateLimited(string ip)
     {
         long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-        if (LoginAttempts.Count > MaxTrackedLoginIps) PruneLoginAttempts(now);
-        var q = LoginAttempts.GetOrAdd(ip ?? "unknown", _ => new Queue<long>());
+        if (LoginAttempts.Count > MaxTrackedLoginIps) PruneAttempts(LoginAttempts, now, LoginRateWindowMs);
+        var q = LoginAttempts.GetOrAdd(TrustedProxies.RateKey(ip), _ => new Queue<long>());
         lock (q)
         {
             while (q.Count > 0 && now - q.Peek() >= LoginRateWindowMs) q.Dequeue();
             if (q.Count >= LoginRateMax) return true;
             q.Enqueue(now);
-            return false;
         }
+        return Cache.SharedCounters.Over("admin-ip:" + TrustedProxies.RateKey(ip), LoginRateMax, (int)(LoginRateWindowMs / 1000));
     }
 
     private const int MaxTrackedLoginIps = 10_000;
 
-    // Drops addresses with no attempt left in the window, so the map can't grow without bound
-    private static void PruneLoginAttempts(long now)
+    // Drops entries with no attempt left in the window, so the map can't grow without bound
+    private static void PruneAttempts(ConcurrentDictionary<string, Queue<long>> map, long now, long windowMs)
     {
-        foreach (var kv in LoginAttempts)
+        foreach (var kv in map)
         {
             lock (kv.Value)
             {
-                while (kv.Value.Count > 0 && now - kv.Value.Peek() >= LoginRateWindowMs) kv.Value.Dequeue();
-                if (kv.Value.Count == 0) LoginAttempts.TryRemove(kv.Key, out _);
+                while (kv.Value.Count > 0 && now - kv.Value.Peek() >= windowMs) kv.Value.Dequeue();
+                if (kv.Value.Count == 0) map.TryRemove(kv.Key, out _);
             }
         }
+    }
+
+    // A fixed-size key: the typed name may be long, and shouldn't stay in memory
+    private static string AccountKey(string identifier) =>
+        Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(identifier.Trim().ToLowerInvariant())));
+
+    // Counted before the password is checked (and forgotten when it is right), so parallel guesses can't all pass the
+    // limit at once. False when the account has had too many.
+    private static bool ReserveAccountAttempt(string key)
+    {
+        long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        if (AccountFailures.Count > MaxTrackedLoginIps) PruneAttempts(AccountFailures, now, AccountFailureWindowMs);
+        var q = AccountFailures.GetOrAdd(key, _ => new Queue<long>());
+        lock (q)
+        {
+            while (q.Count > 0 && now - q.Peek() >= AccountFailureWindowMs) q.Dequeue();
+            if (q.Count >= AccountFailureMax) return false;
+            q.Enqueue(now);
+        }
+        return !Cache.SharedCounters.Over("admin-account:" + key, AccountFailureMax, (int)(AccountFailureWindowMs / 1000));
+    }
+
+    // --- Who may manage roles, groups and memberships ---
+
+    private static string RoleOf(object? user) => user is null ? "" : Str(Permissions.ExtractField(user, "role")).Trim();
+
+    private static bool IsFullAdmin(object user) =>
+        AdminRoles.Contains(RoleOf(user)) || Permissions.EffectivePermissions(user).Contains("*");
+
+    /// <summary>
+    /// Getting into the console isn't enough for the RBAC screens: whoever writes roles can give themselves every
+    /// permission. Full admins may do anything. Someone with the "admin.rbac" ability may manage roles and groups made
+    /// of permissions they have themselves, and no system role.
+    /// </summary>
+    private LynResponse? RbacError(string action, LynRequest req, object? rawUser, bool isAdminSession)
+    {
+        bool namedAccess = _cfg.Guard is not null || !string.IsNullOrEmpty(_cfg.Ability);
+        // Nobody signed in: local development, or the app's own Guard let the request in
+        if (rawUser is null || IsFullAdmin(rawUser)) return null;
+        // Local development without any configured access rule
+        if (!HasExplicitAuth() && IsLocalDevRequest(req)) return null;
+        // Authenticate or LYN_ADMIN_PASSWORD, and no role that says less than "admin"
+        if (isAdminSession && !namedAccess && RoleOf(rawUser).Length == 0) return null;
+
+        LynResponse Refuse(string why) => LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = why }, 403);
+        if (!LynAuth.Can(RbacAbility, rawUser))
+            return Refuse($"Managing roles and groups needs an admin role or the '{RbacAbility}' permission");
+        if (req.Method is "GET" or "HEAD" || action is not ("rbac/roles" or "rbac/groups")) return null;
+
+        var own = Permissions.EffectivePermissions(rawUser);
+        bool Covered(IEnumerable<string> keys) => keys.All(k => own.Any(grant => Permissions.Matches(grant, k)));
+        var roles = Permissions.ListRoles().ToDictionary(r => Convert.ToInt32(r["id"]));
+        bool RoleCovered(int id) =>
+            roles.TryGetValue(id, out var r) && !Equals(r["isSystem"], true) && Covered((List<string>)r["permissions"]!);
+
+        var body = req.JsonMap();
+        int target = body.Count > 0 ? ToInt(body.GetValueOrDefault("id"), 0) : ToInt(req.Query("id"), 0);
+        if (action == "rbac/roles")
+        {
+            if (target > 0 && !RoleCovered(target)) return Refuse("This role has permissions you don't have");
+            if (!Covered(ToStringList(body.GetValueOrDefault("permissions")))) return Refuse("You can only grant permissions you have yourself");
+            return null;
+        }
+        if (target > 0)
+        {
+            var group = Permissions.ListUserGroups().FirstOrDefault(g => Convert.ToInt32(g["id"]) == target);
+            if (group is null || !((List<int>)group["roleIds"]!).All(RoleCovered)) return Refuse("This group has a role with permissions you don't have");
+        }
+        return ToIntList(body.GetValueOrDefault("roleIds")).All(RoleCovered) ? null : Refuse("You can only assign roles made of permissions you have yourself");
     }
 
     private bool HasExplicitAuth() =>
@@ -890,7 +1011,7 @@ public sealed class AdminPanel
         return _cfg.AllowLoopbackDev;
     }
 
-    private LynResponse? AccessError(LynRequest req, bool isApi, Dictionary<string, object?>? adminSession, object? activeUser)
+    private LynResponse? AccessError(LynRequest req, bool isApi, bool isAdminSession, object? activeUser)
     {
         if (_cfg.Guard is not null)
         {
@@ -904,7 +1025,10 @@ public sealed class AdminPanel
         }
 
         bool mustLogin = _cfg.RequireLogin ?? (HasExplicitAuth() && !_cfg.AllowLoopbackDev);
-        if (activeUser is null)
+        // Being signed in to the app doesn't make someone an admin: without an Ability that says who is, it takes the
+        // console's own session (Authenticate, LYN_ADMIN_PASSWORD, an admin account) or local development
+        bool admitted = string.IsNullOrEmpty(_cfg.Ability) ? isAdminSession : activeUser is not null;
+        if (!admitted)
         {
             if (!mustLogin && _cfg.AllowLoopbackDev && IsLocalDevRequest(req)) return null;
             if (isApi) return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = "Authentication required" }, 401);

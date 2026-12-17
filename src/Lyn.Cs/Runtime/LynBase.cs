@@ -35,8 +35,8 @@ public abstract class LynBase
         "src", "poster", "srcset", "imagesrcset", "lowsrc", "dynsrc"
     };
 
-    private static readonly Regex AttrNameRe = new(@"^[A-Za-z_:][-A-Za-z0-9_:.]*$", RegexOptions.Compiled);
-    private static readonly Regex SafeDataImageRe = new(@"^data:image/(?:png|gif|jpe?g|webp|avif|bmp|x-icon);", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex AttrNameRe = new(@"^[A-Za-z_:][-A-Za-z0-9_:.]*\z", RegexOptions.Compiled);
+    private static readonly Regex SafeDataImageRe = new(@"^data:image/(?:png|gif|jpe?g|webp|avif|bmp|x-icon);", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
     private static readonly Regex CamelCaseCssRe = new("([A-Z])", RegexOptions.Compiled);
 
     // --- Collection Literal Shortcuts ---
@@ -165,9 +165,9 @@ public abstract class LynBase
             var parts = new List<string>();
             foreach (DictionaryEntry e in styleDict)
             {
-                if (e.Value is null) continue;
+                if (e.Value is null or false) continue;
                 string k = CamelCaseCssRe.Replace(Convert.ToString(e.Key, CultureInfo.InvariantCulture) ?? "", "-$1").ToLowerInvariant();
-                parts.Add($"{k}: {Convert.ToString(e.Value, CultureInfo.InvariantCulture)}");
+                parts.Add($"{_cssEsc(k)}: {_cssEsc(Convert.ToString(e.Value, CultureInfo.InvariantCulture) ?? "")}");
             }
             return parts.Count == 0 ? "" : $" style=\"{_attrEsc(string.Join("; ", parts))}\"";
         }
@@ -175,6 +175,11 @@ public abstract class LynBase
             return $" {attr}=\"{_attrEsc(SanitizeUrl(Convert.ToString(val, CultureInfo.InvariantCulture), lowerName))}\"";
         return $" {attr}=\"{_attrEsc(val)}\"";
     }
+
+    private static readonly Regex CssBreakRe = new(@"\\[\s\S]?|[;{}]", RegexOptions.Compiled);
+
+    // As runtime/lyn.js cssEscape: a value can't end its declaration and add others ("red;position:fixed;inset:0")
+    private static string _cssEsc(string css) => CssBreakRe.Replace(css, m => m.Length == 2 ? m.Value : "\\" + m.Value);
 
     protected static T _prop<T>(Dictionary<string, object?>? props, string name, T defVal)
     {

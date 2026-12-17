@@ -92,7 +92,7 @@ public sealed class ComponentContext
             ["props"] = isl.Props
         };
         if (isl.Live.Count > 0) payload["live"] = isl.Live;
-        string json = BrowserRuntime.EscapeInlineScript(LynJson.Stringify(payload));
+        string json = BrowserRuntime.EscapeInlineJson(LynJson.Stringify(payload));
         return $"<script type=\"application/json\" data-pe-state=\"{isl.Id}\">{json}</script>";
     }
 

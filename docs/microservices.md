@@ -126,7 +126,7 @@ When a node receives `POST /_lyn/rpc` with a signature, `LynApp.CheckServiceSign
 3. The body-only V1 header is **ignored** everywhere: it has no timestamp, so a captured copy could be replayed forever.
 4. Timestamps skewed more than **5 minutes (300 seconds)** from server UTC time are rejected.
 5. The HMAC is compared in constant time (`CryptographicOperations.FixedTimeEquals`).
-6. Each verified signature goes into a bounded 100,000-entry replay cache, so replaying the exact same captured HTTP request a second time is rejected with HTTP `401`.
+6. Each verified signature goes into a bounded 100,000-entry replay cache, so replaying the exact same captured HTTP request a second time is rejected with HTTP `401`. The entries are per process unless `LynCache` uses `FileStore` or `RedisStore`: **if you run several replicas of a service, configure a shared store**, or a captured call could be replayed once at each replica.
 
 Two more safety rules apply to every forwarded call:
 - **No redirects**: the service client never follows an HTTP redirect (a signed request must not be carried to another server), and it gives up connecting after 10 seconds.

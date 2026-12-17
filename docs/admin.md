@@ -254,14 +254,18 @@ When an `AdminType.Table` panel and an `AdminType.Import` panel share the same `
 
 ## 6. Built-In Login, Localhost Quick Sign-In & Security Headers
 
-`/_lyn/admin/login` provides a zero-dependency login UI backed by `POST /_lyn/admin/api/login` (rate-limited at **10 attempts per 60 seconds per client IP**; behind a proxy set [`trusted_proxies`](auth-and-middleware.md#behind-a-proxy-trusted_proxies--the-real-client-ip)) and `POST /_lyn/admin/api/logout` with an `HttpOnly`, `SameSite=Lax` signed cookie (`lyn_admin_session`, 8-hour TTL, `Secure` in production or on HTTPS).
+`/_lyn/admin/login` provides a zero-dependency login UI backed by `POST /_lyn/admin/api/login` (rate-limited at **10 attempts per 60 seconds per client IP**, an IPv6 client by its `/64` network, and at **20 failed attempts per 10 minutes per account** wherever they come from; behind a proxy set [`trusted_proxies`](auth-and-middleware.md#behind-a-proxy-trusted_proxies--the-real-client-ip)) and `POST /_lyn/admin/api/logout` with an `HttpOnly`, `SameSite=Lax` signed cookie (`lyn_admin_session`, 8-hour TTL, `Secure` in production or on HTTPS).
 
 The Admin cookie is signed for the `admin` purpose only: an app session cookie or a Bearer API token pasted into it is refused, and the Admin cookie doesn't work as an app session either. Logging out revokes the token on the server, so a copy of the cookie kept elsewhere stops working too. (After upgrading to `v0.1.0`, Admin users sign in once more.)
+
+A session made with a database account follows that account: changing its password, role or deleting it counts on the next request. The per-account limit doesn't keep out someone who already signed in to that account from the same address since the server started.
 
 Credentials are verified in this priority order:
 1. Custom `Config.Authenticate` callback
 2. Environment variables `LYN_ADMIN_PASSWORD_HASH` (PBKDF2) or `LYN_ADMIN_PASSWORD` + optional `LYN_ADMIN_USER` (defaults to `"admin"`)
 3. Database `users` table / `LynAuth.Attempt(...)` (which takes the same time for unknown accounts, so attackers can't use timing to find usernames)
+
+**Being signed in to your app is not enough to enter the console.** Without `Ability` or `Guard`, only an Admin session counts, and a database account gets one only with an admin role (`admin`, `super`, `superadmin`, `super_admin`, `owner`), the `*` permission or a passing `LynAuth.Can("admin", user)`. To let other accounts in, set `Ability`.
 
 ### Localhost Dev Quick Admin Sign-In
 
@@ -280,6 +284,8 @@ Strictly on loopback (`127.0.0.1` / `::1`) with no proxy headers and `Dev == tru
 ## 7. Granular RBAC — Permission Objects, Roles & User Groups
 
 **Lyn Admin** includes a complete **Access Control (RBAC)** workspace (`/_lyn/admin#rbac/roles`) where administrators create **Roles**, toggle **Permission Objects** by category (or wildcards like `*` and `tasks.*`), organize **User Groups**, assign Roles to User Groups, manage group memberships, and inspect any user's effective access live.
+
+Entering the console isn't enough to use this workspace. It needs an admin role or `*`, or the **`admin.rbac`** permission. Someone with only `admin.rbac` can't hand out, change or delete anything that goes beyond what they hold themselves, nor touch system roles; they get HTTP `403`.
 
 ### 4 Ways Developers Define & Check Permission Objects
 

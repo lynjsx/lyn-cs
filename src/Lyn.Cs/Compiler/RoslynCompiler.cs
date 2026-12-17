@@ -368,13 +368,13 @@ public static class RoslynCompiler
 
     private static readonly Regex CscErrRe = new(@"^(.+?)\((\d+),(\d+)\):\s*error\s+(CS\d+):\s*(.+)$", RegexOptions.Compiled);
 
-    private static CompiledAssembly CompileViaCscProcess(
+    internal static CompiledAssembly CompileViaCscProcess(
         string assemblyName,
         IReadOnlyList<(string FileName, string SourceCode)> sources,
         Dictionary<string, FileCompiler.CompiledFile> byClassName)
     {
-        string tmpDir = Path.Combine(Path.GetTempPath(), "lyncs-build-" + Guid.NewGuid().ToString("N")[..10]);
-        Directory.CreateDirectory(tmpDir);
+        // 0700 from the start: another local user who could write here could swap the assembly loaded below
+        string tmpDir = Directory.CreateTempSubdirectory("lyncs-build-").FullName;
         try
         {
             string outDll = Path.Combine(tmpDir, assemblyName + ".dll");
@@ -386,21 +386,29 @@ public static class RoslynCompiler
             rsp.AppendLine($"-out:\"{outDll}\"");
             foreach (string r in _referencePaths!)
                 rsp.AppendLine($"-r:\"{r}\"");
+            // Generated files keep their names (errors are mapped back by them). The project's own src/*.cs come with a full
+            // path, which Path.Combine would return as it is: the copy would overwrite the original.
+            int copy = 0;
+            var copies = new Dictionary<string, string>(StringComparer.Ordinal);
             foreach (var (fn, code) in sources)
             {
-                string srcPath = Path.Combine(tmpDir, fn);
+                string srcPath = Path.Combine(tmpDir, Path.IsPathRooted(fn) || Path.GetFileName(fn) != fn ? $"src{copy++}.cs" : fn);
+                copies[srcPath] = fn;
                 File.WriteAllText(srcPath, code, Encoding.UTF8);
                 rsp.AppendLine($"\"{srcPath}\"");
             }
             File.WriteAllText(rspPath, rsp.ToString(), Encoding.UTF8);
 
             string cscDll = Path.Combine(_roslynBinCoreDir!, "csc.dll");
-            var psi = new ProcessStartInfo("dotnet", $"exec \"{cscDll}\" @\"{rspPath}\"")
+            var psi = new ProcessStartInfo("dotnet")
             {
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
                 UseShellExecute = false
             };
+            psi.ArgumentList.Add("exec");
+            psi.ArgumentList.Add(cscDll);
+            psi.ArgumentList.Add("@" + rspPath);
             var run = ChildProcess.Run(psi, null, TimeSpan.FromMinutes(5));
             string stdout = run.Stdout;
             string stderr = run.Stderr;
@@ -413,7 +421,7 @@ public static class RoslynCompiler
                     var m = CscErrRe.Match(line.Trim());
                     if (m.Success)
                     {
-                        var mapped = MapGeneratedLocation(m.Groups[1].Value, int.Parse(m.Groups[2].Value), int.Parse(m.Groups[3].Value), byClassName);
+                        var mapped = MapGeneratedLocation(copies.GetValueOrDefault(m.Groups[1].Value, m.Groups[1].Value), int.Parse(m.Groups[2].Value), int.Parse(m.Groups[3].Value), byClassName);
                         throw new LynErrors.CompileError($"{m.Groups[4].Value}: {m.Groups[5].Value}", mapped.File, mapped.Line, mapped.Col);
                     }
                 }

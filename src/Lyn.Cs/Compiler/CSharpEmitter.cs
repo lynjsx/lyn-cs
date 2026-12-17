@@ -146,10 +146,25 @@ public sealed class CSharpEmitter
             sb.Append('\n');
         }
 
+        foreach (var fn in _analysis.Functions) EmitMiddlewareTypes(sb, fn.Name, fn.Line, fn.Middlewares);
+        foreach (var comp in _analysis.Components) EmitMiddlewareTypes(sb, comp.Name, comp.Line, comp.Middlewares);
+
         sb.Append("    // __LYN_META_SLOT__\n");
         sb.Append("}\n");
 
         return new EmitResult(_className, sb.ToString(), plans, new List<LineMark>(_marks));
+    }
+
+    /// <summary>The generated method that returns the classes named by a target's [Middleware(typeof(...))].</summary>
+    internal static string MiddlewareMethod(string target, int line) => $"__lyn_middleware_{target}_{line}";
+
+    // Emitted as typeof(...), so the compiler resolves the name with the file's usings and reports a wrong one
+    private void EmitMiddlewareTypes(StringBuilder sb, string target, int line, List<Analyzer.MiddlewareAnn> mws)
+    {
+        if (mws.Count == 0) return;
+        Mark(sb, line, false);
+        sb.Append($"    public static System.Type[] {MiddlewareMethod(target, line)}() => new System.Type[] {{ {string.Join(", ", mws.Select(m => $"typeof({m.TypeName})"))} }};\n");
+        Mark(sb, 0, false);
     }
 
     private void EmitFunction(StringBuilder sb, Analyzer.FnDef fn)
@@ -437,6 +452,9 @@ public sealed class CSharpEmitter
                     if (a.Name == "html")
                     {
                         htmlAttr = a.Kind == "string" ? LynJson.Quote(a.Value) : ReplaceStaticJsx(a.Value);
+                        // As lyn.js applyAttr: marks the content as HTML from elsewhere, so that the browser never
+                        // takes data-pe-* attributes or comments in it (sanitizers keep them) for Lyn's own
+                        parts.Add(LynJson.Quote(" data-pe-html=\"\""));
                         continue;
                     }
                     if (a.Kind == "bool")
@@ -546,6 +564,9 @@ public sealed class CSharpEmitter
                     if (a.Name == "html")
                     {
                         htmlAttr = a.Kind == "string" ? LynJson.Quote(a.Value) : ReplaceStaticJsx(a.Value);
+                        // As lyn.js applyAttr: marks the content as HTML from elsewhere, so that the browser never
+                        // takes data-pe-* attributes or comments in it (sanitizers keep them) for Lyn's own
+                        parts.Add(LynJson.Quote(" data-pe-html=\"\""));
                         continue;
                     }
                     if (a.Kind == "bool")

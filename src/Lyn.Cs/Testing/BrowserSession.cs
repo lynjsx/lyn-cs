@@ -64,8 +64,7 @@ public sealed class BrowserSession
         if (!File.Exists(shim))
             throw new FileNotFoundException($"DOM shim not found at {shim}");
 
-        string tmpDir = Path.Combine(Path.GetTempPath(), "lyncs_bsess_" + Guid.NewGuid().ToString("N")[..8]);
-        Directory.CreateDirectory(tmpDir);
+        string tmpDir = Directory.CreateTempSubdirectory("lyncs_bsess_").FullName;
         try
         {
             string cfgFile = Path.Combine(tmpDir, "cfg.json");

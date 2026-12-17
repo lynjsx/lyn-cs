@@ -135,7 +135,9 @@ if (driver == "redis") {
 
 `RedisStore` speaks the Redis RESP2 protocol directly over .NET's built-in `TcpClient` (`AUTH`, `GET`, `SET`, `SETEX`, `INCRBY`, `EXPIRE`, `DEL`, `FLUSHDB`) with 2-second socket timeouts, a 10-second connect timeout, and zero external packages.
 
-`FileStore` creates its folder so that only your app's user can read it (folder `0700`, files `0600` on Linux/macOS), because cached values can be private. A folder that already exists keeps its permissions: tighten it yourself if needed (`chmod 700 .lyn-cache/store`).
+`FileStore` creates its folder so that only your app's user can read it (folder `0700`, files `0600` on Linux/macOS), because cached values can be private. A folder that already exists keeps its permissions: tighten it yourself if needed (`chmod 700 .lyn-cache/store`). Several processes on one machine can share the folder: `Increment` doesn't lose counts, and expired entries are removed as the store is written to.
+
+With `FileStore` or `RedisStore` configured, `[RateLimit]`, the Admin login limits and the replay check of signed service calls also use the store, so they hold across processes. If it can't be reached, rate limits count per process again and signed service calls are refused.
 
 ---
 

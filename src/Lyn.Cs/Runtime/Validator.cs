@@ -9,7 +9,12 @@ namespace Lyn.Runtime;
 /// </summary>
 public static class Validator
 {
-    private static readonly Regex EmailRe = new(@"^[^@\s]+@[^@\s]+\.[^@\s]+$", RegexOptions.Compiled);
+    // Linear time whatever the input ("a@" followed by thousands of dots is quadratic for a backtracking engine)
+    private static readonly Regex EmailRe = new(@"^[^@\s]+@[^@\s]+\.[^@\s]+\z", RegexOptions.NonBacktracking | RegexOptions.CultureInvariant);
+    private const int MaxEmailLength = 254; // RFC 5321
+
+    /// <summary>Longest a "regex:" rule may take on one value; a value that takes longer is invalid.</summary>
+    public static readonly TimeSpan RegexTimeout = TimeSpan.FromMilliseconds(250);
 
     public static Dictionary<string, object?> Validate(
         Dictionary<string, object?>? data,
@@ -122,7 +127,7 @@ public static class Validator
             case "list":
                 return val is IList ? null : $"The {field} must be a list.";
             case "email":
-                return EmailRe.IsMatch(s.Trim()) ? null : $"The {field} must be a valid email address.";
+                return s.Trim().Length <= MaxEmailLength && EmailRe.IsMatch(s.Trim()) ? null : $"The {field} must be a valid email address.";
             case "url":
                 return Uri.TryCreate(s.Trim(), UriKind.Absolute, out var uri)
                     && (uri.Scheme is "http" or "https")
@@ -168,7 +173,8 @@ public static class Validator
                     ? null : $"The selected {field} is invalid.";
             }
             case "regex":
-                return Regex.IsMatch(s, arg) ? null : $"The {field} format is invalid.";
+                try { return Regex.IsMatch(s, arg, RegexOptions.None, RegexTimeout) ? null : $"The {field} format is invalid."; }
+                catch (RegexMatchTimeoutException) { return $"The {field} format is invalid."; }
             case "confirmed":
             {
                 all.TryGetValue(field + "_confirmation", out object? conf);

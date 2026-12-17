@@ -106,6 +106,7 @@ To keep `Lyn.Cs.dll` at **zero external NuGet dependencies**, `RoslynCompiler` l
 
 - `Lyn.Http.DevServer` is a zero-dependency cross-platform HTTP/1.1 + SSE server built directly on .NET's `TcpListener` (no Windows `HttpListener` URLACL privilege issues). It is ideal for local development, internal admin tools, classroom projects, and lightweight standalone deployments.
 - For high-concurrency, public internet-facing production workloads needing **HTTP/2, HTTP/3, native Kestrel TLS termination, or connection pooling**, host `LynApp` inside ASP.NET Core via [ASP.NET Core & Razor Integration](aspnetcore.md).
+- `DevServer` protects itself against slow and unclear clients: at most 1,000 connections (then `503`), 15 seconds for the request headers, 15 seconds between parts of the body and 30 seconds for a client to take the next 64 KB of an answer (`MaxConnections`, `HeaderTimeout`, `BodyTimeout`, `WriteTimeout`). Requests with duplicate `Host`/`Content-Length` headers or malformed lines get `400`, more than 100 headers or 64 KB of them `431`, and `Transfer-Encoding: chunked` gets `501`. The connection limit is for all clients together, so put a proxy or Kestrel in front on the public internet.
 - **Behind a reverse proxy or load balancer** (Nginx, Caddy, a cloud load balancer), either server only sees the proxy's IP address unless you tell Lyn which proxies to believe. List them in `lyn.json` `"trusted_proxies"` (or `LYN_TRUSTED_PROXIES`), as explained in [Auth & Middleware](auth-and-middleware.md#behind-a-proxy-trusted_proxies--the-real-client-ip).
 
 ---
@@ -192,6 +193,56 @@ The `v0.1.0` release tightened many defaults. Most apps need no code changes, bu
 - **Outbound calls don't follow redirects.** The service client, mail API driver, `S3Disk` and Mercure no longer follow HTTP redirects, and SMTP/Redis/HTTP connections give up after 10 seconds. Point them at the final URL.
 - **Browser runtime.** `srcset`/`imagesrcset` URLs are checked, `data:image/...` URLs are kept only on attributes that load an image (not on `href`), and `Page.redirect` refuses another origin in the browser too.
 - **Tests.** Call `LynReset.All()` between tests that set Lyn up differently (see [Testing](studio-lsp-testing.md#resetting-lyn-between-tests-lynresetall)).
+
+---
+
+## 10. Upgrading: Hardening Round 2
+
+Nothing here changes your `.lyncs` code for most apps. Check these points first:
+
+- **Admin Console without `Ability`, `Guard` or `Authenticate`:** being signed in to the app no longer opens it. Accounts need an admin role, `*` or a passing `LynAuth.Can("admin", user)`. Set `Ability` to let others in.
+- **Access Control tab:** needs an admin role, `*` or the new `admin.rbac` permission, which is limited to what its holder has.
+- **Admin users sign in once more** if they use a database account. From now on a password change, role change or deletion ends or changes their session at once. After 20 failed sign-ins in 10 minutes an account is locked to new addresses.
+- **`Permissions.Grant(...)` is per request.** It used to stay for every later visitor. If you call it at startup, use `Permissions.ResolveUsing(...)` or roles instead.
+
+- **Guards that did nothing now work or don't compile.** `[Middleware(typeof(...))]` runs (it was ignored), `[Auth]` on a layout covers its pages and on a component inside a page hides it, and misspelled, misplaced or unreadable guards are compile errors. Run `lyncs check` and look at every function it names: until now it was not protected. See [Auth](auth-and-middleware.md#4-declarative-attributes-auth-permission-ratelimit-middleware).
+- **A mail goes to one address.** `LynMail.Send("a@x.test, b@y.test", ...)` throws: call it once for each recipient.
+
+**HTTP**
+
+- Responses without `Cache-Control` get `private, no-cache`. Set the header yourself where a CDN should cache.
+- In ASP.NET Core, Lyn's response headers (content type, cookies, redirects, security headers) now really reach the browser. Before, they were dropped. Check that your own middleware doesn't set the same ones.
+- `DevServer` has connection and time limits and refuses unclear requests (section 4). Chunked request bodies get `501`.
+- `/admin ` (with a space or line break at the end) is no longer the page `/admin`.
+- Of two cookies with one name, the first counts. Forms may have 10,000 fields. `NaN`, `Infinity`, `1e999` and out-of-range numbers are a `400`.
+- At most 1,000 live streams are open at once (`"max_live_streams"`).
+- `LynAuth.Login(...)` or `Impersonate(...)` at startup no longer signs in every visitor of `DevServer`.
+- Invalid response header names are dropped with a log line, and an invalid cookie name throws.
+- IPv6 clients are rate-limited by `/64` network.
+
+**In the browser**
+
+- Elements with `html={...}` carry a `data-pe-html` attribute. `data-pe-*` attributes and comments in that HTML are ignored, so Lyn components rendered to a string and passed to `html={...}` stay static.
+- SPA navigation leaves downloads and answers with `Content-Security-Policy: sandbox` to the browser. If the new page's own policy has script nonces, only its scripts with such a nonce run.
+- A component now works in the browser when one of its values contains `<!--`. Before, its state couldn't be read and it stayed static.
+
+**Data, jobs and services**
+
+- With `FileStore` or `RedisStore`, rate limits, Admin login limits and service replay checks are shared between processes. If the store is down, signed service calls are refused.
+- `LynDb.ConnectAdo`: statements run one at a time, and a transaction keeps the connection until it ends. Code that opens a transaction and then waits for another thread using the same connection gets a `TimeoutException` after 30 seconds.
+- `LynQueue.Retry(id)` takes failed jobs only (`force: true` for one left running by a killed worker). In production, browsers see `"Job failed"` instead of the exception text. 1,000 completed jobs are kept.
+- A damaged `FileTokenRevocations` file refuses tokens instead of accepting revoked ones.
+- `LynAuth.StripPassword` removes more credential columns (see [Auth](auth-and-middleware.md#what-reaches-the-browser-security)).
+- `Permissions.UpdateRole` / `UpdateUserGroup` throw for an id that doesn't exist.
+- `[Service]` functions check `[Auth]`/`[Permission]` on the calling node too, before the call is sent.
+- The `email` rule refuses addresses over 254 characters; a `regex` rule that runs over 250 ms counts as not matching.
+
+**Tools**
+
+- A guard set with `ServerRegistry.Configure(...)` also holds for server functions called from the Admin Console.
+- Studio impersonation applies only to the browser that started it. Read-only queries refuse several statements and most `PRAGMA` writes.
+- UI bundles install completely or not at all, with at most 500 files of 1 MiB each.
+- In production, the browser runtime isn't looked up in the working directory or its parents; use the files built into the assembly or `BrowserRuntime.SetDistDir(...)`.
 
 ---
 

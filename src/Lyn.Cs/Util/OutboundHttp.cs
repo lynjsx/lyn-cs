@@ -80,6 +80,40 @@ public static class PrivateFiles
         Restrict(path);
     }
 
+    /// <summary>Replaces the file in one step (temp file in the same directory, then rename): a reader or a crash never
+    /// sees half of it.</summary>
+    public static void ReplaceAllText(string path, string contents)
+    {
+        string tmp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            WriteAllText(tmp, contents);
+            File.Move(tmp, path, overwrite: true);
+        }
+        catch
+        {
+            try { File.Delete(tmp); } catch (Exception) { /* best effort */ }
+            throw;
+        }
+    }
+
+    /// <summary>Holds a lock file against other processes (and other holders in this one) until disposed.</summary>
+    public static IDisposable Lock(string lockPath, TimeSpan timeout)
+    {
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        var opts = new FileStreamOptions { Mode = System.IO.FileMode.OpenOrCreate, Access = FileAccess.ReadWrite, Share = FileShare.None };
+        if (!OperatingSystem.IsWindows()) opts.UnixCreateMode = FileMode;
+        while (true)
+        {
+            try { return new FileStream(lockPath, opts); }
+            catch (Exception ex) when (ex is IOException and not DirectoryNotFoundException || ex is UnauthorizedAccessException && OperatingSystem.IsWindows())
+            {
+                if (clock.Elapsed > timeout) throw new TimeoutException($"Can't lock {lockPath}: {ex.Message}");
+                Thread.Sleep(Random.Shared.Next(2, 12));
+            }
+        }
+    }
+
     /// <summary>Sets 0600 on an existing file (e.g. one written by a temp-file-and-rename).</summary>
     public static void Restrict(string path)
     {

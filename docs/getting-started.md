@@ -380,6 +380,7 @@ Every setting below is loaded by `LynConfig.Load(dir)` (all paths are relative t
 | `service_only` | `bool` | `false` | Restricts node to signed microservice RPCs (`LYN_SERVICE_SECRET` required) |
 | `max_body_bytes` | `long` | `10485760` | Maximum HTTP request body size in bytes (default 10 MB; oversized returns HTTP `413`). Applies to uploads and forms |
 | `max_json_bytes` | `long` | `1048576` | Smaller limit for RPC calls and JSON bodies (default 1 MiB; oversized returns HTTP `413`) |
+| `max_live_streams` | `int` | `1000` | Most live event streams open at once; more get HTTP `503`. `0` means no limit |
 | `trusted_proxies` | `string[]` | `[]` | IPs or CIDR ranges of your reverse proxies (`["10.0.0.0/8", "::1"]`). Only these may set the client IP (`X-Forwarded-For`), HTTPS (`X-Forwarded-Proto`) and host (`X-Forwarded-Host`). Also `LYN_TRUSTED_PROXIES` (comma-separated) |
 | `redirect_hosts` | `string[]` | `[]` | Other hosts `Page.redirect(...)` may send users to (`["pay.example.com"]`); any other host goes to `/` |
 | `hsts` | `bool` or `long` | off | `true` sends `Strict-Transport-Security: max-age=31536000; includeSubDomains` on HTTPS responses; a number sets the max-age in seconds |

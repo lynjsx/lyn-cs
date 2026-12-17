@@ -23,10 +23,14 @@ public sealed class LynStudio
 {
     private static readonly Regex SecretKeyRe = new(
         "(?:SECRET|TOKEN|PASS|PWD|KEY|CREDENTIAL|AUTH|PRIVATE|DSN|DATABASE_URL|CONNECTION|SALT|SIGN|COOKIE|SESSION|CERT)",
-        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
     private static readonly Regex UrlCredsRe = new(@"(?i)([a-z][a-z0-9+.-]*://)[^/\s@]*@", RegexOptions.Compiled);
-    private static readonly Regex ReadOnlySqlRe = new(@"^\s*(SELECT|PRAGMA|EXPLAIN|SHOW|DESCRIBE)\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
-    private static readonly Regex MutatingPragmaRe = new(@"^\s*PRAGMA\b.*=", RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.Compiled);
+    private static readonly Regex ReadOnlySqlRe = new(@"^\s*(SELECT|PRAGMA|EXPLAIN(?!\s+(QUERY\s+PLAN\s+)?ANALY[SZ]E)|SHOW|DESCRIBE)\b(?!.*\bINTO\b)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Singleline | RegexOptions.Compiled);
+    // PRAGMA name(value) sets a value just as PRAGMA name = value does: only these are known to read
+    private static readonly Regex ReadPragmaRe = new(
+        @"^\s*PRAGMA\s+(\w+\s*\.\s*)?((table_info|table_xinfo|table_list|index_list|index_info|index_xinfo|foreign_key_list|foreign_key_check|integrity_check|quick_check)\s*(\([^()=]*\))?"
+        + @"|(database_list|collation_list|function_list|module_list|pragma_list|compile_options|user_version|application_id|schema_version|data_version|journal_mode|synchronous|foreign_keys|page_count|page_size|freelist_count|cache_size|encoding|auto_vacuum|busy_timeout))\s*\z",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
 
     public sealed class RequestProfiler
     {
@@ -169,10 +173,21 @@ public sealed class LynStudio
     private readonly LynProject _project;
     private readonly RequestProfiler _profiler;
     private readonly Func<List<string>>? _globalMiddlewareNames;
-    private static volatile bool _impersonating;
 
-    /// <summary>Forgets a Studio impersonation (tests and LynReset.All).</summary>
-    public static void ResetImpersonation() => _impersonating = false;
+    /// <summary>Who Studio's "impersonate" browses as, for the browser that started it only: a signed cookie, read
+    /// while Studio itself may be used (development, this machine).</summary>
+    internal const string ImpersonationCookie = "lyn_studio_as";
+    private const string ImpersonationPurpose = "studio-impersonation";
+    private const int ImpersonationSeconds = 3600;
+
+    /// <summary>Kept for callers: an impersonation belongs to the browser that started it, so nothing is left here.</summary>
+    public static void ResetImpersonation() { }
+
+    internal static Dictionary<string, object?>? ImpersonatedUser(LynRequest req)
+    {
+        string? token = req.Cookie(ImpersonationCookie);
+        return string.IsNullOrEmpty(token) ? null : LynAuth.VerifyToken(ImpersonationPurpose, token);
+    }
 
     public LynStudio(LynProject project, RequestProfiler profiler, Func<List<string>>? globalMiddlewareNames = null)
     {
@@ -207,9 +222,9 @@ public sealed class LynStudio
                 ("GET", "/api/routes") => LynResponse.Json(RoutesPayload()),
                 ("GET", "/api/services") => LynResponse.Json(ServicesPayload()),
                 ("GET", "/api/middlewares") => LynResponse.Json(MiddlewaresPayload()),
-                ("GET", "/api/impersonation") => LynResponse.Json(ImpersonationPayload()),
+                ("GET", "/api/impersonation") => LynResponse.Json(ImpersonationPayload(req)),
                 ("POST", "/api/impersonation/start") => ApiImpersonateStart(req),
-                ("POST", "/api/impersonation/stop") => ApiImpersonateStop(),
+                ("POST", "/api/impersonation/stop") => ApiImpersonateStop(req),
                 ("GET", "/api/db/tables") => LynResponse.Json(DbTablesPayload()),
                 ("GET", "/api/database") => LynResponse.Json(DbTablesPayload()),
                 ("GET", "/api/db/rows") => ApiDbRows(req),
@@ -463,7 +478,7 @@ public sealed class LynStudio
             new() { ["name"] = "Lyn.Http.CorsMiddleware", ["usage"] = "app.Use(new CorsMiddleware(allowedOrigins: ...))", ["description"] = "Configurable CORS headers & OPTIONS preflight" },
             new() { ["name"] = "[Auth]", ["usage"] = "[Auth] or [Auth(\"admin\")]", ["description"] = "Requires signed-in user & optional authorization gate (401/403)" },
             new() { ["name"] = "[Permission]", ["usage"] = "[Permission(\"tasks.delete\")]", ["description"] = "Granular RBAC permission enforcement + auto-discovery in /_lyn/admin" },
-            new() { ["name"] = "[RateLimit]", ["usage"] = "[RateLimit(Max = 60, WindowSeconds = 60)]", ["description"] = "Per-IP rate limiter returning HTTP 429" },
+            new() { ["name"] = "[RateLimit]", ["usage"] = "[RateLimit(Max = 60, Per = 60)]", ["description"] = "Per-IP rate limiter returning HTTP 429" },
             new() { ["name"] = "[Middleware]", ["usage"] = "[Middleware(typeof(MyMiddleware))]", ["description"] = "Attaches custom middleware to any page, endpoint, or server RPC" }
         };
 
@@ -475,10 +490,10 @@ public sealed class LynStudio
         };
     }
 
-    private static Dictionary<string, object?> ImpersonationPayload() => new(StringComparer.Ordinal)
+    private static Dictionary<string, object?> ImpersonationPayload(LynRequest req) => new(StringComparer.Ordinal)
     {
-        ["currentUser"] = LynAuth.User(),
-        ["isImpersonating"] = _impersonating && LynAuth.User() is not null,
+        ["currentUser"] = ImpersonatedUser(req) ?? req.User ?? LynAuth.User(),
+        ["isImpersonating"] = ImpersonatedUser(req) is not null,
         ["impersonatorId"] = null,
         ["accounts"] = LynAuth.ImpersonatableAccounts(50)
     };
@@ -507,28 +522,26 @@ public sealed class LynStudio
                 ["role"] = "user"
             };
         }
-        LynAuth.Impersonate(target);
-        _impersonating = true;
         return LynResponse.Json(new Dictionary<string, object?>
         {
             ["ok"] = true,
-            ["currentUser"] = LynAuth.User(),
+            ["currentUser"] = target,
             ["isImpersonating"] = true,
             ["impersonatorId"] = null
-        });
+        }).WithCookie(ImpersonationCookie, LynAuth.SignToken(ImpersonationPurpose, target, ImpersonationSeconds), ImpersonationSeconds,
+            httpOnly: true, secure: req.IsHttps, sameSite: "Strict");
     }
 
-    private static LynResponse ApiImpersonateStop()
+    private static LynResponse ApiImpersonateStop(LynRequest req)
     {
-        LynAuth.Logout();
-        _impersonating = false;
+        LynAuth.RevokeToken(req.Cookie(ImpersonationCookie));
         return LynResponse.Json(new Dictionary<string, object?>
         {
             ["ok"] = true,
             ["currentUser"] = null,
             ["isImpersonating"] = false,
             ["impersonatorId"] = null
-        });
+        }).WithCookie(ImpersonationCookie, "", 0, httpOnly: true, secure: req.IsHttps, sameSite: "Strict");
     }
 
     private static Dictionary<string, object?> DbTablesPayload()
@@ -579,7 +592,7 @@ public sealed class LynStudio
             return LynResponse.Json(new Dictionary<string, object?> { ["error"] = "SQL query is required" }, 400);
 
         string trimmed = sql.TrimEnd(' ', '\t', '\r', '\n', ';');
-        bool isReadOnly = !HasUnquotedSemicolon(trimmed) && !MutatingPragmaRe.IsMatch(trimmed) && ReadOnlySqlRe.IsMatch(trimmed);
+        bool isReadOnly = IsReadOnlySql(trimmed);
         if (!isReadOnly && !allowWrite)
             return LynResponse.Json(new Dictionary<string, object?> { ["error"] = "Write or multi-statement queries require enabling \"Allow write queries\"" }, 403);
 
@@ -723,7 +736,11 @@ public sealed class LynStudio
         bool force = body.GetValueOrDefault("force") is true;
         if (model.Length == 0) return LynResponse.Json(new Dictionary<string, object?> { ["error"] = "Model or table name is required" }, 400);
 
+        // The name goes into generated C#: letters, digits and spaces only
+        model = Regex.Replace(model, @"[^A-Za-z0-9_ -]+", " ").Trim();
         string slug = Regex.Replace(model.ToLowerInvariant(), @"[^a-z0-9]+", "_").Trim('_');
+        if (slug.Length == 0 || !char.IsAsciiLetter(slug[0]))
+            return LynResponse.Json(new Dictionary<string, object?> { ["error"] = "The model or table name must start with a letter" }, 400);
         string comp = string.Concat(slug.Split('_', StringSplitOptions.RemoveEmptyEntries).Select(w => char.ToUpperInvariant(w[0]) + w[1..])) + "Page";
         string pagesDir = Path.Combine(_project.Config.UiDir, "pages");
         Directory.CreateDirectory(pagesDir);
@@ -759,14 +776,7 @@ public sealed class LynStudio
 
     private LynResponse ApiUiExport(LynRequest req)
     {
-        string tmp = Path.Combine(Path.GetTempPath(), "lyncs_exp_" + Guid.NewGuid().ToString("N")[..8] + ".json");
-        try
-        {
-            UiKit.ExportBundle(_project.Config.Root, tmp);
-            var parsed = LynJson.Parse(File.ReadAllText(tmp));
-            return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = true, ["bundle"] = parsed });
-        }
-        finally { if (File.Exists(tmp)) File.Delete(tmp); }
+        return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = true, ["bundle"] = LynJson.Parse(UiKit.BundleJson(_project.Config.Root)) });
     }
 
     private LynResponse ApiUiInstall(LynRequest req)
@@ -775,15 +785,9 @@ public sealed class LynStudio
         string bundleJson = (body.GetValueOrDefault("bundle")?.ToString() ?? "").Trim();
         bool force = body.GetValueOrDefault("force") is true;
         if (bundleJson.Length == 0) return LynResponse.Json(new Dictionary<string, object?> { ["error"] = "Paste a JSON bundle to install" }, 400);
-        string tmp = Path.Combine(Path.GetTempPath(), "lyncs_inst_" + Guid.NewGuid().ToString("N")[..8] + ".json");
-        try
-        {
-            File.WriteAllText(tmp, bundleJson);
-            var installed = UiKit.InstallBundle(_project.Config.Root, tmp, force);
-            _project.ReloadIfChanged();
-            return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = true, ["installed"] = installed, ["namespace"] = "Lyn.Compiled" });
-        }
-        finally { if (File.Exists(tmp)) File.Delete(tmp); }
+        var installed = UiKit.InstallBundleJson(_project.Config.Root, bundleJson, force);
+        _project.ReloadIfChanged();
+        return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = true, ["installed"] = installed, ["namespace"] = "Lyn.Compiled" });
     }
 
     private LynResponse ApiLiveNotify(LynRequest req)
@@ -819,16 +823,37 @@ public sealed class LynStudio
         };
     }
 
-    private static bool HasUnquotedSemicolon(string sql)
+    /// <summary>One statement that only reads. Quoted text and comments are blanked first, the way the database reads
+    /// them: a quote inside a comment doesn't start a string, and a comment mark inside a string doesn't start a comment.</summary>
+    internal static bool IsReadOnlySql(string sql)
     {
-        bool inSingle = false, inDouble = false;
-        foreach (char ch in sql)
+        var plain = new StringBuilder(sql.Length);
+        int i = 0;
+        while (i < sql.Length)
         {
-            if (ch == '\'' && !inDouble) inSingle = !inSingle;
-            else if (ch == '"' && !inSingle) inDouble = !inDouble;
-            else if (ch == ';' && !inSingle && !inDouble) return true;
+            char c = sql[i];
+            string? end = c switch
+            {
+                '\'' or '"' or '`' => c.ToString(),
+                '[' => "]",
+                '-' when i + 1 < sql.Length && sql[i + 1] == '-' => "\n",
+                '/' when i + 1 < sql.Length && sql[i + 1] == '*' => "*/",
+                _ => null
+            };
+            if (end is null) { plain.Append(c); i++; continue; }
+            bool comment = c is '-' or '/';
+            int close = sql.IndexOf(end, i + (comment ? 2 : 1), StringComparison.Ordinal);
+            if (close < 0)
+            {
+                if (c == '-') break; // a comment to the end of the text
+                return false;        // left open: nothing after it is known to be text or code
+            }
+            plain.Append(comment ? " " : "x");
+            i = close + end.Length;
         }
-        return false;
+        string text = plain.ToString().TrimEnd(' ', '\t', '\r', '\n', ';');
+        if (text.Contains(';') || !ReadOnlySqlRe.IsMatch(text)) return false;
+        return !text.TrimStart().StartsWith("PRAGMA", StringComparison.OrdinalIgnoreCase) || ReadPragmaRe.IsMatch(text);
     }
 
     private static string LoadStudioHtml()

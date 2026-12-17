@@ -1,6 +1,8 @@
 using System.Collections.Concurrent;
+using System.Globalization;
 using System.Net.Sockets;
 using System.Text;
+using System.Text.RegularExpressions;
 using Lyn.Compiler;
 using Lyn.Json;
 
@@ -43,6 +45,7 @@ public static class LynCache
         private sealed record Entry(object? Value, long? ExpMs);
         private readonly ConcurrentDictionary<string, Entry> _map = new(StringComparer.Ordinal);
         private readonly object _incLock = new();
+        private long _lastSweep = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
 
         public object? Get(string key)
         {
@@ -57,7 +60,13 @@ public static class LynCache
 
         public object? Put(string key, object? value, int? ttlSeconds = null)
         {
-            long? exp = ttlSeconds.HasValue ? DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + ttlSeconds.Value * 1000L : null;
+            long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            long? exp = ttlSeconds.HasValue ? now + ttlSeconds.Value * 1000L : null;
+            // An entry nobody asks for again would otherwise stay for good (keys often contain a user or address)
+            long last = Interlocked.Read(ref _lastSweep);
+            if (now - last > 60_000 && Interlocked.CompareExchange(ref _lastSweep, now, last) == last)
+                foreach (var kv in _map)
+                    if (kv.Value.ExpMs < now) _map.TryRemove(kv);
             _map[key] = new Entry(value, exp);
             return value;
         }
@@ -112,14 +121,46 @@ public static class LynCache
         {
             long? exp = ttlSeconds.HasValue ? DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + ttlSeconds.Value * 1000L : null;
             string json = LynJson.Stringify(new Dictionary<string, object?> { ["val"] = value, ["exp"] = exp });
-            Lyn.Util.PrivateFiles.WriteAllText(FileFor(key), json);
+            Lyn.Util.PrivateFiles.ReplaceAllText(FileFor(key), json);
+            Sweep();
             return value;
+        }
+
+        private static readonly Regex ExpRe = new("\"exp\":([0-9]{1,18})\\}$", RegexOptions.CultureInvariant);
+        private long _lastSweep;
+
+        // Expired entries nobody asks for again would otherwise fill the disk: some are removed every minute
+        private void Sweep()
+        {
+            long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            long last = Interlocked.Read(ref _lastSweep);
+            if (now - last < 60_000 || Interlocked.CompareExchange(ref _lastSweep, now, last) != last) return;
+            Span<byte> tail = stackalloc byte[32];
+            int left = 5_000;
+            foreach (string f in Directory.EnumerateFiles(_dir, "*.cache"))
+            {
+                if (left-- == 0) return;
+                try
+                {
+                    int n;
+                    using (var s = new FileStream(f, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                    {
+                        s.Seek(-Math.Min(tail.Length, s.Length), SeekOrigin.End);
+                        n = s.ReadAtLeast(tail, tail.Length, throwOnEndOfStream: false);
+                    }
+                    var m = ExpRe.Match(Encoding.ASCII.GetString(tail[..n]));
+                    if (m.Success && long.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture) < now) File.Delete(f);
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { /* another process has it */ }
+            }
         }
 
         public long Increment(string key, long by = 1, int? ttlSeconds = null)
         {
             lock (_lock)
             {
+                // Other processes count in the same files
+                using var held = Lyn.Util.PrivateFiles.Lock(Path.Combine(_dir, ".lock"), TimeSpan.FromSeconds(10));
                 object? cur = Get(key);
                 long next = (cur is int or long or double ? Convert.ToInt64(cur) : 0L) + by;
                 Put(key, next, ttlSeconds);

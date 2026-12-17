@@ -75,6 +75,13 @@
     return [];
   }
 
+  // Not just any value: an element with id="__lynZ" is window.__lynZ until something is assigned there
+  function zStore() {
+    const z = global.__lynZ;
+    if (!z || Object.getPrototypeOf(z) !== Object.prototype) global.__lynZ = {};
+    return global.__lynZ;
+  }
+
   const cs = {
     truthy(v) {
       return v !== false && v !== null && v !== undefined && v !== '' && v !== 0 && !Number.isNaN(v);
@@ -335,7 +342,7 @@
       return (base[cs.str(layer || 'base')] ?? 0) + toNum(offset);
     },
     zIndexNext(layer) {
-      const store = (global.__lynZ || (global.__lynZ = {}));
+      const store = zStore();
       const key = cs.str(layer || 'modal');
       const cur = store[key] !== undefined ? store[key] : cs.zIndex(key, 0);
       const next = cur + 1;
@@ -343,7 +350,7 @@
       return next;
     },
     zIndexRelease(layer, val) {
-      const store = (global.__lynZ || (global.__lynZ = {}));
+      const store = zStore();
       const key = cs.str(layer || 'modal');
       if (store[key] === val) store[key] = Math.max(cs.zIndex(key, 0), val - 1);
       return null;

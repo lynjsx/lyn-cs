@@ -92,6 +92,8 @@ if (claims is not null) {
 ```
 
 - `LynAuth.RevokeToken(token)` works for every kind (session, API, Admin, your own) until the token would have expired anyway.
+- `LynAuth.RevokeUserTokens(userId)` ends every token issued to a user so far, on every device. Call it after a password change or when an account is disabled. With a custom `ITokenRevocations` store, implement `IUserTokenRevocations` too: otherwise only the current process knows about it.
+- Several processes can share one `FileTokenRevocations` file. If it can't be read or is damaged, tokens are refused, not accepted.
 - `FileTokenRevocations` creates its folder and file readable by your app's user only (`0700` / `0600` on Linux/macOS).
 - The returned claims never contain Lyn's own bookkeeping keys (`_aud`, `_jti`, `_exp`), and if you pass those keys in yourself they are dropped, so nobody can choose their own purpose or expiry.
 
@@ -268,8 +270,15 @@ public Dict exportInvoices(string month = "2026-12") {
 | `[Auth]` | Requires any authenticated user (`req.User != null`) | `401 Unauthorized` (or `302` to `login_path` on pages) |
 | `[Auth("ability")]` | Requires authenticated user AND `LynAuth.Can("ability", user)` | `401` if guest; `403 Forbidden` if denied |
 | `[Permission("key", ...)]` | Enforces `Permissions.Allowed("key", user)` AND registers the key in `/_lyn/admin` RBAC catalog | `401` if guest; `403` if denied (or renders `Fallback` on components) |
-| `[RateLimit(Max = 60, Per = 60)]` | Sliding per-client-IP window (`Max` requests per `Per` seconds; positional `[RateLimit(60, 60)]` also works). Works on pages, RPCs and endpoints. Behind a proxy, set [`trusted_proxies`](#behind-a-proxy-trusted_proxies--the-real-client-ip) or every user shares the proxy's IP | `429 Too Many Requests` |
-| `[Middleware(typeof(MyMw))]` | Attaches a custom `ILynMiddleware` class | Whatever the middleware returns |
+| `[RateLimit(Max = 60, Per = 60)]` | Sliding per-client-IP window (`Max` requests per `Per` seconds; positional `[RateLimit(60, 60)]` also works). Works on pages, RPCs and endpoints. Behind a proxy, set [`trusted_proxies`](#behind-a-proxy-trusted_proxies--the-real-client-ip) or every user shares the proxy's IP. IPv6 clients are counted by `/64` network. With a `FileStore` or `RedisStore` in `LynCache`, calls also count together across processes | `429 Too Many Requests` |
+| `[Middleware(typeof(MyMw))]` | Runs the target inside a custom `ILynMiddleware` class (with a public constructor without parameters), after the checks above. Also when the Admin Console calls it | Whatever the middleware returns |
+
+Where guards apply:
+
+- On a **layout**, `[Auth]`, `[Permission]`, `[RateLimit]` and `[Middleware]` cover every page inside it. Keep the login page outside a layout with `[Auth]`.
+- On a **component inside a page**, `[Auth]` and `[Permission]` are checked when it renders: a visitor without access gets nothing in its place. `[RateLimit]` and `[Middleware]` would do nothing there, so they are a compile error.
+- Guards check **calls from outside** (browser, HTTP, Admin Console). When your own C# calls a guarded function, for example a page while it renders, the guard doesn't run: guard the page too.
+- A guard that can't work is a **compile error**: a misspelled name next to another Lyn attribute, an unknown option, an unreadable limit, or no function below it.
 
 ---
 
@@ -413,7 +422,9 @@ With a trusted proxy in front:
 
 ## What Reaches the Browser (Security)
 
-- Password hashes (`password`, `password_hash`, `LynAuth.PasswordColumn`) are stripped automatically by `LynAuth.Attempt(...)` and `LynAuth.StripPassword(...)` before encoding sessions or returning account lists.
+- Responses without a `Cache-Control` of their own get `private, no-cache`, so a CDN or proxy doesn't keep one visitor's page for the next. Set the header yourself on answers that may be shared.
+- Who is signed in, and permissions given with `Permissions.Grant(...)`, belong to the request that set them and don't reach the next one. For permissions that always apply, use `Permissions.ResolveUsing(...)` or roles.
+- Password hashes (`password`, `password_hash`, `LynAuth.PasswordColumn`, any `*_hash` or `*_secret` column) and other credentials (`remember_token`, `reset_token`, `password_reset_token`, `api_token`, `api_key`, `password_salt`, recovery codes) are stripped automatically by `LynAuth.Attempt(...)` and `LynAuth.StripPassword(...)` before encoding sessions or returning account lists.
 - Session cookies set with `WithSessionCookie(...)` use `HttpOnly` (inaccessible to browser `document.cookie` JS), `SameSite=Lax` (blocks cross-site cookie posts), and `Secure` in production or on HTTPS (`LynResponse.SecureCookieFor(req)` tells you which).
 - Never trust client-hidden UI alone: hiding a button with `permission="invoices.refund"` improves UX, while `[Auth]` / `[Permission]` on the server function guarantees security even against direct `curl` calls.
 
@@ -433,8 +444,8 @@ Fix the typo in your rule string. Every rule name and `min`/`max` argument is ch
 **`[RateLimit]` blocks everyone at once in production**
 Your app is behind a proxy and every request seems to come from the proxy's IP. Add the proxy to `"trusted_proxies"` (see [Behind a Proxy](#behind-a-proxy-trusted_proxies--the-real-client-ip)).
 
-**`[RateLimit(Max = 30, WindowSeconds = 60)]` does not set a 60-second window**
-The property name on `RateLimitAttribute` is `Per` (in seconds): write `[RateLimit(Max = 30, Per = 60)]` or `[RateLimit(30, 60)]`.
+**`[RateLimit] has no option '...'`**
+The options are `Max` and `Per` (in seconds): write `[RateLimit(Max = 30, Per = 60)]` or `[RateLimit(30, 60)]`.
 
 **`app.Use(async (req, next) => ...)` fails to compile**
 `LynMiddleware` is synchronous (`LynResponse Handle(LynRequest req, Func<LynRequest, LynResponse> next)`). Remove `async`/`await` and call `var res = next(req);`.

@@ -27,6 +27,7 @@ public static class LynReset
         LynDb.Reset();            // also clears the Permissions caches (DatabaseChanged)
         Permissions.Reset();
         ServerRegistry.ClearRateLimits();
+        Cache.SharedCounters.Reset();
         ServerRegistry.Configure(null);
         AdminPanel.ClearRateLimits();
         AdminGroups.Reset();

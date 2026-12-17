@@ -9,6 +9,8 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <!-- Part of the .NET SDK: the AspNetCoreAdapter test runs against a real Kestrel -->
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
     <ProjectReference Include="..\..\src\Lyn.Cs\Lyn.Cs.csproj" />
   </ItemGroup>
 </Project>

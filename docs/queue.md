@@ -137,6 +137,13 @@ public LynNode ReportRunner() {
 When a job handler throws an exception:
 - If `attempts < max_attempts`, `LynQueue` keeps `status = "queued"`, sets `available_at = now + (2^attempts) seconds` (`2s`, `4s`, `8s`...), and records `"Retrying (1/3)"`.
 - Once `attempts >= max_attempts`, `status` becomes `"failed"` (dead-letter state) with the exception message stored in `error`.
+- In production, `Progress`, `Stats` and live updates show only `"Job failed"`, because exception texts often contain paths or SQL. `LynQueue.Failed()` and the server log have the full text.
+
+### Several Workers on One Queue Folder
+
+Several processes may share one queue folder on the same machine. They claim jobs under a file lock, so each job runs once, see each other's new jobs, and share `uniqueKey`s. If a job can't be marked as running on disk, it isn't run. The newest 1,000 completed jobs are kept.
+
+A job whose worker was killed stays `"running"`: Lyn can't know whether the work was done. Once you have checked, put it back with `LynQueue.Retry(id, force: true)`.
 
 ### Programmatic Worker & Inspection API
 
@@ -182,7 +189,7 @@ You can also click **Work Queue** and **Retry Failed** visually inside **Lyn Stu
 | `LynQueue.Dispatch(name, payload, delaySeconds, priority, uniqueKey)` | Enqueues a job and returns its `job_...` ID |
 | `LynQueue.Progress(id)` | Returns progress snapshot dictionary or `null` |
 | `LynQueue.WorkNext(nowMs?)` / `LynQueue.WorkAll(nowMs?)` | Processes 1 or all due jobs (accepts `nowMs` override for deterministic tests!) |
-| `LynQueue.Failed()` / `LynQueue.Retry(id)` | Lists dead-letter failed jobs / resets a failed job back to `"queued"` |
+| `LynQueue.Failed()` / `LynQueue.Retry(id)` | Lists dead-letter failed jobs / resets a failed job back to `"queued"`. Returns `false` for a job that hasn't failed; `Retry(id, force: true)` also takes one left `"running"` by a killed worker |
 | `LynQueue.Stats()` | Returns counts and the 25 most recent job snapshots |
 | `LynQueue.Default` | Property exposing the active `LynQueue.Manager` instance |
 | `LynQueue.Reset()` | Resets to a fresh in-memory manager (for tests) |

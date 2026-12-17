@@ -20,7 +20,7 @@ public static class LynDb
 {
     private static readonly ConcurrentDictionary<string, Func<Conn>> Factories = new(StringComparer.Ordinal);
     private static readonly ConcurrentDictionary<string, Conn> Connections = new(StringComparer.Ordinal);
-    private static readonly Regex IdentRe = new(@"^[A-Za-z_][A-Za-z0-9_]{0,127}$", RegexOptions.Compiled);
+    private static readonly Regex IdentRe = new(@"^[A-Za-z_][A-Za-z0-9_]{0,127}\z", RegexOptions.Compiled);
     private static readonly HashSet<string> AllowedOps = new(StringComparer.OrdinalIgnoreCase)
     {
         "=", "!=", "<>", "<", "<=", ">", ">=", "LIKE", "NOT LIKE", "IN", "NOT IN", "IS", "IS NOT"
@@ -103,10 +103,14 @@ public static class LynDb
     public sealed class Conn
     {
         private static bool? _sqliteSafeSupported;
-        private static readonly Regex TxControlRe = new(@"^\s*(BEGIN|COMMIT|END|ROLLBACK)\b(?!\s+TO\b)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly Regex TxControlRe = new(@"^\s*(BEGIN|COMMIT|END|ROLLBACK)\b(?!\s+TO\b)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
         private readonly string _path;
         private readonly bool _wal;
         private readonly DbConnection? _ado;
+        // One ADO connection serves every request, and no driver allows using it from two threads at once: each
+        // statement takes the gate, and a transaction keeps it, so another request's write can't land inside it.
+        private readonly SemaphoreSlim _adoGate = new(1, 1);
+        private static readonly TimeSpan AdoGateTimeout = TimeSpan.FromSeconds(30);
         private readonly object _walLock = new();
         private bool _walApplied;
 
@@ -118,6 +122,7 @@ public static class LynDb
         {
             public int Depth;
             public bool Manual;
+            public bool HoldsGate;
             public DbTransaction? AdoTx;
             public SqliteSession? Cli;
             public readonly List<(string Channel, object? Payload)> Pending = new();
@@ -242,6 +247,20 @@ public static class LynDb
             return r.Stdout;
         }
 
+        private void EnterAdoGate()
+        {
+            if (!_adoGate.Wait(AdoGateTimeout))
+                throw new TimeoutException("The database connection was busy for 30s: a transaction on it is still open");
+        }
+
+        private T WithAdo<T>(Func<T> work)
+        {
+            if (InTransaction) return work(); // this flow has the gate
+            EnterAdoGate();
+            try { return work(); }
+            finally { _adoGate.Release(); }
+        }
+
         private DbCommand CreateAdoCommand(string sql, IReadOnlyList<object?>? parameters)
         {
             if (_ado!.State != ConnectionState.Open) _ado.Open();
@@ -280,8 +299,11 @@ public static class LynDb
             if (ctl.Success) return ExecuteTxControl(ctl.Groups[1].Value.ToUpperInvariant(), sql);
             if (_ado is not null)
             {
-                using var cmd = CreateAdoCommand(sql, parameters);
-                return cmd.ExecuteNonQuery();
+                return WithAdo(() =>
+                {
+                    using var cmd = CreateAdoCommand(sql, parameters);
+                    return cmd.ExecuteNonQuery();
+                });
             }
             EnsureWal();
             RunSqliteCli(Interpolate(sql, parameters), sql, false);
@@ -290,20 +312,7 @@ public static class LynDb
 
         public List<Dictionary<string, object?>> QueryRows(string sql, IReadOnlyList<object?>? parameters = null)
         {
-            if (_ado is not null)
-            {
-                using var cmd = CreateAdoCommand(sql, parameters);
-                using var reader = cmd.ExecuteReader();
-                var rows = new List<Dictionary<string, object?>>();
-                while (reader.Read())
-                {
-                    var row = new Dictionary<string, object?>(StringComparer.Ordinal);
-                    for (int i = 0; i < reader.FieldCount; i++)
-                        row[reader.GetName(i)] = reader.IsDBNull(i) ? null : reader.GetValue(i);
-                    rows.Add(row);
-                }
-                return rows;
-            }
+            if (_ado is not null) return WithAdo(() => AdoRows(sql, parameters));
 
             EnsureWal();
             string raw = RunSqliteCli(Interpolate(sql, parameters), sql, true).Trim();
@@ -313,6 +322,21 @@ public static class LynDb
             foreach (var item in arr)
                 if (item is Dictionary<string, object?> d) outList.Add(d);
             return outList;
+        }
+
+        private List<Dictionary<string, object?>> AdoRows(string sql, IReadOnlyList<object?>? parameters)
+        {
+            using var cmd = CreateAdoCommand(sql, parameters);
+            using var reader = cmd.ExecuteReader();
+            var rows = new List<Dictionary<string, object?>>();
+            while (reader.Read())
+            {
+                var row = new Dictionary<string, object?>(StringComparer.Ordinal);
+                for (int i = 0; i < reader.FieldCount; i++)
+                    row[reader.GetName(i)] = reader.IsDBNull(i) ? null : reader.GetValue(i);
+                rows.Add(row);
+            }
+            return rows;
         }
 
         public Dictionary<string, object?>? QueryOne(string sql, IReadOnlyList<object?>? parameters = null)
@@ -325,9 +349,13 @@ public static class LynDb
         {
             if (_ado is not null)
             {
-                Execute(sql, parameters);
-                var row = QueryOne("SELECT last_insert_rowid() AS id;");
-                return row is not null && row.TryGetValue("id", out var v) && v is not null ? Convert.ToInt64(v) : 0;
+                // Both statements under one gate: another insert in between would give this caller its id
+                return WithAdo(() =>
+                {
+                    using (var cmd = CreateAdoCommand(sql, parameters)) cmd.ExecuteNonQuery();
+                    var row = AdoRows("SELECT last_insert_rowid() AS id;", null).FirstOrDefault();
+                    return row is not null && row.TryGetValue("id", out var v) && v is not null ? Convert.ToInt64(v) : 0;
+                });
             }
             EnsureWal();
             string combined = Interpolate(sql.TrimEnd(';'), parameters) + "; SELECT last_insert_rowid() AS id;";
@@ -403,17 +431,23 @@ public static class LynDb
         {
             if (_ado is not null)
             {
-                if (_ado.State != ConnectionState.Open) _ado.Open();
-                if (st.Manual)
+                EnterAdoGate();
+                try
                 {
-                    using var cmd = _ado.CreateCommand();
-                    cmd.CommandText = beginSql;
-                    cmd.ExecuteNonQuery();
+                    if (_ado.State != ConnectionState.Open) _ado.Open();
+                    if (st.Manual)
+                    {
+                        using var cmd = _ado.CreateCommand();
+                        cmd.CommandText = beginSql;
+                        cmd.ExecuteNonQuery();
+                    }
+                    else
+                    {
+                        st.AdoTx = _ado.BeginTransaction();
+                    }
                 }
-                else
-                {
-                    st.AdoTx = _ado.BeginTransaction();
-                }
+                catch { _adoGate.Release(); throw; }
+                st.HoldsGate = true;
             }
             else
             {
@@ -473,6 +507,7 @@ public static class LynDb
             st.Cli?.Dispose();
             st.Cli = null;
             _tx.Value = null;
+            if (st.HoldsGate) { st.HoldsGate = false; _adoGate.Release(); }
         }
 
         // A raw BEGIN / COMMIT / ROLLBACK passed to Execute(): opens or ends a transaction the framework tracks
