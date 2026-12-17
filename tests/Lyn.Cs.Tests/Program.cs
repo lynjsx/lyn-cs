@@ -21,6 +21,8 @@ DemoAppsTests.Run();
 Lyn.Testing.LynReset.All();
 CommonHardeningTests.Run();
 Lyn.Testing.LynReset.All();
+HardeningRound2Tests.Run();
+Lyn.Testing.LynReset.All();
 
 // Live DevServer + Node.js E2E test against examples/taskboard!
 Suite("Live DevServer + Node.js Browser Hydration & HTML5 DnD E2E", () =>
