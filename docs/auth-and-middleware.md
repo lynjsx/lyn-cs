@@ -91,6 +91,14 @@ if (claims is not null) {
 }
 ```
 
+```csharp
+string t = LynAuth.SignToken("invite", claims, 600, audience: "billing");      // for one app or service
+var c = LynAuth.VerifyToken("invite", t, audience: "billing",
+                            leewaySeconds: LynAuth.ClockLeeway);              // 30 s for servers whose clocks differ
+```
+
+A token with an audience is accepted only when you ask for that audience (and one without, only when you ask for none); `IssueToken(claims, ttl, audience: "mobile")` does the same for API tokens.
+
 - `LynAuth.RevokeToken(token)` works for every kind (session, API, Admin, your own) until the token would have expired anyway.
 - `LynAuth.RevokeUserTokens(userId)` ends every token issued to a user so far, on every device. Call it after a password change or when an account is disabled. With a custom `ITokenRevocations` store, implement `IUserTokenRevocations` too: otherwise only the current process knows about it.
 - Several processes can share one `FileTokenRevocations` file. If it can't be read or is damaged, tokens are refused, not accepted.
@@ -271,7 +279,25 @@ string state = LynAuth.GenerateCsrfToken();
 string authorizeUrl = LynAuth.OAuthAuthorizeUrl(github, state, pkce);
 ```
 
-When the provider redirects back to `/auth/github/callback?code=...&state=...`, verify `state` with `LynAuth.VerifyCsrfToken(...)`, then exchange `code` + `pkce.Verifier` at `provider.TokenUrl` using .NET's built-in `HttpClient`.
+Or let Lyn keep the state and verifier in a signed cookie and finish the login:
+
+```csharp
+private static readonly LynAuth.OAuthProvider github = LynAuth.GitHub(
+    LynEnv.Require("GITHUB_CLIENT_ID"), LynEnv.Require("GITHUB_CLIENT_SECRET"), "https://app.example.com/auth/github/callback");
+
+[Route("/auth/github")]
+public LynResponse githubLogin(LynRequest req) => LynAuth.OAuthRedirect(github);
+
+[Route("/auth/github/callback")]
+public LynResponse githubCallback(LynRequest req) {
+    LynAuth.OAuthUser u = LynAuth.OAuthCallback(github, req);   // state checked, code + PKCE exchanged, profile fetched
+    // u.Provider, u.Id, u.Email (verified or null), u.UnverifiedEmail, u.Name, u.Avatar, u.AccessToken, u.RefreshToken
+    return LynResponse.Redirect("/")
+        .WithSessionCookie("lyn_session", LynAuth.EncodeSession(dict("sub", u.Provider + ":" + u.Id)), 8 * 3600, req);
+}
+```
+
+The state cookie works once; a wrong state, a provider error or a failed request throws `InvalidOperationException`. Find accounts by `(Provider, Id)`, never by `UnverifiedEmail`.
 
 ---
 

@@ -194,7 +194,8 @@ public static class DocChallengeTests
                 "ui/pages/boom.lyncs",
                 "public LynNode Boom() {\n    var x = 1;\n    if (x == 1) throw new InvalidOperationException(\"kaboom\");\n    return <p>never</p>;\n}\n",
                 "ui/api/fail.lyncs",
-                "public int explode(int a) {\n    var b = a + 1;\n    if (b > 0) throw new InvalidOperationException(\"x\");\n    return b;\n}\n"));
+                "public int explode(int a) {\n    var b = a + 1;\n    if (b > 0) throw new InvalidOperationException(\"x\");\n    return b;\n}\n"
+                + "public LynNode Explode() => <button onClick={() => { explode(1); }}>x</button>;\n"));
             Exception? pageErr = null;
             try { app.Project.RenderFragment("Boom"); }
             catch (Exception ex) { pageErr = ex; }
@@ -408,6 +409,8 @@ public static class DocChallengeTests
 
         [RateLimit(Max = 1, Per = 60)]
         public int limited() => 1;
+
+        public LynNode ApiCallers() => <button onClick={() => { parseCsv("a"); maybe(null); money(1); echo(1); items(list()); nums(list()); fail(); limited(); }}>x</button>;
         """;
 
     private static void HttpTests()

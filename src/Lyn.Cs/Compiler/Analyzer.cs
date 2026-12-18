@@ -569,7 +569,7 @@ public sealed class Analyzer
                 if (fn.IsPrivate)
                 {
                     throw new LynErrors.CompileError(
-                        $"Server function {fn.Name}() is private and cannot be called from browser code in <{comp.Name}>; make it public (it becomes a /_lyn/rpc endpoint) or call it from a public function",
+                        $"Server function {fn.Name}() is private and cannot be called from browser code in <{comp.Name}>; make it public (browser code calling it makes it a /_lyn/rpc endpoint) or call it from a public function",
                         _file, comp.Line, 1);
                 }
                 fn.CalledFromHandlers = true;

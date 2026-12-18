@@ -124,7 +124,7 @@ string jobId = LynMail.Queue(
 );
 ```
 
-Run `./bin/lyncs queue:work` (or `LynQueue.WorkAll()` in a background worker loop) to deliver queued emails reliably with automatic retries on transient network hiccups.
+Run `./bin/lyncs queue:work` (or `lyncs serve --worker`) to deliver queued emails reliably with automatic retries on transient network hiccups.
 
 ---
 

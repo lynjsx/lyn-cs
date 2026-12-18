@@ -753,7 +753,7 @@ public sealed class CSharpEmitter
     /// <summary>html, which marks something the browser updates: what that reads is only sent when the server rendered it.</summary>
     private static string Seen(string mark, string html) => $"_seen(__lynSeen, {LynJson.Quote(mark)}, {LynJson.Quote(html)})";
 
-    private static (string? FnName, string? Args) ExtractRpcCall(string? code)
+    internal static (string? FnName, string? Args) ExtractRpcCall(string? code)
     {
         if (string.IsNullOrWhiteSpace(code)) return (null, null);
         var m = RpcCallRe.Match(code.Trim());

@@ -136,7 +136,7 @@ To keep `Lyn.Cs.dll` at **zero external NuGet dependencies**, `RoslynCompiler` l
 
 ## 5. Zero-Dependency SQLite3 CLI vs. ADO.NET Providers
 
-- Out of the box (zero NuGet dependencies), `LynDb.Connect("storage/app.sqlite", wal: true)` invokes the system `sqlite3` CLI with `-bail` and `-safe` flags and full identifier/value escaping. It is great for local development, prototypes, and light-traffic apps.
+- Out of the box (zero NuGet dependencies), `LynDb.Connect("storage/app.sqlite", wal: true)` invokes the system `sqlite3` CLI with `-bail` and `-safe` flags, checked identifiers and bound values (`.parameter set`, hex-encoded). It is great for local development, prototypes, and light-traffic apps.
 - Outside a transaction, the CLI driver starts one `sqlite3` process per statement, so `":memory:"` does not persist across queries. If another process holds the database lock, a statement waits up to 5 seconds before failing.
 - `Transaction(...)` is a **real transaction** on the CLI driver: one `sqlite3` process stays open from `BEGIN` to `COMMIT`/`ROLLBACK`, so a rolled-back insert really is gone, and nested `Transaction(...)` calls use savepoints. (Older builds ran each statement in its own process, so nothing rolled back.) While it is open, other writers wait, so keep transactions short.
 - For high write concurrency, `SELECT ... FOR UPDATE`, or server databases (**PostgreSQL, SQL Server, MySQL**), pass any standard ADO.NET `DbConnection` (`Microsoft.Data.Sqlite`, `Npgsql`, `Microsoft.Data.SqlClient`, `MySqlConnector`) to `LynDb.ConnectAdo(...)`.
@@ -253,7 +253,7 @@ Nothing here changes your `.lyncs` code for most apps. Check these points first:
 
 - With `FileStore` or `RedisStore`, rate limits, Admin login limits and service replay checks are shared between processes. If the store is down, signed service calls are refused.
 - `LynDb.ConnectAdo`: statements run one at a time, and a transaction keeps the connection until it ends. Code that opens a transaction and then waits for another thread using the same connection gets a `TimeoutException` after 30 seconds.
-- `LynQueue.Retry(id)` takes failed jobs only (`force: true` for one left running by a killed worker). In production, browsers see `"Job failed"` instead of the exception text. 1,000 completed jobs are kept.
+- `LynQueue.Retry(id)` takes failed jobs only (`force: true` for one left running by a killed worker; after `LynQueue.LeaseSeconds` another worker takes it anyway). In production, browsers see `"Job failed"` instead of the exception text. 1,000 completed jobs are kept.
 - A damaged `FileTokenRevocations` file refuses tokens instead of accepting revoked ones.
 - `LynAuth.StripPassword` removes more credential columns (see [Auth](auth-and-middleware.md#what-reaches-the-browser-security)).
 - `Permissions.UpdateRole` / `UpdateUserGroup` throw for an id that doesn't exist.

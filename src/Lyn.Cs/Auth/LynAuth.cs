@@ -108,7 +108,19 @@ public static class LynAuth
     private const int MaxIterations = 10_000_000;
 
     public sealed record PkcePair(string Verifier, string Challenge, string Method);
-    public sealed record OAuthProvider(string Name, string AuthorizeUrl, string TokenUrl, string UserInfoUrl, string ClientId, string ClientSecret, string RedirectUri, string Scope);
+    /// <summary>
+    /// An OAuth 2.0 provider. <paramref name="EmailsUrl"/> lists the account's addresses with a verified flag
+    /// (GitHub's /user/emails).
+    /// </summary>
+    public sealed record OAuthProvider(string Name, string AuthorizeUrl, string TokenUrl, string UserInfoUrl, string ClientId, string ClientSecret, string RedirectUri, string Scope, string? EmailsUrl = null);
+
+    /// <summary>
+    /// The profile OAuthCallback returns. <see cref="Email"/> is an address the provider verified, else null; an
+    /// address it gave without verifying is <see cref="UnverifiedEmail"/>: fine to show or prefill, never to find an
+    /// account by. Find accounts by (Provider, Id).
+    /// </summary>
+    public sealed record OAuthUser(string Provider, string Id, string? Email, string? UnverifiedEmail, string? Name, string? Avatar,
+        string AccessToken, string? RefreshToken, long? ExpiresIn, Dictionary<string, object?> Raw);
 
     private static string? _secret;
     private static string? _devSecret;
@@ -436,19 +448,21 @@ public static class LynAuth
     /// <summary>Purpose of the Lyn Admin session cookie.</summary>
     public const string AdminPurpose = "admin";
 
-    private static readonly HashSet<string> ReservedClaims = new(StringComparer.Ordinal) { "_exp", "_aud", "_jti", "_iat" };
+    private static readonly HashSet<string> ReservedClaims = new(StringComparer.Ordinal) { "_exp", "_aud", "_jti", "_iat", "_audience" };
 
     /// <summary>
     /// Signs claims for one purpose ("session", "api", "admin", "password-reset", ...). The token carries the
     /// purpose, an expiry and a random id, so it can be revoked, and a token minted for one purpose is refused
-    /// for every other.
+    /// for every other. With an <paramref name="audience"/> (the app or service it is for), VerifyToken accepts it
+    /// only when asked for that audience.
     /// </summary>
-    public static string SignToken(string purpose, Dictionary<string, object?> claims, long ttlSeconds)
+    public static string SignToken(string purpose, Dictionary<string, object?> claims, long ttlSeconds, string? audience = null)
     {
         if (string.IsNullOrWhiteSpace(purpose)) throw new ArgumentException("Token purpose is required", nameof(purpose));
         var data = new Dictionary<string, object?>(StringComparer.Ordinal);
         foreach (var kv in claims) if (!ReservedClaims.Contains(kv.Key)) data[kv.Key] = kv.Value;
         data["_aud"] = purpose.Trim();
+        if (!string.IsNullOrEmpty(audience)) data["_audience"] = audience;
         data["_jti"] = Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
         data["_iat"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         data["_exp"] = DateTimeOffset.UtcNow.ToUnixTimeSeconds() + Math.Max(1, ttlSeconds);
@@ -457,12 +471,23 @@ public static class LynAuth
         return $"{b64}.{sig}";
     }
 
-    /// <summary>The claims of a valid, unexpired, unrevoked token minted for <paramref name="purpose"/>, else null.</summary>
-    public static Dictionary<string, object?>? VerifyToken(string purpose, string? token)
+    /// <summary>How many seconds the clocks of two servers sharing tokens may differ by (the leeway VerifyToken can allow).</summary>
+    public const int ClockLeeway = 30;
+    // The most leeway VerifyToken allows; a revoked token stays refused that long after it expires
+    private const int MaxLeeway = 300;
+
+    /// <summary>
+    /// The claims of a valid, unexpired, unrevoked token minted for <paramref name="purpose"/>, else null. A token
+    /// signed for an audience is accepted only when <paramref name="audience"/> is the same, and one without an
+    /// audience only when none is asked for. <paramref name="leewaySeconds"/> accepts a token that expired that
+    /// long ago (another server's clock may be behind; see ClockLeeway).
+    /// </summary>
+    public static Dictionary<string, object?>? VerifyToken(string purpose, string? token, string? audience = null, int leewaySeconds = 0)
     {
-        var parsed = DecodeSigned(token);
+        var parsed = DecodeSigned(token, leewaySeconds);
         if (parsed is null) return null;
         if (parsed.GetValueOrDefault("_aud") as string != purpose) return null;
+        if (parsed.GetValueOrDefault("_audience") as string != (string.IsNullOrEmpty(audience) ? null : audience)) return null;
         string? jti = parsed.GetValueOrDefault("_jti") as string;
         if (string.IsNullOrEmpty(jti) || IsRevoked(jti) || IsUserRevoked(parsed)) return null;
         foreach (string k in ReservedClaims) parsed.Remove(k);
@@ -470,7 +495,7 @@ public static class LynAuth
     }
 
     // Signature and expiry only: callers check the purpose and revocation
-    private static Dictionary<string, object?>? DecodeSigned(string? token)
+    private static Dictionary<string, object?>? DecodeSigned(string? token, int leewaySeconds = 0)
     {
         if (string.IsNullOrEmpty(token) || token.Length > 16_384) return null;
         int dot = token.IndexOf('.');
@@ -484,7 +509,7 @@ public static class LynAuth
             var parsed = LynJson.ParseObject(json);
             if (!parsed.TryGetValue("_exp", out var expObj) || expObj is null) return null;
             long exp = Convert.ToInt64(expObj);
-            if (DateTimeOffset.UtcNow.ToUnixTimeSeconds() > exp) return null;
+            if (DateTimeOffset.UtcNow.ToUnixTimeSeconds() > exp + Math.Clamp(leewaySeconds, 0, MaxLeeway)) return null;
             return parsed;
         }
         catch { return null; }
@@ -504,8 +529,8 @@ public static class LynAuth
     public static Dictionary<string, object?>? DecodeSession(string? token) => VerifyToken(SessionPurpose, token);
 
     /// <summary>A Bearer API token (purpose "api"); its claims also carry its id as "jti".</summary>
-    public static string IssueToken(Dictionary<string, object?> claims, long ttlSeconds = 24 * 3600) =>
-        SignToken(ApiPurpose, claims, ttlSeconds);
+    public static string IssueToken(Dictionary<string, object?> claims, long ttlSeconds = 24 * 3600, string? audience = null) =>
+        SignToken(ApiPurpose, claims, ttlSeconds, audience);
 
     /// <summary>The claims of a valid Bearer API token (session and Admin tokens are refused).</summary>
     public static Dictionary<string, object?>? VerifyToken(string? token) => VerifyToken(ApiPurpose, token);
@@ -513,10 +538,10 @@ public static class LynAuth
     /// <summary>Revokes any token this app signed (session, Bearer, Admin) until it would have expired.</summary>
     public static void RevokeToken(string? token)
     {
-        var claims = DecodeSigned(token);
+        var claims = DecodeSigned(token, MaxLeeway);
         string? jti = claims?.GetValueOrDefault("_jti") as string;
         if (string.IsNullOrEmpty(jti)) return;
-        long exp = Convert.ToInt64(claims!["_exp"]);
+        long exp = Convert.ToInt64(claims!["_exp"]) + MaxLeeway;
         if (_tokenRevocations is not null) _tokenRevocations.Revoke(jti, exp);
         else
         {
@@ -595,7 +620,7 @@ public static class LynAuth
     }
 
     public static OAuthProvider GitHub(string clientId, string clientSecret, string redirectUri, string scope = "read:user user:email") =>
-        new("github", "https://github.com/login/oauth/authorize", "https://github.com/login/oauth/access_token", "https://api.github.com/user", clientId, clientSecret, redirectUri, scope);
+        new("github", "https://github.com/login/oauth/authorize", "https://github.com/login/oauth/access_token", "https://api.github.com/user", clientId, clientSecret, redirectUri, scope, "https://api.github.com/user/emails");
 
     public static OAuthProvider Google(string clientId, string clientSecret, string redirectUri, string scope = "openid email profile") =>
         new("google", "https://accounts.google.com/o/oauth2/v2/auth", "https://oauth2.googleapis.com/token", "https://openidconnect.googleapis.com/v1/userinfo", clientId, clientSecret, redirectUri, scope);
@@ -605,6 +630,160 @@ public static class LynAuth
 
     public static OAuthProvider Microsoft(string clientId, string clientSecret, string redirectUri, string tenant = "common", string scope = "openid email profile") =>
         new("microsoft", $"https://login.microsoftonline.com/{tenant}/oauth2/v2.0/authorize", $"https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token", "https://graph.microsoft.com/oidc/userinfo", clientId, clientSecret, redirectUri, scope);
+
+    /// <summary>The cookie OAuthRedirect keeps the signed state and PKCE verifier in (10 minutes, HttpOnly).</summary>
+    public const string OAuthStateCookie = "lyn_oauth_state";
+    private const string OAuthStatePurpose = "oauth-state";
+
+    /// <summary>
+    /// A 302 to the provider's login page, with a new state and PKCE verifier signed into the HttpOnly
+    /// <see cref="OAuthStateCookie"/>. The cookie is Secure when the redirect URI is https.
+    /// </summary>
+    public static Lyn.Http.LynResponse OAuthRedirect(OAuthProvider provider, bool? secureCookie = null)
+    {
+        var pkce = GeneratePkce();
+        string state = GenerateCsrfToken();
+        string cookie = SignToken(OAuthStatePurpose, new Dictionary<string, object?> { ["p"] = provider.Name, ["s"] = state, ["v"] = pkce.Verifier }, 600);
+        bool secure = secureCookie ?? provider.RedirectUri.StartsWith("https://", StringComparison.OrdinalIgnoreCase);
+        return Lyn.Http.LynResponse.Redirect(OAuthAuthorizeUrl(provider, state, pkce))
+            .WithCookie(OAuthStateCookie, cookie, 600, secure: secure)
+            .WithHeader("Cache-Control", "no-store");
+    }
+
+    /// <summary>
+    /// Finishes an OAuthRedirect login: checks the callback's state against the signed state cookie (which then
+    /// can't be used again), exchanges the code and PKCE verifier for tokens, and fetches the profile. Throws
+    /// InvalidOperationException when the provider sent an error, the state doesn't match or a request fails.
+    /// </summary>
+    public static OAuthUser OAuthCallback(OAuthProvider provider, Lyn.Http.LynRequest req)
+    {
+        ThrowOnProviderError(req);
+        string? cookie = req.Cookie(OAuthStateCookie);
+        var data = VerifyToken(OAuthStatePurpose, cookie);
+        if (data is null || data.GetValueOrDefault("p") as string != provider.Name)
+            throw new InvalidOperationException("Invalid or expired OAuth state cookie");
+        var user = OAuthCallback(provider, req.Query("code"), req.Query("state"), data["s"] as string ?? "", data["v"] as string);
+        RevokeToken(cookie);
+        return user;
+    }
+
+    /// <summary>
+    /// The callback with a state and PKCE verifier you stored yourself: <paramref name="state"/> must equal
+    /// <paramref name="expectedState"/>, then the code is exchanged for tokens and the profile is fetched.
+    /// </summary>
+    public static OAuthUser OAuthCallback(OAuthProvider provider, string? code, string? state, string expectedState, string? verifier)
+    {
+        code = code?.Trim();
+        state = state?.Trim();
+        if (string.IsNullOrEmpty(code) || string.IsNullOrEmpty(state))
+            throw new InvalidOperationException("OAuth callback missing code or state parameter");
+        if (string.IsNullOrEmpty(expectedState) || !SecureCompare(expectedState, state))
+            throw new InvalidOperationException("OAuth state mismatch (possible CSRF attempt)");
+
+        var form = new List<KeyValuePair<string, string>>
+        {
+            new("grant_type", "authorization_code"),
+            new("client_id", provider.ClientId),
+            new("client_secret", provider.ClientSecret),
+            new("code", code),
+            new("redirect_uri", provider.RedirectUri),
+        };
+        if (!string.IsNullOrEmpty(verifier)) form.Add(new("code_verifier", verifier));
+        var (status, body) = OAuthSend(HttpMethod.Post, provider.TokenUrl, null, new FormUrlEncodedContent(form));
+        if (status is < 200 or >= 300) throw new InvalidOperationException($"OAuth token exchange failed (HTTP {status})");
+        Dictionary<string, object?> token;
+        try { token = LynJson.ParseObject(body); }
+        catch (Exception) { throw new InvalidOperationException("OAuth token response was not JSON"); }
+        if (token.GetValueOrDefault("access_token") is not string access || access.Length == 0)
+            throw new InvalidOperationException("OAuth token response did not include access_token");
+        string? refresh = token.GetValueOrDefault("refresh_token") as string;
+        long? expiresIn = token.GetValueOrDefault("expires_in") switch
+        {
+            null => null,
+            string str when long.TryParse(str, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out long n) => n,
+            string => null,
+            var v => Convert.ToInt64(v, System.Globalization.CultureInfo.InvariantCulture),
+        };
+
+        var (pStatus, pBody) = OAuthSend(HttpMethod.Get, provider.UserInfoUrl, access, null);
+        if (pStatus is < 200 or >= 300) throw new InvalidOperationException($"OAuth user profile request failed (HTTP {pStatus})");
+        Dictionary<string, object?> raw;
+        try { raw = LynJson.ParseObject(pBody); }
+        catch (Exception) { throw new InvalidOperationException("OAuth user profile response was not valid JSON"); }
+
+        var (email, unverified) = OAuthEmails(provider, raw, access);
+        string id = Convert.ToString(raw.GetValueOrDefault("sub") ?? raw.GetValueOrDefault("id"), System.Globalization.CultureInfo.InvariantCulture) ?? "";
+        string? name = FirstString(raw, "name", "displayName", "global_name", "username", "login");
+        string? avatar = provider.Name == "discord" && raw.GetValueOrDefault("avatar") is string av && av.Length > 0 && id.Length > 0
+            ? $"https://cdn.discordapp.com/avatars/{id}/{av}.png"
+            : FirstString(raw, "avatar_url", "picture", "avatar");
+        return new OAuthUser(provider.Name, id, email, unverified, name, avatar, access, refresh, expiresIn, raw);
+    }
+
+    private static void ThrowOnProviderError(Lyn.Http.LynRequest req)
+    {
+        string? error = req.Query("error");
+        if (!string.IsNullOrEmpty(error))
+            throw new InvalidOperationException("OAuth provider error: " + (req.Query("error_description") is { Length: > 0 } d ? d : error));
+    }
+
+    private static string? FirstString(Dictionary<string, object?> raw, params string[] keys)
+    {
+        foreach (string k in keys)
+            if (raw.GetValueOrDefault(k) is string v && v.Trim().Length > 0) return v.Trim();
+        return null;
+    }
+
+    // Only the provider's word makes an address verified: an app that finds accounts by email would otherwise sign
+    // in whoever put the victim's address on their own provider account
+    private static (string? Verified, string? Unverified) OAuthEmails(OAuthProvider provider, Dictionary<string, object?> raw, string access)
+    {
+        string? given = FirstString(raw, "email", "mail", "userPrincipalName");
+        static bool True(object? claim) => claim is true || claim as string == "true";
+        (string?, string?) Split(bool verified) => verified ? (given, null) : (null, given);
+        if (provider.EmailsUrl is not null)
+        {
+            var emails = new List<Dictionary<string, object?>>();
+            try
+            {
+                var (st, body) = OAuthSend(HttpMethod.Get, provider.EmailsUrl, access, null);
+                if (st is >= 200 and < 300 && LynJson.Parse(body) is List<object?> list)
+                    emails.AddRange(list.OfType<Dictionary<string, object?>>().Where(e => e.GetValueOrDefault("email") is string { Length: > 0 }));
+            }
+            catch (Exception) { }
+            var verified = emails.Where(e => e.GetValueOrDefault("verified") is true).ToList();
+            var pick = verified.FirstOrDefault(e => e.GetValueOrDefault("primary") is true) ?? verified.FirstOrDefault();
+            if (pick is not null) return ((string)pick["email"]!, null);
+            return (null, given ?? emails.Select(e => (string?)e["email"]).FirstOrDefault());
+        }
+        return provider.Name switch
+        {
+            "discord" => Split(raw.GetValueOrDefault("verified") is true),
+            // Graph's mail and userPrincipalName are set by each tenant's admins: never verified
+            "microsoft" => (null, given),
+            _ => Split(True(raw.GetValueOrDefault("email_verified"))),
+        };
+    }
+
+    private static readonly HttpClient OAuthHttp = Lyn.Util.OutboundHttp.Create(TimeSpan.FromSeconds(10));
+
+    private static (int Status, string Body) OAuthSend(HttpMethod method, string url, string? bearer, HttpContent? content)
+    {
+        using var msg = new HttpRequestMessage(method, url) { Content = content };
+        msg.Headers.TryAddWithoutValidation("Accept", "application/json");
+        msg.Headers.TryAddWithoutValidation("User-Agent", "Lyn-OAuth/1.0");
+        if (bearer is not null) msg.Headers.TryAddWithoutValidation("Authorization", "Bearer " + bearer);
+        try
+        {
+            using var res = OAuthHttp.Send(msg);
+            using var reader = new StreamReader(res.Content.ReadAsStream());
+            return ((int)res.StatusCode, reader.ReadToEnd());
+        }
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
+        {
+            throw new InvalidOperationException($"OAuth request to {new Uri(url).GetLeftPart(UriPartial.Path)} failed: {ex.Message}");
+        }
+    }
 
     // --- Crypto Helpers ---
 

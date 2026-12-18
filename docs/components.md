@@ -314,6 +314,15 @@ public LynNode TodoApp() {
 }
 ```
 
+### Reading a Checkbox
+
+```csharp
+bool agree = state(false);
+return <input type="checkbox" checked={agree} onChange={e => { agree = e.target.@checked; }} />;
+```
+
+`checked` is a C# keyword, so write `e.target.@checked`; in the browser it is the box's `checked`.
+
 ### `onMount` Lifecycle & Automatic Cleanup
 
 `onMount={el => ...}` runs once after the element mounts in the browser DOM. Return a zero-argument cleanup lambda to clear timers or listeners automatically when the element unmounts or SPA navigation leaves the page:
@@ -386,6 +395,21 @@ What Lyn does automatically for `renameTask(id, title)`:
 5. **RPC batching**: `POST /_lyn/rpc` also accepts `{ "batch": [ { "fn": "...", "args": [...] }, ... ] }` (up to 50 calls per request).
 6. **Declarative guards**: Add `[Auth]`, `[Auth("admin")]`, `[Permission("tasks.edit")]`, `[RateLimit(Max = 60, Per = 60)]`, or `[Middleware(typeof(MyMw))]` right above the method.
 7. **The request**: a `LynRequest req` parameter receives the request being answered (cookies, headers, `req.ClientIp`); the browser doesn't pass it and can't fake it (`public Dict whoami(LynRequest req) => dict("ip", req.ClientIp);`, called as `whoami()`).
+
+### Only What Browser Code Calls Is Reachable
+
+```csharp
+public Dict renameTask(int id, string title) { ... }   // a handler calls it: POST /_lyn/rpc
+public void reindexAll() { ... }                        // nothing in the browser calls it: 404 at /_lyn/rpc
+
+[Service("billing")]
+public Dict charge(int orderId) { ... }                 // only through the service mesh, signed with LYN_SERVICE_SECRET
+
+[Admin(Title = "Wipe cache")]
+public void wipe() { ... }                              // only through /_lyn/admin; a handler calling it is a compile error
+```
+
+A function is an RPC only when some `.lyncs` browser code (a handler, markup in an island, or `live(fn())`) calls it; anything else answers `404 Unknown server function`, as if it didn't exist. `lyncs list` prints the RPCs and, apart, the `[Service]` functions that only the mesh reaches.
 
 ---
 

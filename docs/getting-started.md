@@ -57,7 +57,7 @@ dotnet build src/Lyn.Cs.Cli/Lyn.Cs.Cli.csproj -c Release
 Expected output:
 
 ```text
-lyn-cs 0.4.0 (.NET 11.0.0)
+lyn-cs 0.5.0 (.NET 11.0.0)
 ```
 
 If you prefer not to use `./bin/lyncs`, you can also run any command directly with `dotnet run --project src/Lyn.Cs.Cli -- <command>`.
@@ -84,7 +84,7 @@ Available scaffolding presets:
 - *(default)* — Full-stack starter with `lyn.json`, `public/style.css`, `ui/pages/layout.lyncs`, and an interactive `ui/pages/index.lyncs`.
 - `--minimal` — Compact single-page starter with `lyn.json`, `layout.lyncs`, and `index.lyncs`.
 - `--api` — JSON API starter with `lyn.json` and `ui/api/health.lyncs` (`GET /api/ping`).
-- `--saas` — Full-stack starter plus `ui/api/health.lyncs` ready for adding `[Auth]`, `[Permission]`, and `[Admin]` routes.
+- `--saas` — Full-stack starter plus `ui/api/health.lyncs`, a SQLite connection in `src/LynStartup.cs`, and a `/projects` CRUD page with its migration (`lyncs migrate` creates the table).
 
 Here is the exact folder structure created by `./bin/lyncs new hello-lyn`:
 
@@ -110,7 +110,7 @@ Start the development server:
 Expected terminal output:
 
 ```text
-Lyn C# 0.4.0 serving /path/to/lyn-cs/hello-lyn (.NET 11.0.0)
+Lyn C# 0.5.0 serving /path/to/lyn-cs/hello-lyn (.NET 11.0.0)
   App:           http://127.0.0.1:8085/
   Studio:        http://127.0.0.1:8085/_lyn/studio (loopback clients only)
   Lyn Admin UI:  http://127.0.0.1:8085/_lyn/admin
@@ -320,7 +320,7 @@ Pages (4):
   /notes                   -> <NotesPage />  (ui/pages/notes.lyncs)
   /users/:id               -> <UserProfile />  (ui/pages/users/[id].lyncs)
 Endpoints (0):
-Server RPCs (2):
+Server RPCs, called from the browser (2):
   greet(string name)
   addNote(string text)
 ```

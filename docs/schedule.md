@@ -159,19 +159,19 @@ _ = Task.Run(async () => {
 **Option B: System `crontab`, systemd timer, or Kubernetes `CronJob`** calling `./bin/lyncs schedule:run` once per minute:
 
 ```bash
-# Inspect registered schedules
-./bin/lyncs schedule:list
-
-# Execute all tasks due for the current minute
-./bin/lyncs schedule:run
+./bin/lyncs schedule:list my-app   # the tasks LynStartup registers
+./bin/lyncs schedule:run my-app    # run what is due this minute (from crontab)
+./bin/lyncs schedule:work my-app   # or: a foreground loop that runs due tasks every minute
 ```
+
+Each command loads the app first (`LynStartup.Configure` runs), so it sees the tasks the app defines.
 
 `schedule:run` prints `Ran: ...` for tasks that finished and `Failed: ...` for tasks that threw, and **exits with code `1` when any task failed**, so your cron log, systemd unit or Kubernetes `CronJob` shows the failure.
 
 Example Linux/macOS `crontab` entry:
 
 ```cron
-* * * * * cd /srv/my-app && /usr/local/bin/lyncs schedule:run >> /var/log/lyncs-cron.log 2>&1
+* * * * * cd /srv/my-app && /usr/local/bin/lyncs schedule:run . >> /var/log/lyncs-cron.log 2>&1
 ```
 
 ---

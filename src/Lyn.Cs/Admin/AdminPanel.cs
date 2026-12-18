@@ -624,7 +624,10 @@ public sealed class AdminPanel
             {
                 if (target.Registered is not null) return target.Registered.Handler(new Dictionary<string, object?>(args), req);
                 if (target.AdminFn is not null)
+                {
+                    ServerRegistry.CheckGlobalGuard(target.AdminFn.Name, rawUser);
                     return _project.ServerRegistry.InvokeNamed(target.AdminFn.Name, target.AdminFn.Instance, target.AdminFn.Method, target.AdminFn.Params, target.AdminFn.Auth, target.AdminFn.Permissions, target.AdminFn.RateLimit, args, rawUser, req.ClientIp, req, target.AdminFn.Middlewares);
+                }
                 if (target.Rpc is not null)
                 {
                     ServerRegistry.CheckGlobalGuard(target.Rpc.Name, rawUser);

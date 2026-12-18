@@ -38,6 +38,13 @@ public Dict buildQuarterlyReport(int year, int quarter) {
 }
 ```
 
+```text
+browser handler calls chargeInvoice(...)  -> POST /_lyn/rpc on the app node, forwarded signed to billing
+nothing in the browser calls it            -> 404 for visitors; LynService.Call("billing", "chargeInvoice", ...) still works
+```
+
+A `[Service]` function is an RPC for visitors only if browser code calls it; the mesh, with a valid `X-Lyn-Service-Sig-V3`, reaches every `[Service]` function.
+
 ---
 
 ## 2. Inspecting Your Split Topology (`lyncs split:plan`)
@@ -66,6 +73,20 @@ Expected JSON output:
 ---
 
 ## 3. Running Isolated Service Workers & Round-Robin Failover
+
+### On One Machine: `--split`
+
+```bash
+./bin/lyncs serve my-app --split                  # every [Service] of the app gets its own process
+./bin/lyncs serve my-app --split=billing --replicas=2
+./bin/lyncs serve my-app --split=billing=http://10.0.0.7:8091   # one that runs elsewhere
+```
+
+```text
+  Service billing    -> http://127.0.0.1:53817, http://127.0.0.1:53818
+```
+
+Each child is `lyncs serve --service` with `LYN_SERVICE` set; the gateway signs with `LYN_SERVICE_SECRET` (a random one when unset) and stops the children when it stops. `--split-port=9100` picks the ports from 9100 up instead of free ones.
 
 ### Step A: Start One or More Isolated Service Workers
 

@@ -19,6 +19,8 @@ public static class FileCompiler
         public Dictionary<string, string> JsComponents { get; }
         public Dictionary<string, JsEmitter.CompMeta> Meta { get; }
         public Analyzer.Analysis Analysis { get; }
+        /// <summary>The server functions (of any file) that this file's browser code calls.</summary>
+        public HashSet<string> BrowserCalls { get; init; } = new(StringComparer.Ordinal);
         public int[] LineMap { get; internal set; } = Array.Empty<int>();
 
         public CompiledFile(
@@ -56,7 +58,7 @@ public static class FileCompiler
         string csCode = completed.Replace("    // __LYN_META_SLOT__", metaBlock, StringComparison.Ordinal);
 
         var cf = new CompiledFile(
-            file, cls, "Lyn.Compiled." + cls, hash, csCode, js.Components, js.Meta, analysis);
+            file, cls, "Lyn.Compiled." + cls, hash, csCode, js.Components, js.Meta, analysis) { BrowserCalls = js.ServerCalls };
         cf.LineMap = BuildLineMap(marks, csCode);
         return cf;
     }

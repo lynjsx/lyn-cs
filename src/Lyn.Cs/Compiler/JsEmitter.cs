@@ -9,13 +9,15 @@ namespace Lyn.Compiler;
 public sealed class JsEmitter
 {
     public sealed record CompMeta(bool Interactive, List<string> Modules, List<string> CsHelpers, int JsBytes);
-    public sealed record JsResult(Dictionary<string, string> Components, Dictionary<string, CompMeta> Meta);
+    /// <param name="ServerCalls">The server functions the browser code of these components calls</param>
+    public sealed record JsResult(Dictionary<string, string> Components, Dictionary<string, CompMeta> Meta, HashSet<string> ServerCalls);
 
     private static readonly string[] CallOptions = { "method", "body", "headers", "credentials", "lazy" };
 
     private readonly Analyzer.Analysis _analysis;
     private readonly Dictionary<string, CSharpEmitter.BindingPlan> _plans;
     private readonly IReadOnlySet<string>? _projectServerFns;
+    private readonly HashSet<string> _serverCalls = new(StringComparer.Ordinal);
 
     /// <param name="projectServerFns">The public server functions of the project's other files (RPC names are global)</param>
     public JsEmitter(Analyzer.Analysis analysis, Dictionary<string, CSharpEmitter.BindingPlan> plans, IReadOnlySet<string>? projectServerFns = null)
@@ -50,7 +52,7 @@ public sealed class JsEmitter
             }
         }
 
-        return new JsResult(compJs, compMeta);
+        return new JsResult(compJs, compMeta, _serverCalls);
     }
 
     private LynErrors.CompileError UnsupportedAt(Analyzer.CompDef comp, CSharpToJs.UnsupportedCodeException u)
@@ -110,6 +112,9 @@ public sealed class JsEmitter
 
         if (comp.LiveVars.Count > 0)
         {
+            // live(fn()) calls fn again from the browser when its channel changes
+            foreach (var lv in comp.LiveVars)
+                if (CSharpEmitter.ExtractRpcCall(lv.InitCode).FnName is { } rpc && serverFns.Contains(rpc)) _serverCalls.Add(rpc);
             modules.Add("live");
             modules.Add("server");
         }
@@ -215,6 +220,7 @@ public sealed class JsEmitter
         }
 
         compJs[comp.Name] = regJs;
+        _serverCalls.UnionWith(c2j.ServerCalls);
         compMeta[comp.Name] = new CompMeta(true, modList, csList, Encoding.UTF8.GetByteCount(regJs));
     }
 

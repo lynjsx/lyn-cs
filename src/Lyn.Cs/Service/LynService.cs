@@ -141,7 +141,10 @@ public static class LynService
         string body = LynJson.Stringify(new Dictionary<string, object?>
         {
             ["fn"] = fnName,
-            ["args"] = args ?? new List<object?>()
+            ["args"] = args ?? new List<object?>(),
+            // Each signature is accepted once, and the time in it is in seconds: without this, the same call made twice
+            // within a second would be refused as a replay
+            ["nonce"] = Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(16)).ToLowerInvariant()
         });
 
         Exception? lastError = null;

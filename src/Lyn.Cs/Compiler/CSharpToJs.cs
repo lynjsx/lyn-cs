@@ -160,6 +160,7 @@ public sealed partial class CSharpToJs
     private readonly HashSet<string> _derivedActive = new(StringComparer.Ordinal);
     private readonly HashSet<string> _usedCs = new(StringComparer.Ordinal);
     private readonly HashSet<string> _usedModules = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _serverCalls = new(StringComparer.Ordinal);
     private bool _needsAsync;
 
     /// <param name="serverFns">Server functions browser code calls over RPC (public ones, of every file)</param>
@@ -184,6 +185,8 @@ public sealed partial class CSharpToJs
 
     public HashSet<string> UsedCs => _usedCs;
     public HashSet<string> UsedModules => _usedModules;
+    /// <summary>The server functions this browser code calls: only these are reachable at /_lyn/rpc.</summary>
+    public HashSet<string> ServerCalls => _serverCalls;
 
     private static UnsupportedCodeException Unsupported(string what, string needle) =>
         new($"{what} can't run in the browser. In event handlers and other browser code use the C# subset in docs/browser-stdlib.md, or move this code into a server function.", needle);
@@ -1296,6 +1299,8 @@ public sealed partial class CSharpToJs
             {
                 int ms = i + (optional ? 2 : 1);
                 ms = Analyzer.SkipWsAndComments(code, ms);
+                // e.target.@checked: a C# keyword written as a name is the DOM property of that name
+                if (ms + 1 < len && code[ms] == '@' && (char.IsLetter(code[ms + 1]) || code[ms + 1] == '_')) ms++;
                 int me = ms;
                 while (me < len && (char.IsLetterOrDigit(code[me]) || code[me] == '_')) me++;
                 if (me > ms)
@@ -1694,6 +1699,7 @@ public sealed partial class CSharpToJs
                 if (_late is not null)
                     throw new UnsupportedCodeException($"{word}() would run again for it, as a request of its own.", word + "(");
                 _usedModules.Add("server");
+                _serverCalls.Add(word);
                 if (_inHandler)
                 {
                     if (_lambdaDepth > 0)

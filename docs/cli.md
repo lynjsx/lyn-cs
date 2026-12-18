@@ -28,7 +28,7 @@ To inspect your installed version or print help:
 
 ```bash
 ./bin/lyncs version
-# lyn-cs 0.4.0 (.NET 11.0.0)
+# lyn-cs 0.5.0 (.NET 11.0.0)
 
 ./bin/lyncs help
 ```
@@ -48,16 +48,24 @@ To inspect your installed version or print help:
 | `lyncs clear [dir]` | — | Delete `.lyn-cache` |
 | `lyncs make:component <Name>` | `make` | Scaffold `ui/components/<Name>.lyncs` |
 | `lyncs make:page <Name>` | — | Scaffold `ui/pages/<name>.lyncs` |
+| `lyncs make:crud <name> [dir]` | — | A migration plus a working list/create/delete page (`--fields=title:string,done:bool`, `--auth`, `--force`) |
+| `lyncs make:model <Name> [dir]` | — | `src/Models/<Name>.cs` with a fillable `LynDb.Model` (`--fields=...`, `--migration`) |
+| `lyncs make:migration <name> [dir]` | — | `src/Migrations/M<timestamp>_<name>.cs` (`create_notes_table` writes a `Schema.Create`) |
+| `lyncs make:job <Name> [dir]` | — | `src/Jobs/<Name>Job.cs` with a `LynQueue.Define` handler |
+| `lyncs migrate [dir]` | — | Load the app and run pending migrations |
+| `lyncs migrate:rollback [dir]` | — | Undo the last migration (`--step=N`) |
+| `lyncs migrate:status [dir]` | — | List migrations as `applied` or `pending` |
 | `lyncs ui:list` | — | List built-in UI Kit components |
 | `lyncs ui:add <Name> [dir]` | — | Copy a UI Kit component into `ui/components/` (`--force`) |
 | `lyncs ui:export [out] [dir]` | — | Export `ui/components/*.lyncs` into a portable JSON bundle |
 | `lyncs ui:install <file> [dir]` | — | Install a JSON component bundle into `ui/components/` (`--force`) |
-| `lyncs queue:work` | — | Process all currently due jobs in `LynQueue` |
-| `lyncs queue:status` | — | Print JSON queue statistics (`queued`, `running`, `completed`, `failed`) |
-| `lyncs queue:failed` | — | Print JSON list of dead-letter failed jobs |
-| `lyncs queue:retry <id or all>` | — | Re-queue one failed job or all failed jobs |
-| `lyncs schedule:list` | — | Print registered 5-field cron tasks |
-| `lyncs schedule:run` | — | Execute all cron tasks due in the current minute (exits `1` if a task failed) |
+| `lyncs queue:work [dir]` | — | Load the app and work its queue until Ctrl+C (`--stop-when-empty`, `--once`, `--sleep=ms`, `--max-jobs=N`, `--lease=s`) |
+| `lyncs queue:status [dir]` | — | Print JSON queue statistics (`queued`, `running`, `completed`, `failed`) |
+| `lyncs queue:failed [dir]` | — | Print JSON list of dead-letter failed jobs |
+| `lyncs queue:retry <id or all> [dir]` | — | Re-queue one failed job or all failed jobs (`--force`: one left running) |
+| `lyncs schedule:list [dir]` | — | Print the app's 5-field cron tasks |
+| `lyncs schedule:run [dir]` | — | Execute the app's cron tasks due in the current minute (exits `1` if a task failed) |
+| `lyncs schedule:work [dir]` | — | Run due tasks every minute in the foreground (`--once`) |
 | `lyncs split:plan [dir]` | — | Print JSON topology of `[Service("...")]` RPC groups |
 | `lyncs lsp` | — | Start built-in LSP 3.17 server over stdio |
 | `lyncs version` | `-v`, `--version` | Show `lyn-cs` and `.NET` runtime versions |
@@ -75,7 +83,7 @@ Creates a ready-to-run project directory containing `lyn.json`, `public/style.cs
 ./bin/lyncs new my-app           # Full-stack starter (layout + interactive index)
 ./bin/lyncs new tiny-app --minimal
 ./bin/lyncs new my-api --api     # JSON API starter with GET /api/ping
-./bin/lyncs new my-saas --saas   # Full-stack UI + GET /api/ping API starter
+./bin/lyncs new my-saas --saas   # + SQLite in src/LynStartup.cs, /projects CRUD page and its migration (run lyncs migrate)
 ```
 
 ### `lyncs make:component` and `lyncs make:page`
@@ -93,6 +101,20 @@ Generate a clean `.lyncs` component or page boilerplate quickly:
 ./bin/lyncs make:page Settings ./my-app
 ```
 
+### `lyncs make:crud`, `make:model`, `make:migration`, `make:job` and `migrate`
+
+```bash
+./bin/lyncs make:crud notes --fields=title:string,done:bool,qty:int   # page at /notes + migration
+./bin/lyncs make:model Task --fields=title:string,priority:int --migration
+./bin/lyncs make:migration add_index_to_tasks
+./bin/lyncs make:job SendDigest      # then add SendDigestJob.Define(); to LynStartup.Configure
+./bin/lyncs migrate                  # Migrated: 20261218093000_create_notes, ...
+./bin/lyncs migrate:status           # [applied] / [pending] per migration
+./bin/lyncs migrate:rollback --step=1
+```
+
+Migrations are classes implementing `LynDb.IMigration` under `src/`, run in class-name order; `migrate` loads the app, so it uses the connection `LynStartup.Configure` opens.
+
 ---
 
 ## Development Server, Compilation & Inspection
@@ -109,7 +131,9 @@ Starts `Lyn.Http.DevServer` (zero-dependency HTTP/1.1 + SSE server built on `Tcp
 | `--prod` | `false` | Marks environment production (disables hot reload and Studio; requires a `LYN_APP_SECRET` of at least 32 bytes and fail-closed Admin) |
 | `--admin` | `false` | Forces `/_lyn/admin` enabled (also enabled automatically in dev when `[Admin]` routes exist) |
 | `--service` | `false` | Service-only microservice node; requires `LYN_SERVICE_SECRET` to verify signed calls |
+| `--worker` | `false` | Also work the queue and run due scheduled tasks in this process |
 | `--split=<name>=<url>,...` | *(none)* | Registers remote microservice targets (e.g. `--split=billing=http://127.0.0.1:8091`) |
+| `--split` / `--split=<name>,...` | *(none)* | Starts each `[Service]` (all, or the ones named) as a child `lyncs serve --service` (`--replicas=N`, `--split-port=P`) |
 
 Example:
 
@@ -120,7 +144,7 @@ Example:
 Expected output:
 
 ```text
-Lyn C# 0.4.0 serving /path/to/lyn-cs/examples/taskboard (.NET 11.0.0)
+Lyn C# 0.5.0 serving /path/to/lyn-cs/examples/taskboard (.NET 11.0.0)
   App:           http://127.0.0.1:8080/
   Studio:        http://127.0.0.1:8080/_lyn/studio (loopback clients only)
   Lyn Admin UI:  http://127.0.0.1:8080/_lyn/admin
@@ -219,15 +243,16 @@ See [Pre-Built UI Components](ui-components.md) for full prop references.
 
 ```bash
 # Background jobs (LynQueue)
-./bin/lyncs queue:work
-./bin/lyncs queue:status
-./bin/lyncs queue:failed
-./bin/lyncs queue:retry job_a1b2c3d4
-./bin/lyncs queue:retry all
+./bin/lyncs queue:work my-app --stop-when-empty
+./bin/lyncs queue:status my-app
+./bin/lyncs queue:failed my-app
+./bin/lyncs queue:retry job_a1b2c3d4 my-app
+./bin/lyncs queue:retry all my-app
 
 # Cron scheduler (LynSchedule); schedule:run exits 1 when a task failed
-./bin/lyncs schedule:list
-./bin/lyncs schedule:run
+./bin/lyncs schedule:list my-app
+./bin/lyncs schedule:run my-app
+./bin/lyncs schedule:work my-app
 
 # Microservices topology ([Service("...")])
 ./bin/lyncs split:plan my-app

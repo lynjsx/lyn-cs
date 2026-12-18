@@ -12,5 +12,7 @@
     <!-- Part of the .NET SDK: the AspNetCoreAdapter test runs against a real Kestrel -->
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
     <ProjectReference Include="..\..\src\Lyn.Cs\Lyn.Cs.csproj" />
+    <!-- Built alongside: the split test starts lyncs.dll as child processes -->
+    <ProjectReference Include="..\..\src\Lyn.Cs.Cli\Lyn.Cs.Cli.csproj" />
   </ItemGroup>
 </Project>

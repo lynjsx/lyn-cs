@@ -143,7 +143,11 @@ When a job handler throws an exception:
 
 Several processes may share one queue folder on the same machine. They claim jobs under a file lock, so each job runs once, see each other's new jobs, and share `uniqueKey`s. If a job can't be marked as running on disk, it isn't run. The newest 1,000 completed jobs are kept.
 
-A job whose worker was killed stays `"running"`: Lyn can't know whether the work was done. Once you have checked, put it back with `LynQueue.Retry(id, force: true)`.
+```csharp
+LynQueue.LeaseSeconds = 120;   // default 60; or: lyncs queue:work --lease=120
+```
+
+A claimed job is reserved for the lease, which its worker renews while the job runs. When a worker is killed the lease runs out and another worker takes the job again (it runs a second time, so make handlers safe to repeat); `LynQueue.Retry(id, force: true)` takes it back at once.
 
 ### Programmatic Worker & Inspection API
 
@@ -168,12 +172,17 @@ foreach (var f in failed) {
 ### CLI & Lyn Studio Operations
 
 ```bash
-./bin/lyncs queue:work            # Drain all due jobs
-./bin/lyncs queue:status          # Print JSON stats
-./bin/lyncs queue:failed          # Print failed dead-letter jobs
-./bin/lyncs queue:retry job_abc   # Re-queue one failed job
-./bin/lyncs queue:retry all       # Re-queue all failed jobs
+./bin/lyncs queue:work my-app                    # a worker: runs jobs as they come, until Ctrl+C
+./bin/lyncs queue:work my-app --stop-when-empty  # drain what is due, then exit (cron, CI)
+./bin/lyncs queue:work my-app --once             # one job
+./bin/lyncs queue:status my-app                  # JSON stats
+./bin/lyncs queue:failed my-app                  # failed dead-letter jobs
+./bin/lyncs queue:retry job_abc my-app           # re-queue one failed job (--force: one left running)
+./bin/lyncs queue:retry all my-app
+./bin/lyncs serve my-app --worker                # or work the queue inside the web process
 ```
+
+The commands load the app first, as `serve` does (`LynStartup.Configure` runs), so they see the queue folder, job handlers and connections it sets up. Run them from the folder `serve` runs from, so relative paths such as `"storage/queue"` mean the same folder.
 
 You can also click **Work Queue** and **Retry Failed** visually inside **Lyn Studio -> Database & Queue** (`/_lyn/studio`).
 

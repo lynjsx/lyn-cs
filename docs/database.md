@@ -33,6 +33,15 @@ LynDb.Register(
 );
 ```
 
+```csharp
+var conn = LynDb.Connection();
+conn.QueryRows("SELECT * FROM notes WHERE title = ? AND note <> 'why?'", new object?[] { "it's \\ fine" });
+// sent to sqlite3 as:  .parameter set ?1 "CAST(X'697427...' AS TEXT)"
+//                      SELECT * FROM notes WHERE title = ?1 AND note <> 'why?'
+```
+
+Both drivers bind values: on the `sqlite3` CLI each one goes into the shell's parameter table as hex, so no value is ever part of the SQL text. A `?` inside a string literal, a quoted name or a comment is text, not a placeholder.
+
 ### Pluggable ADO.NET (`DbConnection`) for Production Databases
 
 Pass any standard .NET `DbConnection` — `Microsoft.Data.Sqlite`, `Npgsql` (PostgreSQL), `Microsoft.Data.SqlClient` (SQL Server), or `MySqlConnector` (MySQL/MariaDB):
@@ -43,6 +52,20 @@ using Lyn.Db;
 // var pg = new NpgsqlConnection(LynEnv.Require("DATABASE_URL"));
 // LynDb.ConnectAdo(pg, name: "default");
 ```
+
+```csharp
+LynDb.ConnectAdo(new MySqlConnection(cs));                                  // dialect from the type: MySql
+LynDb.ConnectAdo(conn, dialect: LynDb.SqlDialect.Postgres);                 // or named
+```
+
+| Dialect | Identifiers | `t.Id()` | `Insert` id | `Upsert` | `Limit`/`Offset` |
+| --- | --- | --- | --- | --- | --- |
+| `Sqlite` | `"name"` | `INTEGER PRIMARY KEY AUTOINCREMENT` | `last_insert_rowid()` | `ON CONFLICT` | `LIMIT`/`OFFSET` |
+| `Postgres` | `"name"` | `BIGSERIAL PRIMARY KEY` | `RETURNING "id"` | `ON CONFLICT` | `LIMIT`/`OFFSET` |
+| `MySql` | `` `name` `` | `BIGINT AUTO_INCREMENT PRIMARY KEY` | `LAST_INSERT_ID()` | `ON DUPLICATE KEY UPDATE` | `LIMIT`/`OFFSET` |
+| `SqlServer` | `"name"` | `BIGINT IDENTITY(1,1) PRIMARY KEY` | `SCOPE_IDENTITY()` | not supported | `OFFSET`/`FETCH` |
+
+The query builder, schema builder, `Migrator`, RBAC tables and `HasTable`/`Columns` (through `information_schema`) follow the dialect. The test suite checks the SQL against a fake connection, not against live servers.
 
 Inside `.lyncs` files, `db("tasks")` is a built-in shortcut for `LynDb.Table("tasks")`. To query a secondary connection, pass `connName`: `LynDb.Table("events", connName: "analytics")`.
 
@@ -96,6 +119,17 @@ LynDb.Table("tasks")
 LynDb.Table("tasks").Where("id", newId).Delete();
 ```
 
+```csharp
+List<object?> titles = LynDb.Table("tasks").OrderBy("id").Pluck("title");
+object? spent = LynDb.Table("orders").Where("customer_id", 7).Sum("total");      // Avg, Min, Max too
+var perCustomer = LynDb.Table("orders")
+    .Select("customer_id", "COUNT(*) AS n", "SUM(total) AS spent")
+    .GroupBy("customer_id").Having("COUNT(*)", ">", 1).Get();
+LynDb.Table("stock").Upsert(rows, uniqueBy: new[] { "sku" }, update: new[] { "qty" });
+```
+
+`Select` takes a column, `col AS alias`, or `COUNT|SUM|AVG|MIN|MAX(col or *) AS alias`, nothing else; `Upsert` needs a unique index on the `uniqueBy` columns.
+
 ### Automatic `LiveHub` Tracking & Notifications
 
 `LynDb.Query` integrates seamlessly with [Realtime `live()` Subscriptions](live.md):
@@ -141,6 +175,15 @@ try {
     // The order insert was rolled back, and no "table:orders" live update was sent
 }
 ```
+
+```csharp
+LynDb.Transaction(conn => {
+    long id = conn.Table("orders").Insert(order);
+    conn.AfterCommit(() => LynMail.Queue(email, "Order received", text: $"#{id}"));   // or LynDb.AfterCommit(...)
+});
+```
+
+`AfterCommit` runs once the outermost `COMMIT` is done, never after a rollback (or a rolled-back savepoint), and at once outside a transaction.
 
 > **Keep transactions short.** While a transaction is open on SQLite, other writers wait (up to 5 seconds on the CLI driver, then fail). Don't call slow web APIs or send emails inside one: do that after it returns.
 
@@ -198,6 +241,16 @@ var migrator = new LynDb.Migrator()
 List<string> ran = migrator.Up();        // Runs only pending migrations
 var status = migrator.Status();          // [{ name, status: "applied" or "pending" }]
 List<string> rolled = migrator.Down(1);  // Rolls back the last 1 migration
+```
+
+Or let `lyncs migrate` find them: any `LynDb.IMigration` class in `src/` (`lyncs make:migration create_posts_table` writes one).
+
+```csharp
+public sealed class M20261218093000_create_posts : LynDb.IMigration
+{
+    public void Up(LynDb.Conn db) => LynDb.Schema.Create(db, "posts", t => t.Id().String("title").Timestamps());
+    public void Down(LynDb.Conn db) => LynDb.Schema.DropIfExists(db, "posts");
+}
 ```
 
 ---
@@ -267,6 +320,15 @@ Users.Delete(alice["id"]!);
 | `.Find(id, params string[] withRelations)` | Fetches one row by `PrimaryKey` or `null` |
 | `.FindOrFail(id, params string[] withRelations)` | Like `Find`, or throws `LynErrors.HttpError(..., 404)` |
 | `.Create(data)` / `.Update(id, data)` / `.Delete(id)` | Mass-assignment-filtered writes with optional `LiveChannel` notification |
+| `.Dirty(original, current)` / `.IsDirty(original, current, column?)` | The columns that changed between a row read earlier and your copy |
+| `.Save(original, current)` | Writes only those columns (`0` and no query when nothing changed) |
+
+```csharp
+var before = Tasks.FindOrFail(id);
+var task = new Dictionary<string, object?>(before) { ["title"] = "Renamed" };
+Tasks.Dirty(before, task);   // { "title": "Renamed" }
+Tasks.Save(before, task);    // UPDATE "tasks" SET "title" = ? WHERE "id" = ?
+```
 
 ---
 
@@ -276,7 +338,7 @@ Users.Delete(alice["id"]!);
 `LynDb.Model` is intentionally fail-closed. Chain `.Fillable("title", "status")` on your model definition before calling `.Create(...)` or `.Update(...)`.
 
 **`NUL byte in an SQL text value`**
-On the built-in `sqlite3` CLI driver, a string you tried to save contains the invisible `\0` character. SQLite would silently cut the text at that point, so Lyn refuses it. Strip it first: `value.Replace("\0", "")`.
+On the built-in `sqlite3` CLI driver, a string you tried to save contains the invisible `\0` character. The value would be stored, but `sqlite3` prints text only up to that point, so it would read back cut short: Lyn refuses it. Strip it first (`value.Replace("\0", "")`), store it as `byte[]`, or use `LynDb.ConnectAdo(...)`.
 
 **`Invalid SQL identifier: tasks.user_id` when calling `.Join(...)` or `.Where(...)`**
 `QuoteIdent` rejects dots so untrusted input cannot inject table qualifiers. Pass plain column names: `.Join("users", "user_id", "id", kind: "LEFT")` (Lyn qualifies both sides automatically: `"tasks"."user_id" = "users"."id"`).
