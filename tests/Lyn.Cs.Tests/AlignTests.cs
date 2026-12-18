@@ -55,6 +55,7 @@ public static class AlignTests
         Suite("Alignment: only what browser code calls is an RPC (F04)", RpcExposure);
         Suite("Alignment: the sqlite3 CLI driver binds values (F19)", SqliteBinding);
         Suite("Alignment: queue and schedule commands load the app (F25, F26, F42)", Workers);
+        Suite("Alignment: forms (F07)", Forms);
     }
 
     private static void RpcExposure()
@@ -343,5 +344,20 @@ public static class AlignTests
             finally { Lyn.Queue.LynQueue.LeaseSeconds = 60; }
         });
         LynReset.All();
+    }
+
+    private static void Forms()
+    {
+        Test("F07 a handler reads e.target.@checked (checked is a C# keyword) as the box's checked", () =>
+        {
+            const string src = "public LynNode Agree() {\n    bool agree = state(false);\n"
+                + "    return <label><input type=\"checkbox\" checked={agree} onChange={e => { agree = e.target.@checked; }} /> {agree ? \"yes\" : \"no\"}</label>;\n}\n";
+            var cf = Lyn.Compiler.FileCompiler.CompileSource(src, "/tmp/x/ui/pages/index.lyncs");
+            string js = string.Join("\n", cf.JsComponents.Values);
+            AssertContains(js, ".target.checked");
+            AssertNotContains(js, "@checked");
+            var app = LynApp.FromDir(Project("ui/pages/index.lyncs", src));
+            new LynAppTester(app).Get("/").AssertOk().AssertSee("no");
+        });
     }
 }

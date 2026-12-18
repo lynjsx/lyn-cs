@@ -1299,6 +1299,8 @@ public sealed partial class CSharpToJs
             {
                 int ms = i + (optional ? 2 : 1);
                 ms = Analyzer.SkipWsAndComments(code, ms);
+                // e.target.@checked: a C# keyword written as a name is the DOM property of that name
+                if (ms + 1 < len && code[ms] == '@' && (char.IsLetter(code[ms + 1]) || code[ms + 1] == '_')) ms++;
                 int me = ms;
                 while (me < len && (char.IsLetterOrDigit(code[me]) || code[me] == '_')) me++;
                 if (me > ms)

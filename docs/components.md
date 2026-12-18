@@ -314,6 +314,15 @@ public LynNode TodoApp() {
 }
 ```
 
+### Reading a Checkbox
+
+```csharp
+bool agree = state(false);
+return <input type="checkbox" checked={agree} onChange={e => { agree = e.target.@checked; }} />;
+```
+
+`checked` is a C# keyword, so write `e.target.@checked`; in the browser it is the box's `checked`.
+
 ### `onMount` Lifecycle & Automatic Cleanup
 
 `onMount={el => ...}` runs once after the element mounts in the browser DOM. Return a zero-argument cleanup lambda to clear timers or listeners automatically when the element unmounts or SPA navigation leaves the page:
