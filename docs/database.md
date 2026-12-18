@@ -320,6 +320,15 @@ Users.Delete(alice["id"]!);
 | `.Find(id, params string[] withRelations)` | Fetches one row by `PrimaryKey` or `null` |
 | `.FindOrFail(id, params string[] withRelations)` | Like `Find`, or throws `LynErrors.HttpError(..., 404)` |
 | `.Create(data)` / `.Update(id, data)` / `.Delete(id)` | Mass-assignment-filtered writes with optional `LiveChannel` notification |
+| `.Dirty(original, current)` / `.IsDirty(original, current, column?)` | The columns that changed between a row read earlier and your copy |
+| `.Save(original, current)` | Writes only those columns (`0` and no query when nothing changed) |
+
+```csharp
+var before = Tasks.FindOrFail(id);
+var task = new Dictionary<string, object?>(before) { ["title"] = "Renamed" };
+Tasks.Dirty(before, task);   // { "title": "Renamed" }
+Tasks.Save(before, task);    // UPDATE "tasks" SET "title" = ? WHERE "id" = ?
+```
 
 ---
 

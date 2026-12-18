@@ -62,6 +62,7 @@ public static class AlignTests
         Suite("Alignment: SQL dialects, query builder extras, after-commit (F19, F20, F21, F23)", Dialects);
         Suite("Alignment: generators and migrate (F21, F42)", Generators);
         Suite("Alignment: OAuth callback (F31)", OAuth);
+        Suite("Alignment: model dirty tracking (F22)", DirtyTracking);
     }
 
     private static void RpcExposure()
@@ -804,6 +805,36 @@ public static class AlignTests
             {
                 Environment.SetEnvironmentVariable("LYN_APP_SECRET", null);
             }
+        });
+        LynReset.All();
+    }
+
+    private static void DirtyTracking()
+    {
+        Test("F22 Model.Dirty/IsDirty/Save: only the changed columns are written; nothing when nothing changed", () =>
+        {
+            Lyn.Db.LynDb.Connect(Path.Combine(MakeTempDir("lyncs_dirty_"), "app.db"));
+            Lyn.Db.LynDb.Schema.Create("tasks", t => t.Id().String("title").Integer("priority", defaultVal: 0).Boolean("done").Float("score", defaultVal: 0));
+            var tasks = new Lyn.Db.LynDb.Model("tasks").Fillable("title", "priority", "done", "score");
+            var created = tasks.Create(new Dictionary<string, object?> { ["title"] = "a", ["priority"] = 2, ["done"] = false, ["score"] = 1.5 });
+            var before = tasks.FindOrFail(created["id"]!);
+
+            var same = new Dictionary<string, object?>(before) { ["priority"] = 2, ["done"] = false, ["score"] = 1.5m };
+            AssertFalse(tasks.IsDirty(before, same), "2 == 2L, false == 0, 1.5m == 1.5");
+            AssertEqual(0, tasks.Save(before, same));
+
+            var task = new Dictionary<string, object?>(before) { ["title"] = "b", ["done"] = true };
+            AssertEqual("done,title", string.Join(",", tasks.Dirty(before, task).Keys.OrderBy(k => k)));
+            AssertTrue(tasks.IsDirty(before, task, "title"));
+            AssertFalse(tasks.IsDirty(before, task, "priority"));
+
+            // Someone else changes priority meanwhile: Save leaves it alone (Update with the whole row would not)
+            Lyn.Db.LynDb.Table("tasks").Where("id", created["id"]).Update(new Dictionary<string, object?> { ["priority"] = 9 });
+            AssertEqual(1, tasks.Save(before, task));
+            var after = tasks.FindOrFail(created["id"]!);
+            AssertEqual("b", after["title"]);
+            AssertEqual(9L, Convert.ToInt64(after["priority"]));
+            AssertEqual(1L, Convert.ToInt64(after["done"]));
         });
         LynReset.All();
     }

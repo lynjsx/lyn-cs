@@ -1437,6 +1437,59 @@ public static class LynDb
             return n;
         }
 
+        /// <summary>
+        /// The columns of <paramref name="current"/> whose value differs from <paramref name="original"/> (a row Find
+        /// or All returned, before you changed a copy). Loaded relations and the primary key don't count.
+        /// </summary>
+        public Dictionary<string, object?> Dirty(Dictionary<string, object?> original, Dictionary<string, object?> current)
+        {
+            var dirty = new Dictionary<string, object?>(StringComparer.Ordinal);
+            foreach (var (k, v) in current)
+            {
+                if (string.Equals(k, PrimaryKey, StringComparison.OrdinalIgnoreCase) || _relations.ContainsKey(k)) continue;
+                if (!original.TryGetValue(k, out var before) || !SameValue(before, v)) dirty[k] = v;
+            }
+            return dirty;
+        }
+
+        /// <summary>Whether anything (or <paramref name="column"/>) changed between the two versions of a row.</summary>
+        public bool IsDirty(Dictionary<string, object?> original, Dictionary<string, object?> current, string? column = null)
+        {
+            var dirty = Dirty(original, current);
+            return column is null ? dirty.Count > 0 : dirty.ContainsKey(column);
+        }
+
+        /// <summary>
+        /// Writes only the changed columns of a row read earlier (mass-assignment rules as Update): 0 and no query
+        /// when nothing changed, so a save never overwrites columns someone else changed meanwhile.
+        /// </summary>
+        public int Save(Dictionary<string, object?> original, Dictionary<string, object?> current)
+        {
+            var dirty = Dirty(original, current);
+            if (dirty.Count == 0) return 0;
+            object id = original.GetValueOrDefault(PrimaryKey) ?? current.GetValueOrDefault(PrimaryKey)
+                ?? throw new ArgumentException($"The row has no '{PrimaryKey}'", nameof(original));
+            return Update(id, dirty);
+        }
+
+        private static bool SameValue(object? a, object? b)
+        {
+            if (a is null || b is null) return a is null && b is null;
+            if (IsNumber(a) && IsNumber(b))
+            {
+                try { return Convert.ToDecimal(a, CultureInfo.InvariantCulture) == Convert.ToDecimal(b, CultureInfo.InvariantCulture); }
+                catch (OverflowException) { return Convert.ToDouble(a, CultureInfo.InvariantCulture).Equals(Convert.ToDouble(b, CultureInfo.InvariantCulture)); }
+            }
+            // SQLite gives a boolean column back as 0/1 unless the model casts it
+            if (a is bool || b is bool)
+                return (a is bool || a is long or int) && (b is bool || b is long or int)
+                    && (a is bool ab ? ab : Convert.ToInt64(a, CultureInfo.InvariantCulture) != 0) == (b is bool bb ? bb : Convert.ToInt64(b, CultureInfo.InvariantCulture) != 0);
+            if (a is byte[] ba && b is byte[] bb2) return ba.AsSpan().SequenceEqual(bb2);
+            return string.Equals(Convert.ToString(a, CultureInfo.InvariantCulture), Convert.ToString(b, CultureInfo.InvariantCulture), StringComparison.Ordinal);
+        }
+
+        private static bool IsNumber(object v) => v is sbyte or byte or short or ushort or int or uint or long or ulong or float or double or decimal;
+
         public int Delete(object id)
         {
             int n = SoftDeletesEnabled
