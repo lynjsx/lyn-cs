@@ -1,3 +1,5 @@
+namespace Kanban.Ui.Pages;
+
 public Dict kanbanLoadBoard(string projectCode) => KanbanStore.LoadBoard(projectCode);
 public Dict kanbanMoveTask(int taskId, int targetColId, int beforeTaskId) {
     var res = KanbanStore.MoveTask(taskId, targetColId, beforeTaskId);

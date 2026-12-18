@@ -1,3 +1,5 @@
+namespace Roster.Ui.Pages;
+
 public List<Dict> rosterListSwaps() => RosterStore.Swaps();
 public List<Dict> rosterListTimeOff() => RosterStore.TimeOff();
 

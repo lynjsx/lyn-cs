@@ -1,3 +1,5 @@
+namespace Taskboard.Ui.Pages;
+
 private static readonly List<Dict> _tasks = new() {
     new Dict { ["id"] = 1, ["title"] = "Design .lyncs compiler", ["col"] = "done" },
     new Dict { ["id"] = 2, ["title"] = "Wire live() realtime updates", ["col"] = "doing" },
@@ -129,6 +131,7 @@ public LynNode TaskBoard() {
                     </div>
                 ))}
             </div>
+            <SizeCheck />
         </section>
     );
 }

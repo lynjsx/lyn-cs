@@ -1,3 +1,5 @@
+namespace Coop.Ui.Api;
+
 /// <summary>Cooperative member dashboard snapshot.</summary>
 [Route("/api/dashboard")]
 public Dict apiCoopDashboard() => CoopStore.ApiDashboard();

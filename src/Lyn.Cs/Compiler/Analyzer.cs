@@ -153,6 +153,9 @@ public sealed class Analyzer
     private readonly string _raw;
     private readonly string _file;
 
+    private static readonly Regex NamespaceWord = new(@"\Anamespace\b", RegexOptions.Compiled);
+    private static readonly Regex NamespaceLine = new(@"\Anamespace\s+(@?[A-Za-z_]\w*(?:\.@?[A-Za-z_]\w*)*)\s*;", RegexOptions.Compiled);
+
     public Analyzer(string? source, string? file = "<eval>")
     {
         _raw = source ?? "";
@@ -179,6 +182,7 @@ public sealed class Analyzer
         var pendingPerms = new List<PermissionAnn>();
         var pendingMws = new List<MiddlewareAnn>();
         string pendingDoc = "";
+        string? fileNamespace = null;
 
         int pos = 0;
         int len = src.Length;
@@ -199,6 +203,27 @@ public sealed class Analyzer
                 usings.Add(stmt);
                 pendingDoc = "";
                 pos = end;
+                continue;
+            }
+
+            // The file's namespace, `namespace Shop.Ui.Pages;`. The generated class stays in Lyn.Compiled, where
+            // methods are found by name.
+            if (NamespaceWord.IsMatch(rest))
+            {
+                if (fileNamespace is not null)
+                    throw new LynErrors.CompileError($"A file has one namespace: this one is in {fileNamespace} already", _file, line, 1);
+                if (components.Count > 0 || functions.Count > 0 || fields.Count > 0 || pendingRoute is not null || pendingAuth is not null
+                    || pendingRate is not null || pendingService is not null || pendingAdmin is not null || pendingAdminFields.Count > 0
+                    || pendingPerms.Count > 0 || pendingMws.Count > 0)
+                    throw new LynErrors.CompileError("namespace goes first in a .lyncs file, above everything but using lines and comments", _file, line, 1);
+                var ns = NamespaceLine.Match(rest);
+                if (!ns.Success)
+                    throw new LynErrors.CompileError("Write the namespace as namespace Shop.Ui.Pages; (with a semicolon, not a block)", _file, line, 1);
+                fileNamespace = ns.Groups[1].Value;
+                if (fileNamespace == "Lyn" || fileNamespace.StartsWith("Lyn.", StringComparison.Ordinal))
+                    throw new LynErrors.CompileError("Lyn is the framework's namespace: give the file your own", _file, line, 1);
+                pendingDoc = "";
+                pos += ns.Length;
                 continue;
             }
 

@@ -1,3 +1,5 @@
+namespace Kanban.Ui.Api;
+
 /// <summary>Live SprintFlow project KPIs and board summary.</summary>
 [Route("/api/projects/metrics")]
 [Admin(Group = "Dashboard", Type = AdminType.Stats, Title = "Project KPIs",

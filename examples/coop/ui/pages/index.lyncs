@@ -1,3 +1,5 @@
+namespace Coop.Ui.Pages;
+
 public Dict coopDashSwitch(string memberId) {
     var next = CoopStore.SwitchPersona(memberId);
     liveNotify("coop_state", dict("action", "switch", "memberId", memberId));

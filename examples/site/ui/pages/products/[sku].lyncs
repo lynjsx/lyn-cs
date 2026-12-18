@@ -1,3 +1,5 @@
+namespace Site.Ui.Pages.Products;
+
 public List<Dict> siteAddProduct(string sku, int qty) {
     var items = SiteStore.AddToCart(sku, qty);
     liveNotify("site_cart", dict("action", "add", "sku", sku, "qty", qty));

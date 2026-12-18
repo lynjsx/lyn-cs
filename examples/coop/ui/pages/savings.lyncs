@@ -1,3 +1,5 @@
+namespace Coop.Ui.Pages;
+
 public Dict coopRecordSavingsTx(string account, string txType, double amount, string note) {
     var updated = CoopStore.RecordSavingsTx(account, txType, amount, note);
     liveNotify("coop_state", dict("action", "savings_tx", "account", account, "type", txType));

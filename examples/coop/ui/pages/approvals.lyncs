@@ -1,3 +1,5 @@
+namespace Coop.Ui.Pages;
+
 [Permission("coop.approve", Label = "Approve loans & CBU requests", Group = "Cooperative")]
 public List<Dict> coopReviewLoan(string loanId, string decision, string remarks) {
     var remaining = CoopStore.ReviewLoan(loanId, decision, remarks);

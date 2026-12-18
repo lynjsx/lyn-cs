@@ -23,7 +23,7 @@ You only need basic C# (variables, methods, `if`/`else`, lists, dictionaries) an
 
 ## 1. Core Rules of `.lyncs` Files
 
-Every `.lyncs` file is compiled into a generated `public sealed class ... : LynBase` inside namespace `Lyn.Compiled`. You do **not** write a `namespace` or `class` wrapper — write top-level `using` lines, fields, attributes, server methods, and components directly.
+Every `.lyncs` file is compiled into a generated `public sealed class ... : LynBase` inside namespace `Lyn.Compiled`. You do **not** write a `class` wrapper, and a [`namespace` line](#a-namespace-for-each-file) is optional — write top-level `using` lines, fields, attributes, server methods, and components directly.
 
 Lyn automatically imports:
 - `System`, `System.Collections`, `System.Collections.Generic`, `System.Linq`, `System.Threading.Tasks`
@@ -491,6 +491,33 @@ public LynNode AvatarUploader() {
 5. **Private method boundary**: Calling a `private` server method from an event handler fails at compile time.
 6. **No `<script>` or `<base>` made in the browser**: when an island re-renders, the browser runtime never creates a `<script>` (in any case, in SVG too) or a `<base>` element, nor one for a name that isn't a tag name. Such an element renders nothing and is reported once per component and tag (`lyn:error`, `where: "rendering <script>"`). The server still writes the markup in your `.lyncs` source; put scripts outside islands' conditional and list markup.
 7. **Granular RBAC in JSX**: `<button permission="tasks.delete">` checks `Permissions.Allowed("tasks.delete")` during SSR (omitting the element completely when denied and **never** writing `permission="..."` to HTML) and re-checks during reactive browser renders via `<meta name="lyn-permissions">`. See [Admin Console & Granular RBAC](admin.md).
+
+---
+
+## A namespace for each file
+
+Optional: `namespace`, above everything but `using` lines and comments. One per file.
+
+```csharp
+// ui/components/card.lyncs
+namespace Shop.Ui.Components;
+
+public LynNode Card(string title) {
+    return <b class="card">{title}</b>;
+}
+```
+
+```csharp
+// ui/pages/index.lyncs
+namespace Shop.Ui.Pages;
+
+public LynNode Index() {
+    return <main><Card title="Tea" /></main>;
+}
+```
+
+Components and server functions are still found by name in the whole project, with nothing to import, so two files can't
+both have a `Card`. The generated class stays in `Lyn.Compiled`.
 
 ---
 
