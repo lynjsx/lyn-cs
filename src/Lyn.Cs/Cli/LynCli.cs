@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text;
 using Lyn.Compiler;
 using Lyn.Env;
@@ -40,12 +41,13 @@ public static class LynCli
                 "cache" => CmdCache(rest, stdout, stderr),
                 "clear" => CmdClear(rest, stdout, stderr),
                 "make" or "make:component" or "make:page" => CmdMake(cmd, rest, stdout, stderr),
-                "queue:work" => CmdQueueWork(rest, stdout),
-                "queue:status" => CmdQueueStatus(stdout),
-                "queue:failed" => CmdQueueFailed(stdout),
+                "queue:work" => CmdQueueWork(rest, stdout, stderr),
+                "queue:status" => CmdQueueStatus(rest, stdout, stderr),
+                "queue:failed" => CmdQueueFailed(rest, stdout, stderr),
                 "queue:retry" => CmdQueueRetry(rest, stdout, stderr),
-                "schedule:list" => CmdScheduleList(stdout),
-                "schedule:run" => CmdScheduleRun(stdout),
+                "schedule:list" => CmdScheduleList(rest, stdout, stderr),
+                "schedule:run" => CmdScheduleRun(rest, stdout, stderr),
+                "schedule:work" => CmdScheduleWork(rest, stdout, stderr),
                 "split:plan" => CmdSplitPlan(rest, stdout),
                 "ui:list" => CmdUiList(stdout),
                 "ui:add" => CmdUiAdd(rest, stdout, stderr),
@@ -200,6 +202,7 @@ public Dict ping() {
         bool forceProd = false;
         bool serviceOnly = false;
         bool enableAdmin = false;
+        bool worker = false;
         string? splitSpec = null;
 
         for (int i = 0; i < args.Length; i++)
@@ -214,6 +217,7 @@ public Dict ping() {
             else if (a == "--prod") forceProd = true;
             else if (a == "--admin") enableAdmin = true;
             else if (a == "--service") serviceOnly = true;
+            else if (a == "--worker") worker = true;
             else if (a == "--split" && i + 1 < args.Length) splitSpec = args[++i];
             else if (a.StartsWith("--split=", StringComparison.Ordinal)) splitSpec = a[8..];
             else if (!a.StartsWith('-')) dir = a;
@@ -270,9 +274,35 @@ public Dict ping() {
         stdout.WriteLine($"  Health:        {server.BaseUrl}/_lyn/health");
         if (startupRan) stdout.WriteLine("  Startup:       Configure(app) ran");
 
+        // --worker: this process works the queue too (one job at a time), and runs scheduled tasks each minute
+        using var stopWorker = new CancellationTokenSource();
+        Thread? workerThread = null;
+        if (worker)
+        {
+            workerThread = new Thread(() =>
+            {
+                string last = "";
+                while (!stopWorker.IsCancellationRequested)
+                {
+                    try
+                    {
+                        LynQueue.Work(1000, 0, stopWhenEmpty: true, stopWorker.Token);
+                        string minute = DateTimeOffset.UtcNow.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture);
+                        if (minute != last) { last = minute; LynSchedule.RunDue(); }
+                    }
+                    catch (Exception ex) { Console.Error.WriteLine("[lyn] worker: " + LynResponse.LogBlock(ex.Message)); }
+                    stopWorker.Token.WaitHandle.WaitOne(1000);
+                }
+            }) { IsBackground = true, Name = "lyn-worker" };
+            workerThread.Start();
+            stdout.WriteLine("  Worker:        queue and schedule run in this process");
+        }
+
         using var quit = new ManualResetEventSlim(false);
         Console.CancelKeyPress += (_, e) => { e.Cancel = true; quit.Set(); };
         quit.Wait();
+        stopWorker.Cancel();
+        workerThread?.Join(TimeSpan.FromSeconds(30));
         server.Stop();
         return 0;
     }
@@ -426,54 +456,167 @@ public LynNode {{compName}}() {
         return 0;
     }
 
-    private static int CmdQueueWork(string[] args, TextWriter stdout)
+    /// <summary>
+    /// Loads the app as `lyncs serve` does (compiles it and runs LynStartup.Configure), so the queue, job handlers,
+    /// scheduled tasks and connections it sets up exist in this process too. Null when it can't start.
+    /// </summary>
+    internal static LynApp? LoadApp(string dir, TextWriter stderr)
     {
-        int processed = LynQueue.WorkAll();
-        stdout.WriteLine($"Processed {processed} queued job(s).");
+        if (!File.Exists(Path.Combine(dir, "lyn.json")) && !Directory.Exists(Path.Combine(dir, "ui")))
+        {
+            stderr.WriteLine($"No Lyn app in {Path.GetFullPath(dir)} (no lyn.json or ui/): pass the app's folder");
+            return null;
+        }
+        var app = new LynApp(LynConfig.Load(dir));
+        try
+        {
+            app.RunStartup();
+        }
+        catch (Exception ex)
+        {
+            stderr.WriteLine("Startup failed: " + ex.Message);
+            return null;
+        }
+        return app;
+    }
+
+    /// <summary>The first argument that isn't a flag (the app's folder), and the --name / --name=value flags.</summary>
+    private static (string Dir, Dictionary<string, string> Flags) DirAndFlags(IEnumerable<string> args)
+    {
+        string dir = ".";
+        var flags = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (string a in args)
+        {
+            if (!a.StartsWith("--", StringComparison.Ordinal)) { dir = a; continue; }
+            int eq = a.IndexOf('=');
+            if (eq > 0) flags[a[2..eq]] = a[(eq + 1)..];
+            else flags[a[2..]] = "";
+        }
+        return (dir, flags);
+    }
+
+    private static int IntFlag(Dictionary<string, string> flags, string name, int fallback) =>
+        flags.TryGetValue(name, out var v) && int.TryParse(v, NumberStyles.Integer, CultureInfo.InvariantCulture, out int n) ? n : fallback;
+
+    private static int CmdQueueWork(string[] args, TextWriter stdout, TextWriter stderr)
+    {
+        var (dir, flags) = DirAndFlags(args);
+        var app = LoadApp(dir, stderr);
+        if (app is null) return 1;
+        using var project = app.Project;
+        bool once = flags.ContainsKey("once");
+        bool stopWhenEmpty = once || flags.ContainsKey("stop-when-empty");
+        int maxJobs = once ? 1 : IntFlag(flags, "max-jobs", 0);
+        if (flags.ContainsKey("lease")) LynQueue.LeaseSeconds = IntFlag(flags, "lease", LynQueue.LeaseSeconds);
+        using var stop = new CancellationTokenSource();
+        ConsoleCancelEventHandler onCancel = (_, e) => { e.Cancel = true; stop.Cancel(); };
+        Console.CancelKeyPress += onCancel;
+        try
+        {
+            if (!stopWhenEmpty) stdout.WriteLine("Working the queue (Ctrl+C to stop)...");
+            int processed = LynQueue.Work(IntFlag(flags, "sleep", 1000), maxJobs, stopWhenEmpty, stop.Token);
+            stdout.WriteLine($"Processed {processed} queued job(s).");
+        }
+        finally { Console.CancelKeyPress -= onCancel; }
         return 0;
     }
 
-    private static int CmdQueueStatus(TextWriter stdout)
+    private static int CmdQueueStatus(string[] args, TextWriter stdout, TextWriter stderr)
     {
+        var app = LoadApp(DirAndFlags(args).Dir, stderr);
+        if (app is null) return 1;
+        using var project = app.Project;
         stdout.WriteLine(LynJson.Stringify(LynQueue.Stats(), pretty: true));
         return 0;
     }
 
-    private static int CmdQueueFailed(TextWriter stdout)
+    private static int CmdQueueFailed(string[] args, TextWriter stdout, TextWriter stderr)
     {
+        var app = LoadApp(DirAndFlags(args).Dir, stderr);
+        if (app is null) return 1;
+        using var project = app.Project;
         stdout.WriteLine(LynJson.Stringify(LynQueue.Failed(), pretty: true));
         return 0;
     }
 
     private static int CmdQueueRetry(string[] args, TextWriter stdout, TextWriter stderr)
     {
-        if (args.Length == 0) { stderr.WriteLine("Usage: lyncs queue:retry <job-id|all>"); return 1; }
-        if (args[0] == "all")
+        var pos = args.Where(a => !a.StartsWith('-')).ToList();
+        if (pos.Count == 0) { stderr.WriteLine("Usage: lyncs queue:retry <job-id|all> [dir]"); return 1; }
+        var app = LoadApp(pos.Count > 1 ? pos[1] : ".", stderr);
+        if (app is null) return 1;
+        using var project = app.Project;
+        if (pos[0] == "all")
         {
             int n = 0;
             foreach (var f in LynQueue.Failed()) if (LynQueue.Retry(f["id"]!.ToString()!)) n++;
             stdout.WriteLine($"Re-queued {n} failed job(s).");
             return 0;
         }
-        bool ok = LynQueue.Retry(args[0]);
-        stdout.WriteLine(ok ? $"Re-queued {args[0]}" : $"Job '{args[0]}' not found");
+        bool ok = LynQueue.Retry(pos[0], force: args.Contains("--force"));
+        stdout.WriteLine(ok ? $"Re-queued {pos[0]}" : $"Job '{pos[0]}' not found (or not failed: --force takes a running one)");
         return ok ? 0 : 1;
     }
 
-    private static int CmdScheduleList(TextWriter stdout)
+    private static int CmdScheduleList(string[] args, TextWriter stdout, TextWriter stderr)
     {
-        foreach (var t in LynSchedule.Tasks()) stdout.WriteLine($"  {t.Expression,-16} {t.Name}");
+        var app = LoadApp(DirAndFlags(args).Dir, stderr);
+        if (app is null) return 1;
+        using var project = app.Project;
+        var tasks = LynSchedule.Tasks();
+        if (tasks.Count == 0) stdout.WriteLine("No scheduled tasks.");
+        foreach (var t in tasks) stdout.WriteLine($"  {t.Expression,-16} {t.Name}");
         return 0;
     }
 
-    private static int CmdScheduleRun(TextWriter stdout)
+    private static int CmdScheduleRun(string[] args, TextWriter stdout, TextWriter stderr)
     {
-        var ran = LynSchedule.RunDue();
+        var app = LoadApp(DirAndFlags(args).Dir, stderr);
+        if (app is null) return 1;
+        using var project = app.Project;
+        return RunDueOnce(stdout, DateTimeOffset.UtcNow);
+    }
+
+    private static int RunDueOnce(TextWriter stdout, DateTimeOffset at)
+    {
+        var ran = LynSchedule.RunDue(at);
         var failed = LynSchedule.LastFailures;
-        if (ran.Count == 0 && failed.Count == 0) stdout.WriteLine("No scheduled tasks due.");
-        if (ran.Count > 0) stdout.WriteLine($"Ran: {string.Join(", ", ran)}");
-        if (failed.Count > 0) stdout.WriteLine($"Failed: {string.Join(", ", failed)}");
+        string stamp = at.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture);
+        if (ran.Count == 0 && failed.Count == 0) stdout.WriteLine($"[{stamp}] No scheduled tasks due.");
+        if (ran.Count > 0) stdout.WriteLine($"[{stamp}] Ran: {string.Join(", ", ran)}");
+        if (failed.Count > 0) stdout.WriteLine($"[{stamp}] Failed: {string.Join(", ", failed)}");
         return failed.Count > 0 ? 1 : 0;
+    }
+
+    /// <summary>The scheduler in the foreground: runs what is due once at the start of every minute.</summary>
+    private static int CmdScheduleWork(string[] args, TextWriter stdout, TextWriter stderr)
+    {
+        var (dir, flags) = DirAndFlags(args);
+        var app = LoadApp(dir, stderr);
+        if (app is null) return 1;
+        using var project = app.Project;
+        if (flags.ContainsKey("once")) return RunDueOnce(stdout, DateTimeOffset.UtcNow);
+        using var stop = new CancellationTokenSource();
+        ConsoleCancelEventHandler onCancel = (_, e) => { e.Cancel = true; stop.Cancel(); };
+        Console.CancelKeyPress += onCancel;
+        try
+        {
+            stdout.WriteLine("Running the scheduler (Ctrl+C to stop)...");
+            string last = "";
+            while (!stop.IsCancellationRequested)
+            {
+                var now = DateTimeOffset.UtcNow;
+                string minute = now.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture);
+                if (minute != last)
+                {
+                    last = minute;
+                    RunDueOnce(stdout, now);
+                }
+                stop.Token.WaitHandle.WaitOne(1000);
+            }
+        }
+        finally { Console.CancelKeyPress -= onCancel; }
+        return 0;
     }
 
     private static int CmdSplitPlan(string[] args, TextWriter stdout)
@@ -535,14 +678,18 @@ Usage: lyncs <command> [options]
 Commands:
   new <dir> [--minimal|--api|--saas]    Scaffold a new Lyn C# project
   serve [dir] [--port 8085] [--prod]    Start standalone HTTP server + HMR + Studio + Admin
-              [--service] [--split=...]
+              [--service] [--split=...] [--worker]
   check [dir] [--format text|json|github] Compile & type-check all .lyncs files via Roslyn
   list [dir] [--json]                   List discovered pages, [Route] endpoints, and RPCs
   compile <file.lyncs> [--js]           Inspect generated C# class or tree-shaken ES2020 JS
   cache [dir] / clear [dir]             Pre-compile or clear .lyn-cache
   make:component|make:page <Name>       Scaffold a component or page
-  queue:work|status|failed|retry        Run or inspect durable background jobs
-  schedule:list|run                     List or execute due 5-field cron tasks
+  queue:work [dir] [--stop-when-empty|--once] [--sleep=ms] [--max-jobs=N] [--lease=s]
+                                        Work the app's queue (loads the app; loops until Ctrl+C)
+  queue:status|failed [dir]             Inspect the app's jobs
+  queue:retry <id|all> [dir] [--force]  Queue failed jobs again (--force: one left running)
+  schedule:list|run [dir]               List the app's cron tasks, or run the due ones (for crontab)
+  schedule:work [dir] [--once]          Run due tasks every minute in the foreground
   split:plan [dir]                      Inspect [Service] microservice split topology
   ui:list|add|export|install            Manage pre-built UI Kit (DataTable, VirtualList, Pagination, CrudPanel)
   lsp                                   Start built-in LSP 3.17 server over stdio

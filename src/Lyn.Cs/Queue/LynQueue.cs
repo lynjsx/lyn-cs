@@ -163,11 +163,24 @@ public static class LynQueue
                 rec["status"] = "running";
                 rec["attempts"] = Convert.ToInt32(rec["attempts"] ?? 0) + 1;
                 rec["message"] = "Running";
+                // The lease: a worker that dies leaves the job "running"; once the lease is over another worker takes it
+                rec["reserved_until"] = now + LeaseMs;
                 // Other workers see the claim in the file: without it the job would run twice, so this one may fail
                 Persist(rec, required: true);
                 _running.Add(id);
                 Publish(rec);
             }
+
+            // While the handler runs, this worker keeps renewing its lease
+            using var heartbeat = string.IsNullOrEmpty(_storageDir) ? null : new Timer(_ =>
+            {
+                lock (_lock)
+                {
+                    if (!_running.Contains(id)) return;
+                    rec["reserved_until"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + LeaseMs;
+                    Persist(rec);
+                }
+            }, null, Math.Max(1000, LeaseMs / 3), Math.Max(1000, LeaseMs / 3));
 
             try
             {
@@ -182,6 +195,7 @@ public static class LynQueue
                     rec["result"] = result;
                     rec["error"] = null;
                     rec.Remove("error_detail");
+                    rec.Remove("reserved_until");
                     Persist(rec);
                     _running.Remove(id);
                     Publish(rec);
@@ -202,6 +216,7 @@ public static class LynQueue
                     int maxAttempts = Convert.ToInt32(rec["max_attempts"] ?? 3);
                     rec["error"] = shown;
                     rec["error_detail"] = ex.Message;
+                    rec.Remove("reserved_until");
                     if (attempts < maxAttempts)
                     {
                         long backoffMs = (long)Math.Pow(2, Math.Min(attempts, 30)) * 1000L;
@@ -230,8 +245,7 @@ public static class LynQueue
             {
                 var ready = _order
                     .Select(id => _jobs.GetValueOrDefault(id))
-                    .Where(j => j is not null && j.GetValueOrDefault("status")?.ToString() == "queued"
-                        && Convert.ToInt64(j.GetValueOrDefault("available_at") ?? 0) <= now)
+                    .Where(j => j is not null && (IsDue(j, now) || LeaseExpired(j, now)))
                     .OrderByDescending(j => Convert.ToInt32(j!.GetValueOrDefault("priority") ?? 0))
                     .FirstOrDefault();
                 if (ready is null)
@@ -245,6 +259,14 @@ public static class LynQueue
                 if (!Refresh(ready["id"]!.ToString()!)) return ready;
             }
         }
+
+        private static bool IsDue(Dictionary<string, object?> j, long now) =>
+            j.GetValueOrDefault("status")?.ToString() == "queued" && Convert.ToInt64(j.GetValueOrDefault("available_at") ?? 0) <= now;
+
+        // "running" in the file, but no worker has renewed the lease: the worker died
+        private bool LeaseExpired(Dictionary<string, object?> j, long now) =>
+            j.GetValueOrDefault("status")?.ToString() == "running" && j.GetValueOrDefault("reserved_until") is not null
+            && !_running.Contains(j["id"]!.ToString()!) && Convert.ToInt64(j["reserved_until"]) < now;
 
         public int WorkAll(long? nowMs = null)
         {
@@ -394,6 +416,36 @@ public static class LynQueue
             LiveHub.Global.Notify("job:" + id, snap);
             LiveHub.Global.Notify("jobs", snap);
         }
+    }
+
+    private static long _leaseMs = 60_000;
+
+    /// <summary>
+    /// How long a claimed job stays reserved without its worker renewing it (the worker renews it while the job
+    /// runs). A job whose worker died is taken again by another worker after this. Default 60 s.
+    /// </summary>
+    public static int LeaseSeconds
+    {
+        get => (int)(Interlocked.Read(ref _leaseMs) / 1000);
+        set => Interlocked.Exchange(ref _leaseMs, Math.Max(1, value) * 1000L);
+    }
+
+    private static long LeaseMs => Interlocked.Read(ref _leaseMs);
+
+    /// <summary>
+    /// Runs jobs as they come: a worker. Stops after <paramref name="maxJobs"/> jobs (0: no limit), when the queue
+    /// has nothing due and <paramref name="stopWhenEmpty"/>, or when <paramref name="stop"/> is cancelled.
+    /// </summary>
+    public static int Work(int sleepMs = 1000, int maxJobs = 0, bool stopWhenEmpty = false, CancellationToken stop = default)
+    {
+        int count = 0;
+        while (!stop.IsCancellationRequested && (maxJobs <= 0 || count < maxJobs))
+        {
+            if (_default.WorkNext() is not null) { count++; continue; }
+            if (stopWhenEmpty) break;
+            stop.WaitHandle.WaitOne(Math.Max(10, sleepMs));
+        }
+        return count;
     }
 
     private static Manager _default = new();

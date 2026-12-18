@@ -54,6 +54,7 @@ public static class AlignTests
     {
         Suite("Alignment: only what browser code calls is an RPC (F04)", RpcExposure);
         Suite("Alignment: the sqlite3 CLI driver binds values (F19)", SqliteBinding);
+        Suite("Alignment: queue and schedule commands load the app (F25, F26, F42)", Workers);
     }
 
     private static void RpcExposure()
@@ -216,6 +217,130 @@ public static class AlignTests
                 });
             }
             finally { Lyn.Db.LynDb.Reset(); }
+        });
+        LynReset.All();
+    }
+
+    private const string WorkerStartup = """
+        using System.IO;
+        using Lyn.Http;
+        using Lyn.Queue;
+        using Lyn.Schedule;
+
+        public static class LynStartup
+        {
+            public static void Configure(LynApp app)
+            {
+                string root = app.Config.Root;
+                LynQueue.Configure(Path.Combine(root, "storage", "queue"));
+                LynQueue.Define("send_report", 3, (payload, job) => {
+                    job.Progress(50, "half");
+                    File.WriteAllText(Path.Combine(root, "report-" + payload["n"] + ".txt"), "sent");
+                    return "ok";
+                });
+                LynSchedule.EveryMinute("tick", () => File.AppendAllText(Path.Combine(root, "tick.txt"), "tick\n"));
+            }
+        }
+        """;
+
+    private static string WorkerApp() => Project(
+        "ui/pages/index.lyncs", "public string startReport(int n) => dispatch(\"send_report\", dict(\"n\", n));\n"
+            + "public LynNode Home() {\n    string id = state(\"\");\n    return <button onClick={() => { id = startReport(1); }}>Start</button>;\n}\n",
+        "src/LynStartup.cs", WorkerStartup);
+
+    private static (int Code, string Out, string Err) Cli(params string[] args)
+    {
+        var o = new StringWriter();
+        var e = new StringWriter();
+        int code = Lyn.Cli.LynCli.Run(args, o, e);
+        return (code, o.ToString(), e.ToString());
+    }
+
+    private static void Workers()
+    {
+        Test("F25 a job the app dispatched runs with `lyncs queue:work`, in a process that only has the CLI", () =>
+        {
+            string dir = WorkerApp();
+            // The web process: an RPC dispatches the job, which waits in storage/queue
+            var web = LynApp.FromDir(dir);
+            AssertTrue(web.RunStartup());
+            var rpc = new LynAppTester(web).Rpc("startReport", 7).AssertOk().Json();
+            string jobId = rpc["result"]!.ToString()!;
+            AssertEqual("queued", Lyn.Queue.LynQueue.Progress(jobId)?["status"]);
+            web.Project.Dispose();
+            LynReset.All(); // what the worker process knows: nothing but the folder
+
+            var (code, output, err) = Cli("queue:work", dir, "--stop-when-empty");
+            AssertEqual(0, code, err);
+            AssertContains(output, "Processed 1 queued job(s).");
+            AssertEqual("sent", File.ReadAllText(Path.Combine(dir, "report-7.txt")));
+            var job = LynJson.ParseObject(File.ReadAllText(Path.Combine(dir, "storage", "queue", jobId + ".json")));
+            AssertEqual("completed", job["status"]);
+            AssertContains(Cli("queue:status", dir).Out, "\"completed\": 1");
+        });
+        LynReset.All();
+
+        Test("F26 `lyncs schedule:list` and `schedule:run` see the app's tasks; schedule:work --once runs them", () =>
+        {
+            string dir = WorkerApp();
+            var list = Cli("schedule:list", dir);
+            AssertEqual(0, list.Code, list.Err);
+            AssertContains(list.Out, "tick");
+            LynReset.All();
+            var run = Cli("schedule:run", dir);
+            AssertEqual(0, run.Code, run.Err);
+            AssertContains(run.Out, "Ran: tick");
+            LynReset.All();
+            AssertContains(Cli("schedule:work", dir, "--once").Out, "Ran: tick");
+            AssertEqual("tick\ntick\n", File.ReadAllText(Path.Combine(dir, "tick.txt")));
+            var none = Cli("schedule:list", Path.Combine(dir, "nowhere"));
+            AssertEqual(1, none.Code);
+            AssertContains(none.Err, "No Lyn app");
+        });
+        LynReset.All();
+
+        Test("F25 a job whose worker died is taken again once its lease is over; a live worker keeps renewing it", () =>
+        {
+            string dir = WorkerApp();
+            var web = LynApp.FromDir(dir);
+            web.RunStartup();
+            string jobId = Lyn.Queue.LynQueue.Dispatch("send_report", new Dictionary<string, object?> { ["n"] = 9 });
+            web.Project.Dispose();
+            LynReset.All();
+            // A worker claimed it and died: "running", lease not renewed
+            string file = Path.Combine(dir, "storage", "queue", jobId + ".json");
+            var rec = LynJson.ParseObject(File.ReadAllText(file));
+            rec["status"] = "running";
+            rec["attempts"] = 1;
+            rec["reserved_until"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + 60_000;
+            File.WriteAllText(file, LynJson.Stringify(rec));
+            AssertContains(Cli("queue:work", dir, "--stop-when-empty").Out, "Processed 0", "the lease still holds");
+            LynReset.All();
+            rec["reserved_until"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - 1;
+            File.WriteAllText(file, LynJson.Stringify(rec));
+            AssertContains(Cli("queue:work", dir, "--stop-when-empty").Out, "Processed 1", "the lease is over");
+            AssertEqual("completed", LynJson.ParseObject(File.ReadAllText(file))["status"]);
+            AssertTrue(File.Exists(Path.Combine(dir, "report-9.txt")));
+
+            // A slow job: its worker renews the lease while it runs, so no other worker takes it
+            LynReset.All();
+            Lyn.Queue.LynQueue.LeaseSeconds = 3;
+            try
+            {
+                string qdir = Path.Combine(dir, "storage", "q2");
+                Lyn.Queue.LynQueue.Configure(qdir);
+                var other = new Lyn.Queue.LynQueue.Manager(qdir);
+                other.Define("slow", 1, (_, _) => "twice");
+                Lyn.Queue.LynQueue.Define("slow", 1, (_, _) => { Thread.Sleep(4500); return "once"; });
+                string slow = Lyn.Queue.LynQueue.Dispatch("slow");
+                var worker = new Thread(() => Lyn.Queue.LynQueue.WorkNext());
+                worker.Start();
+                Thread.Sleep(3600); // past the first lease: renewed meanwhile
+                AssertTrue(other.WorkNext() is null, "a second worker took a job whose worker is alive");
+                worker.Join();
+                AssertEqual("once", Lyn.Queue.LynQueue.Progress(slow)?["result"]);
+            }
+            finally { Lyn.Queue.LynQueue.LeaseSeconds = 60; }
         });
         LynReset.All();
     }

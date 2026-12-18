@@ -89,7 +89,7 @@ Try any of the included standard showcase apps right now (each ships with **Lyn 
 ### Realtime, Queues, Scheduler & Microservices
 - **Scale-Out Realtime `live()` Subscriptions**: write `var tasks = live(listTasks());` or `var tasks = live("tasks", listTasks());` — Lyn auto-tracks queried DB tables & row IDs during SSR, enforces deny-by-default `LiveHub.Allow()` / `LiveHub.Channel()` authorization, serves ETag `304` + native SSE (`/_lyn/live?stream=1`), and scales across nodes via pure-C# TCP **Redis** (`RedisLiveTransport`) or HTTP JWT **Mercure** (`MercureLiveTransport`).
 - **Durable Job Queue & Live Progress**: disk-durable `LynQueue` (`dispatch()`, `Register()`, `Work()`, priority, delayed jobs, `uniqueKey` dedupe, exponential retries, dead-letter `Failed()`/`Retry()`, live progress via `job.Progress()` + `jobProgress(id)` over `LiveHub`, and `lyncs queue:work|status|failed|retry`).
-- **Scheduled Cron Runner**: `LynSchedule` with 5-field cron expressions (`*`, `*/n`, `a-b`, `a,b`), atomic overlap locks, and `lyncs schedule:list|run`.
+- **Scheduled Cron Runner**: `LynSchedule` with 5-field cron expressions (`*`, `*/n`, `a-b`, `a,b`), atomic overlap locks, and `lyncs schedule:list|run|work`.
 - **Microservices `--split` Mode**: annotate functions with `[Service("billing")]`, inspect split topologies via `lyncs split:plan`, run isolated workers (`LYN_SERVICE=billing lyncs serve --service`), or route cross-service RPCs over `LynService` with `X-Lyn-Service-Sig-V3` HMAC signing (method, path, timestamp and body) + replay protection and round-robin failover.
 
 ### Full-Stack Backend, Security, Admin Console & ASP.NET Core (Zero Dependencies)

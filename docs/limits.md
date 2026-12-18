@@ -253,7 +253,7 @@ Nothing here changes your `.lyncs` code for most apps. Check these points first:
 
 - With `FileStore` or `RedisStore`, rate limits, Admin login limits and service replay checks are shared between processes. If the store is down, signed service calls are refused.
 - `LynDb.ConnectAdo`: statements run one at a time, and a transaction keeps the connection until it ends. Code that opens a transaction and then waits for another thread using the same connection gets a `TimeoutException` after 30 seconds.
-- `LynQueue.Retry(id)` takes failed jobs only (`force: true` for one left running by a killed worker). In production, browsers see `"Job failed"` instead of the exception text. 1,000 completed jobs are kept.
+- `LynQueue.Retry(id)` takes failed jobs only (`force: true` for one left running by a killed worker; after `LynQueue.LeaseSeconds` another worker takes it anyway). In production, browsers see `"Job failed"` instead of the exception text. 1,000 completed jobs are kept.
 - A damaged `FileTokenRevocations` file refuses tokens instead of accepting revoked ones.
 - `LynAuth.StripPassword` removes more credential columns (see [Auth](auth-and-middleware.md#what-reaches-the-browser-security)).
 - `Permissions.UpdateRole` / `UpdateUserGroup` throw for an id that doesn't exist.
