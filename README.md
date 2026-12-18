@@ -104,7 +104,7 @@ Try any of the included standard showcase apps right now (each ships with **Lyn 
 
 ## Test Suite Verification
 
-Run all **172 tests (1438 assertions)** — including the security hardening suite, in-process Roslyn compilation, security checks, all 10 backend batteries, Admin/RBAC, LSP 3.17, UI Kit browser hydration, all 4 standard demo apps (`site`, `coop`, `roster`, `kanban`), and live `DevServer` + Node.js E2E Drag-and-Drop:
+Run all **255 tests (5,053 assertions)** — including the security hardening suite, in-process Roslyn compilation, security checks, all 10 backend batteries, Admin/RBAC, LSP 3.17, UI Kit browser hydration, all 4 standard demo apps (`site`, `coop`, `roster`, `kanban`), and live `DevServer` + Node.js E2E Drag-and-Drop:
 
 ```bash
 dotnet run --project tests/Lyn.Cs.Tests/Lyn.Cs.Tests.csproj -c Release
