@@ -182,6 +182,13 @@ Dictionary<string, string> headers = s3.SignHeaders("PUT", "avatars/alice.png", 
 string objectUrl = s3.ObjectUrl("avatars/alice.png");
 ```
 
+```csharp
+string link = s3.TemporaryUrl("invoices/2026-01.pdf", ttlSeconds: 300);
+// https://s3.../my-bucket/invoices/2026-01.pdf?X-Amz-Algorithm=AWS4-HMAC-SHA256&...&X-Amz-Expires=300&X-Amz-Signature=...
+```
+
+A presigned GET: anyone with the link downloads the object from a private bucket until it expires (1 second to 7 days).
+
 **Safe keys.** Before any request, `S3Disk` checks the key with `LynStorage.S3Disk.CheckKey(key)`. A key with an empty, `.` or `..` part (`a//b`, `../tenant-b/x`), a backslash, or a control character throws `ArgumentException`, because the URL would otherwise point outside your bucket (`../tenant-b/x` becomes another bucket). Keys made with `SafeFilename()` always pass.
 
 **No redirects.** `S3Disk` never follows an HTTP redirect (it would carry your signed request to another server) and gives up connecting after 10 seconds. Use the endpoint URL your provider gives you, not one that redirects.
@@ -196,6 +203,7 @@ string objectUrl = s3.ObjectUrl("avatars/alice.png");
 | `Delete(key)` | Yes | Yes | Deletes object and returns `true` if removed |
 | `List(prefix)` | Yes | — | Recursively lists keys under `prefix` |
 | `Url(key)` / `TemporaryUrl(key, ttl)` / `VerifyTemporaryUrl(key, exp, sig)` | Yes | — | Public URL and HMAC-SHA256 expiring download links |
+| `TemporaryUrl(key, ttlSeconds, now?)` | — | Yes | Presigned SigV4 GET URL that expires |
 | `SignHeaders(method, key, payload, now?)` | — | Yes | Computes `x-amz-date`, `x-amz-content-sha256`, and `Authorization` AWS4 signature |
 | `ObjectUrl(key)` / `CheckKey(key)` | — | Yes | Full object URL / key validation (throws `ArgumentException` for unsafe keys) |
 

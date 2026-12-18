@@ -57,6 +57,7 @@ public static class AlignTests
         Suite("Alignment: queue and schedule commands load the app (F25, F26, F42)", Workers);
         Suite("Alignment: forms (F07)", Forms);
         Suite("Alignment: tokens (F30)", Tokens);
+        Suite("Alignment: storage (F28)", Storage);
     }
 
     private static void RpcExposure()
@@ -395,5 +396,29 @@ public static class AlignTests
             finally { Environment.SetEnvironmentVariable("LYN_APP_SECRET", null); }
         });
         LynReset.All();
+    }
+
+    private static void Storage()
+    {
+        Test("F28 S3Disk.TemporaryUrl presigns a GET (SigV4 query signing, the AWS documentation's example)", () =>
+        {
+            var disk = new Lyn.Storage.LynStorage.S3Disk("examplebucket", "us-east-1", null, "AKIAIOSFODNN7EXAMPLE", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY");
+            var at = new DateTimeOffset(2013, 5, 24, 0, 0, 0, TimeSpan.Zero);
+            // https://docs.aws.amazon.com/AmazonS3/latest/API/sigv4-query-string-auth.html
+            string aws = disk.Presign("GET", "https://examplebucket.s3.amazonaws.com/test.txt", 86400, at);
+            AssertEqual("https://examplebucket.s3.amazonaws.com/test.txt?X-Amz-Algorithm=AWS4-HMAC-SHA256"
+                + "&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20130524%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20130524T000000Z"
+                + "&X-Amz-Expires=86400&X-Amz-SignedHeaders=host"
+                + "&X-Amz-Signature=aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404", aws);
+
+            var minio = new Lyn.Storage.LynStorage.S3Disk("uploads", "auto", "http://127.0.0.1:4709", "key", "secret");
+            string url = minio.TemporaryUrl("reports/q 1.pdf", 300, at);
+            AssertTrue(url.StartsWith("http://127.0.0.1:4709/uploads/reports/q%201.pdf?X-Amz-Algorithm=AWS4-HMAC-SHA256", StringComparison.Ordinal), url);
+            AssertContains(url, "X-Amz-Expires=300");
+            AssertNotContains(url, "secret");
+            AssertTrue(url != minio.TemporaryUrl("reports/q 1.pdf", 301, at), "the expiry is signed");
+            AssertThrows<ArgumentException>(() => minio.TemporaryUrl("../other-bucket/x", 300));
+            AssertThrows<ArgumentOutOfRangeException>(() => minio.TemporaryUrl("x", 604801));
+        });
     }
 }

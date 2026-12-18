@@ -181,6 +181,40 @@ public static class LynStorage
             };
         }
 
+        /// <summary>
+        /// A presigned GET URL (SigV4 query signing) that downloads the object without credentials until it expires
+        /// (1 second to 7 days), from a private bucket too.
+        /// </summary>
+        public string TemporaryUrl(string key, int ttlSeconds = 900, DateTimeOffset? now = null) =>
+            Presign("GET", ObjectUrl(key), ttlSeconds, now);
+
+        internal string Presign(string method, string objectUrl, int ttlSeconds, DateTimeOffset? now = null)
+        {
+            if (ttlSeconds < 1 || ttlSeconds > 604800) throw new ArgumentOutOfRangeException(nameof(ttlSeconds), "1 second to 7 days");
+            var dt = (now ?? DateTimeOffset.UtcNow).ToUniversalTime();
+            string amzDate = dt.ToString("yyyyMMdd'T'HHmmss'Z'", CultureInfo.InvariantCulture);
+            string dateStamp = dt.ToString("yyyyMMdd", CultureInfo.InvariantCulture);
+            string scope = $"{dateStamp}/{Region}/s3/aws4_request";
+            var uri = new Uri(objectUrl);
+            string host = uri.IsDefaultPort ? uri.Host : $"{uri.Host}:{uri.Port}";
+            // Already sorted by name, as the canonical request needs them
+            var query = new SortedDictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["X-Amz-Algorithm"] = "AWS4-HMAC-SHA256",
+                ["X-Amz-Credential"] = $"{_accessKey}/{scope}",
+                ["X-Amz-Date"] = amzDate,
+                ["X-Amz-Expires"] = ttlSeconds.ToString(CultureInfo.InvariantCulture),
+                ["X-Amz-SignedHeaders"] = "host",
+            };
+            string canonicalQuery = string.Join("&", query.Select(kv => Uri.EscapeDataString(kv.Key) + "=" + Uri.EscapeDataString(kv.Value)));
+            string canonicalReq = $"{method}\n{uri.AbsolutePath}\n{canonicalQuery}\nhost:{host}\n\nhost\nUNSIGNED-PAYLOAD";
+            string stringToSign = $"AWS4-HMAC-SHA256\n{amzDate}\n{scope}\n{Sha256Hex(Encoding.UTF8.GetBytes(canonicalReq))}";
+            byte[] kDate = HmacBytes(Encoding.UTF8.GetBytes("AWS4" + _secretKey), dateStamp);
+            byte[] kSigning = HmacBytes(HmacBytes(HmacBytes(kDate, Region), "s3"), "aws4_request");
+            string sig = Convert.ToHexString(HmacBytes(kSigning, stringToSign)).ToLowerInvariant();
+            return $"{uri.GetLeftPart(UriPartial.Path)}?{canonicalQuery}&X-Amz-Signature={sig}";
+        }
+
         public string Put(string key, string content) => Put(key, Encoding.UTF8.GetBytes(content));
 
         public string Put(string key, byte[] content)
