@@ -279,7 +279,25 @@ string state = LynAuth.GenerateCsrfToken();
 string authorizeUrl = LynAuth.OAuthAuthorizeUrl(github, state, pkce);
 ```
 
-When the provider redirects back to `/auth/github/callback?code=...&state=...`, verify `state` with `LynAuth.VerifyCsrfToken(...)`, then exchange `code` + `pkce.Verifier` at `provider.TokenUrl` using .NET's built-in `HttpClient`.
+Or let Lyn keep the state and verifier in a signed cookie and finish the login:
+
+```csharp
+private static readonly LynAuth.OAuthProvider github = LynAuth.GitHub(
+    LynEnv.Require("GITHUB_CLIENT_ID"), LynEnv.Require("GITHUB_CLIENT_SECRET"), "https://app.example.com/auth/github/callback");
+
+[Route("/auth/github")]
+public LynResponse githubLogin(LynRequest req) => LynAuth.OAuthRedirect(github);
+
+[Route("/auth/github/callback")]
+public LynResponse githubCallback(LynRequest req) {
+    LynAuth.OAuthUser u = LynAuth.OAuthCallback(github, req);   // state checked, code + PKCE exchanged, profile fetched
+    // u.Provider, u.Id, u.Email (verified or null), u.UnverifiedEmail, u.Name, u.Avatar, u.AccessToken, u.RefreshToken
+    return LynResponse.Redirect("/")
+        .WithSessionCookie("lyn_session", LynAuth.EncodeSession(dict("sub", u.Provider + ":" + u.Id)), 8 * 3600, req);
+}
+```
+
+The state cookie works once; a wrong state, a provider error or a failed request throws `InvalidOperationException`. Find accounts by `(Provider, Id)`, never by `UnverifiedEmail`.
 
 ---
 

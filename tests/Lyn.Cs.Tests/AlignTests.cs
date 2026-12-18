@@ -61,6 +61,7 @@ public static class AlignTests
         Suite("Alignment: --split starts the services (F35)", Split);
         Suite("Alignment: SQL dialects, query builder extras, after-commit (F19, F20, F21, F23)", Dialects);
         Suite("Alignment: generators and migrate (F21, F42)", Generators);
+        Suite("Alignment: OAuth callback (F31)", OAuth);
     }
 
     private static void RpcExposure()
@@ -685,6 +686,124 @@ public static class AlignTests
             Lyn.Db.LynDb.Table("tasks").Insert(new Dictionary<string, object?> { ["title"] = "a", ["priority"] = 1 });
             new LynAppTester(app).Get("/").AssertOk().AssertSee("<p>1</p>");
             app.Project.Dispose();
+        });
+        LynReset.All();
+    }
+
+    /// <summary>A local fake OAuth provider on 127.0.0.1:4712: token, profile and emails endpoints.</summary>
+    private sealed class FakeProvider : IDisposable
+    {
+        private readonly System.Net.HttpListener _listener = new();
+        private readonly Thread _thread;
+        public readonly List<string> TokenForms = new();
+        public string Profile = "{\"id\":42,\"login\":\"octo\",\"email\":\"public@example.com\",\"avatar_url\":\"https://x/a.png\"}";
+        public string Emails = "[{\"email\":\"other@example.com\",\"verified\":true,\"primary\":false},{\"email\":\"main@example.com\",\"verified\":true,\"primary\":true}]";
+        public int TokenStatus = 200;
+        public const string Base = "http://127.0.0.1:4712";
+
+        public FakeProvider()
+        {
+            _listener.Prefixes.Add(Base + "/");
+            _listener.Start();
+            _thread = new Thread(Loop) { IsBackground = true };
+            _thread.Start();
+        }
+
+        private void Loop()
+        {
+            while (_listener.IsListening)
+            {
+                System.Net.HttpListenerContext ctx;
+                try { ctx = _listener.GetContext(); } catch { return; }
+                string path = ctx.Request.Url!.AbsolutePath;
+                string auth = ctx.Request.Headers["Authorization"] ?? "";
+                string body;
+                int status = 200;
+                if (path == "/token")
+                {
+                    using var r = new StreamReader(ctx.Request.InputStream);
+                    lock (TokenForms) TokenForms.Add(r.ReadToEnd());
+                    status = TokenStatus;
+                    body = "{\"access_token\":\"at-1\",\"refresh_token\":\"rt-1\",\"expires_in\":3600}";
+                }
+                else if (auth != "Bearer at-1") { status = 401; body = "{}"; }
+                else body = path == "/user" ? Profile : path == "/emails" ? Emails : "{}";
+                ctx.Response.StatusCode = status;
+                byte[] bytes = Encoding.UTF8.GetBytes(body);
+                ctx.Response.ContentType = "application/json";
+                ctx.Response.OutputStream.Write(bytes);
+                ctx.Response.Close();
+            }
+        }
+
+        public void Dispose() { _listener.Stop(); _listener.Close(); }
+    }
+
+    private static LynRequest Callback(string query, string? cookie) =>
+        new("GET", "/auth/callback", query, cookie is null ? H("Host", "localhost") : H("Host", "localhost", "Cookie", cookie), Array.Empty<byte>(), "127.0.0.1");
+
+    private static void OAuth()
+    {
+        Test("F31 OAuthRedirect + OAuthCallback: state cookie, code + PKCE exchange, profile, verified email only", () =>
+        {
+            Environment.SetEnvironmentVariable("LYN_APP_SECRET", "align-test-secret-0123456789abcdef0123456789");
+            using var fake = new FakeProvider();
+            try
+            {
+                var gh = new Lyn.Auth.LynAuth.OAuthProvider("github", FakeProvider.Base + "/authorize", FakeProvider.Base + "/token",
+                    FakeProvider.Base + "/user", "cid", "csecret", "https://app.example/auth/callback", "read:user", FakeProvider.Base + "/emails");
+                var redirect = Lyn.Auth.LynAuth.OAuthRedirect(gh);
+                AssertEqual(302, redirect.Status);
+                string location = redirect.Header("Location")!;
+                AssertContains(location, "code_challenge_method=S256");
+                string state = Uri.UnescapeDataString(System.Text.RegularExpressions.Regex.Match(location, "[?&]state=([^&]+)").Groups[1].Value);
+                string setCookie = redirect.SetCookies.Single();
+                AssertContains(setCookie, "HttpOnly");
+                AssertContains(setCookie, "Secure");
+                string cookie = setCookie.Split(';')[0];
+
+                var user = Lyn.Auth.LynAuth.OAuthCallback(gh, Callback("code=c-1&state=" + Uri.EscapeDataString(state), cookie));
+                AssertEqual("42", user.Id);
+                AssertEqual("main@example.com", user.Email, "the verified primary address from the emails list");
+                AssertEqual(null, user.UnverifiedEmail);
+                AssertEqual("octo", user.Name);
+                AssertEqual("https://x/a.png", user.Avatar);
+                AssertEqual("at-1", user.AccessToken);
+                AssertEqual("rt-1", user.RefreshToken);
+                AssertEqual(3600L, user.ExpiresIn);
+                string form = fake.TokenForms.Single();
+                AssertContains(form, "grant_type=authorization_code");
+                AssertContains(form, "code=c-1");
+                AssertContains(form, "code_verifier=");
+                AssertContains(form, "client_secret=csecret");
+
+                AssertThrows<InvalidOperationException>(() => Lyn.Auth.LynAuth.OAuthCallback(gh, Callback("code=c-1&state=" + Uri.EscapeDataString(state), cookie)),
+                    "the state cookie works once");
+                var again = Lyn.Auth.LynAuth.OAuthRedirect(gh).SetCookies.Single().Split(';')[0];
+                AssertThrows<InvalidOperationException>(() => Lyn.Auth.LynAuth.OAuthCallback(gh, Callback("code=c-1&state=forged", again)), "state mismatch");
+                AssertThrows<InvalidOperationException>(() => Lyn.Auth.LynAuth.OAuthCallback(gh, Callback("code=c-1&state=" + Uri.EscapeDataString(state), null)), "no cookie");
+                AssertThrows<InvalidOperationException>(() => Lyn.Auth.LynAuth.OAuthCallback(gh, Callback("error=access_denied", again)), "the provider's error");
+                var google = gh with { Name = "google", EmailsUrl = null };
+                AssertThrows<InvalidOperationException>(() => Lyn.Auth.LynAuth.OAuthCallback(google, Callback("code=c-1&state=" + Uri.EscapeDataString(state), again)),
+                    "a cookie for another provider");
+                AssertEqual(1, fake.TokenForms.Count, "no exchange happened for a refused callback");
+
+                // Without the provider's word an address is only "unverified"
+                fake.Emails = "[{\"email\":\"public@example.com\",\"verified\":false}]";
+                var unverified = Lyn.Auth.LynAuth.OAuthCallback(gh, "c-2", "s", "s", "v");
+                AssertEqual(null, unverified.Email);
+                AssertEqual("public@example.com", unverified.UnverifiedEmail);
+                fake.Profile = "{\"sub\":\"g-1\",\"email\":\"g@example.com\",\"email_verified\":true,\"name\":\"G\",\"picture\":\"https://x/g.png\"}";
+                var g = Lyn.Auth.LynAuth.OAuthCallback(google, "c-3", "s", "s", "v");
+                AssertEqual("g-1", g.Id);
+                AssertEqual("g@example.com", g.Email);
+                fake.TokenStatus = 400;
+                AssertThrows<InvalidOperationException>(() => Lyn.Auth.LynAuth.OAuthCallback(google, "c-4", "s", "s", "v"), "a failed exchange");
+            }
+            finally
+            {
+                Environment.SetEnvironmentVariable("LYN_APP_SECRET", null);
+            }
         });
         LynReset.All();
     }
