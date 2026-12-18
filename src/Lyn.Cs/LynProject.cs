@@ -199,6 +199,7 @@ public sealed class LynProject : IDisposable
 
             CheckComponentReferences();
             var browserCalls = BrowserCalls(_compiledFiles.Values);
+            CheckNames(browserCalls);
 
             // Include optional user helper C# files under `<project>/src/**/*.cs`
             string projSrc = Path.Combine(Config.Root, "src");
@@ -378,6 +379,36 @@ public sealed class LynProject : IDisposable
         for (int i = 0; i < lines.Length; i++)
             if (re.IsMatch(lines[i]) && !lines[i].Contains("public ")) return i + 1;
         return 1;
+    }
+
+    /// <summary>
+    /// Components and server functions are known by their name in the whole app: of two with one name, the one loaded
+    /// last would replace the other, with its guards (a [Permission] on one, none on the other). A compile error.
+    /// Endpoints are known by their URL, and a file's own code calls its own functions: those may share a name.
+    /// </summary>
+    private void CheckNames(HashSet<string> browserCalls)
+    {
+        // Functions looked up by name: by browsers, services and the Admin Console
+        var byName = new HashSet<string>(browserCalls, StringComparer.Ordinal);
+        foreach (var cf in _compiledFiles.Values)
+            foreach (var fn in cf.Analysis.Functions)
+                if (fn.Service is not null || fn.Admin is not null || fn.Auth is not null || fn.RateLimit is not null || fn.Permissions.Count > 0)
+                    byName.Add(fn.Name);
+        var seen = new Dictionary<string, (string File, int Line)>(StringComparer.Ordinal);
+        void Add(string what, string kind, string hint, string file, int line)
+        {
+            if (seen.TryGetValue(what, out var first))
+                throw new LynErrors.CompileError(
+                    $"{what} is also defined at {DisplayPath(first.File)}:{first.Line}. A {kind} is known by its name in the whole app, so one would replace the other (and its guards). Give one of them another name{hint}",
+                    file, line, 1);
+            seen[what] = (file, line);
+        }
+        foreach (var cf in _compiledFiles.Values)
+        {
+            foreach (var c in cf.Analysis.Components) Add($"<{c.Name}>", "component", "", cf.File, c.Line);
+            foreach (var fn in cf.Analysis.Functions)
+                if (fn.Route is null && !fn.IsPrivate && byName.Contains(fn.Name)) Add($"{fn.Name}()", "server function", ", or make it private", cf.File, fn.Line);
+        }
     }
 
     private void CheckComponentReferences()

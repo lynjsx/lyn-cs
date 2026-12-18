@@ -409,6 +409,8 @@ public Dict charge(int orderId) { ... }                 // only through the serv
 public void wipe() { ... }                              // only through /_lyn/admin; a handler calling it is a compile error
 ```
 
+Browsers and services know a function by its name alone, so two files can't each have a `wipe()` that browser code calls or that has a guard: a compile error names both places.
+
 A function is an RPC only when some `.lyncs` browser code (a handler, markup in an island, or `live(fn())`) calls it; anything else answers `404 Unknown server function`, as if it didn't exist. `lyncs list` prints the RPCs and, apart, the `[Service]` functions that only the mesh reaches.
 
 ---
