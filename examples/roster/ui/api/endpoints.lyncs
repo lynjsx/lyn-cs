@@ -1,3 +1,5 @@
+namespace Roster.Ui.Api;
+
 /// <summary>Live ShiftGrid clinical staffing summary &amp; KPIs.</summary>
 [Route("/api/roster")]
 [Admin(Group = "Clinical Roster", Type = AdminType.Stats, Title = "Weekly KPIs", Order = 1)]

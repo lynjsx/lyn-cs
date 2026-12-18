@@ -1,3 +1,5 @@
+namespace Kanban.Ui.Pages;
+
 public Dict kanbanLoadTeam() => KanbanStore.LoadTeamWorkload();
 public Dict kanbanSendDigest(string recipient) {
     var res = KanbanStore.SendSprintDigest(recipient);

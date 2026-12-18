@@ -1,3 +1,5 @@
+namespace Site.Ui.Pages;
+
 public LynNode NotFound() {
     Page.status(404);
     Page.title("404 — Page Not Found · Koto Tea & Craft");

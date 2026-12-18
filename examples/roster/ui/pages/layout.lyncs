@@ -1,3 +1,5 @@
+namespace Roster.Ui.Pages;
+
 public Dict rosterSwitchPersona(string empId) {
     var next = RosterStore.SwitchPersona(empId);
     liveNotify("roster_persona", next);

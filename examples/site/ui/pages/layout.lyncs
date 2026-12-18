@@ -1,3 +1,5 @@
+namespace Site.Ui.Pages;
+
 public List<Dict> siteCartItems() => SiteStore.CartItems();
 
 public List<Dict> siteSetCartQty(string sku, int qty) {

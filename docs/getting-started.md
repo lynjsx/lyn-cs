@@ -160,7 +160,7 @@ Open `http://127.0.0.1:8085/hello` without restarting the server. Lyn detects th
 
 Notice what makes this work:
 
-- **No `class` or `namespace` boilerplate**: Lyn automatically wraps each `.lyncs` file inside a generated `Lyn.Compiled.* : LynBase` class with `using Dict = Dictionary<string, object?>;` and all `Lyn.*` namespaces imported.
+- **No `class` boilerplate** (a [`namespace` line](components.md#a-namespace-for-each-file) is optional): Lyn automatically wraps each `.lyncs` file inside a generated `Lyn.Compiled.* : LynBase` class with `using Dict = Dictionary<string, object?>;` and all `Lyn.*` namespaces imported.
 - **File path = URL**: `ui/pages/hello.lyncs` automatically becomes `GET /hello`.
 - **Capitalized method = Component**: `public LynNode Hello()` returns a `LynNode` tree.
 - **Automatic HTML escaping**: `{dayName}` is escaped automatically so user data containing `<script>` renders harmlessly as visible text.

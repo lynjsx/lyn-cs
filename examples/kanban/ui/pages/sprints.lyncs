@@ -1,3 +1,5 @@
+namespace Kanban.Ui.Pages;
+
 public Dict kanbanLoadSprints(string projectCode) => KanbanStore.LoadSprintsOverview(projectCode);
 public Dict kanbanAssignSprint(int taskId, int targetSprintId) {
     var res = KanbanStore.AssignTaskSprint(taskId, targetSprintId);

@@ -1,3 +1,5 @@
+namespace Site.Ui.Pages.Products;
+
 public List<Dict> siteCatalogAdd(string sku) {
     var items = SiteStore.AddToCart(sku, 1);
     liveNotify("site_cart", dict("action", "add", "sku", sku, "qty", 1));
@@ -161,6 +163,7 @@ public LynNode Catalog() {
                     ))}
                 </div>
             )}
+            <DeliveryQuote />
         </section>
     );
 }

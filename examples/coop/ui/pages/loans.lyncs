@@ -1,3 +1,5 @@
+namespace Coop.Ui.Pages;
+
 public List<Dict> coopApplyLoan(string loanType, double principal, int termMonths, string coMakerId, string purpose) {
     var loans = CoopStore.ApplyForLoan(loanType, principal, termMonths, coMakerId, purpose);
     liveNotify("coop_state", dict("action", "loan_apply", "type", loanType));
@@ -175,6 +177,7 @@ public LynNode LoansPage() {
                     )}
                 </section>
             </div>
+            <CoMakerCheck />
         </div>
     );
 }

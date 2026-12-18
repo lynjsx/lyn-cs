@@ -1,3 +1,5 @@
+namespace Kanban.Ui.Pages;
+
 public List<Dict> kanbanListProjects() => KanbanStore.ListProjects();
 
 public Dict kanbanSwitchUser(int userId) {

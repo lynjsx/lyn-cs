@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text;
 using Lyn;
+using Lyn.Compiler;
 using Lyn.Http;
 using Lyn.Json;
 using Lyn.Service;
@@ -54,6 +55,7 @@ public static class AlignTests
     {
         Suite("Alignment: only what browser code calls is an RPC (F04)", RpcExposure);
         Suite("Alignment: two server functions or components with one name (F04, F32)", SameNames);
+        Suite("Alignment: a namespace in every file", Namespaces);
         Suite("Alignment: the sqlite3 CLI driver binds values (F19)", SqliteBinding);
         Suite("Alignment: queue and schedule commands load the app (F25, F26, F42)", Workers);
         Suite("Alignment: forms (F07)", Forms);
@@ -94,6 +96,56 @@ public static class AlignTests
             AssertEqual("", Refused("ui/pages/index.lyncs", Page,
                 "ui/api/a.lyncs", "private string slug() {\n    return \"a\";\n}\n\n[Route(\"/api/a\")]\npublic string index() {\n    return slug();\n}\n",
                 "ui/api/b.lyncs", "private string slug() {\n    return \"b\";\n}\n\n[Route(\"/api/b\")]\npublic string index() {\n    return slug();\n}\n")));
+    }
+
+    private static void Namespaces()
+    {
+        const string Card = "public LynNode Card(string title) {\n    return <b class=\"card\">{title}</b>;\n}\n";
+        const string Home = "public LynNode Home() {\n    bool open = state(false);\n    string msg = state(\"\");\n    return <main><Card title=\"Tea\" /><button onClick={() => { msg = saveNote(\"x\"); open = true; }}>Save</button>{msg}{open ? <p class=\"open\">open</p> : null}</main>;\n}\n";
+        const string Api = "public string saveNote(string text) => \"saved \" + text;\n";
+
+        string Error(string source)
+        {
+            try { FileCompiler.CompileSource(source, "a.lyncs"); }
+            catch (LynErrors.CompileError e) { return e.Message; }
+            return "";
+        }
+
+        Test("a page, a component and a server function, each in a file with its own namespace", () =>
+        {
+            var app = LynApp.FromDir(Project(
+                "ui/pages/index.lyncs", "using System.Text;\n\n// The home page\nnamespace Shop.Ui.Pages;\n\n" + Home,
+                "ui/components/card.lyncs", "namespace Shop.Ui.Components;\n\n" + Card,
+                "ui/api/notes.lyncs", "namespace Shop.Ui.Api;\n\n" + Api));
+            var res = app.Handle(new LynRequest("GET", "/", "", H("Host", "localhost"), Array.Empty<byte>(), "127.0.0.1"));
+            AssertEqual(200, res.Status);
+            AssertContains(res.Body(), "<b class=\"card\">Tea</b>");
+        });
+        Test("line numbers stay those of the file", () =>
+        {
+            const string Bad = "public LynNode Home() {\n    return <p onclick={() => { }}>x</p>;\n}\n";
+            var plain = AssertThrows<LynErrors.CompileError>(() => FileCompiler.CompileSource("\n\n" + Bad, "a.lyncs"));
+            var named = AssertThrows<LynErrors.CompileError>(() => FileCompiler.CompileSource("namespace Shop.Ui;\n\n" + Bad, "a.lyncs"));
+            AssertEqual(plain.Line, named.Line);
+        });
+        Test("the same name in two namespaces is still one name for the browser", () =>
+        {
+            const string Box = "public LynNode {0}() {\n    return <button onClick={() => { wipe(); }}>a</button>;\n}\n";
+            var e = AssertThrows<LynErrors.CompileError>(() => LynApp.FromDir(Project(
+                "ui/pages/index.lyncs", Home.Replace("<Card title=\"Tea\" />", "").Replace("saveNote(\"x\")", "\"x\""),
+                "ui/api/a.lyncs", "namespace Shop.A;\n\npublic string wipe() => \"A\";\n" + Box.Replace("{0}", "BoxA"),
+                "ui/api/b.lyncs", "namespace Shop.B;\n\npublic string wipe() => \"B\";\n" + Box.Replace("{0}", "BoxB"))));
+            AssertContains(e.Message, "wipe() is also defined at");
+        });
+        Test("what is not a namespace is a clear compile error", () =>
+        {
+            AssertContains(Error(Card + "namespace Shop.Ui;\n"), "namespace goes first");
+            AssertContains(Error("[Auth]\nnamespace Shop.Ui;\n" + Card), "namespace goes first");
+            AssertContains(Error("namespace Shop.Ui;\nnamespace Shop.Api;\n" + Card), "in Shop.Ui already");
+            AssertContains(Error("namespace Shop.Ui {\n" + Card + "}\n"), "not a block");
+            AssertContains(Error("namespace Lyn.Runtime;\n" + Card), "give the file your own");
+            AssertEqual("", Error("namespace Shop;\n" + Card));
+        });
     }
 
     private static void RpcExposure()

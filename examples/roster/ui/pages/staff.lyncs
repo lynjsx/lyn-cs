@@ -1,3 +1,5 @@
+namespace Roster.Ui.Pages;
+
 public LynNode StaffDirectory() {
     string rawDept = Page.query("dept");
     string initDept = truthy(rawDept) ? upper(rawDept) : "ALL";
@@ -145,6 +147,7 @@ public LynNode StaffDirectory() {
                     </article>
                 ))}
             </div>
+            <ShiftCheck />
         </div>
     );
 }

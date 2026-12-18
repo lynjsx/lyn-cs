@@ -1,3 +1,5 @@
+namespace Taskboard.Ui.Api;
+
 [Route("/api/upload", "POST")]
 public Dict uploadAttachment(UploadedFile? file) {
     if (file is null) throw new LynErrors.HttpError("No file uploaded", 400);

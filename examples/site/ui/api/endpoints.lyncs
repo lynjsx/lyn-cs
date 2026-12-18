@@ -1,3 +1,5 @@
+namespace Site.Ui.Api;
+
 /// <summary>Public JSON product catalog.</summary>
 [Route("/api/products")]
 [Admin(Group = "Storefront", Type = AdminType.Table, Title = "Product Catalog", Order = 2,
