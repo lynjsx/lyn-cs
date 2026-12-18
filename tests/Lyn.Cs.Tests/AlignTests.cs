@@ -53,6 +53,7 @@ public static class AlignTests
     public static void Run()
     {
         Suite("Alignment: only what browser code calls is an RPC (F04)", RpcExposure);
+        Suite("Alignment: the sqlite3 CLI driver binds values (F19)", SqliteBinding);
     }
 
     private static void RpcExposure()
@@ -160,6 +161,61 @@ public static class AlignTests
             AssertNotContains(browser, "startReport(");
             AssertNotContains(browser, "charge(");
             AssertTrue(mesh > 0 && rpcs[mesh..].Contains("[billing] charge("), text);
+        });
+        LynReset.All();
+    }
+
+    private static void SqliteBinding()
+    {
+        Test("F19 values with quotes, backslashes, newlines and dot-commands are bound, never written into the SQL", () =>
+        {
+            string dir = MakeTempDir("lyncs_bind_");
+            var db = Lyn.Db.LynDb.Connect(Path.Combine(dir, "app.db"));
+            try
+            {
+                db.Execute("CREATE TABLE t (id INTEGER PRIMARY KEY, label TEXT, note TEXT)");
+                string canary = Path.Combine(dir, "pwned");
+                string[] values =
+                {
+                    "it's", "''", "\"double\"", "back\\slash\\", "\\'", "'); DROP TABLE t; --", "a?b", "?", "1 OR 1=1",
+                    "line\n.shell touch " + canary + "\n", "\n.read /etc/passwd", "tab\there", "\u2028 sep", "Grüße 😀", "",
+                    "CAST(X'41' AS TEXT)", "\"CAST(X'41' AS TEXT)\"",
+                };
+                foreach (string v in values)
+                {
+                    long id = db.InsertReturningId("INSERT INTO t (label, note) VALUES (?, ?)", new object?[] { v, v + "!" });
+                    var row = db.QueryOne("SELECT label, note FROM t WHERE id = ? AND label = ?", new object?[] { id, v });
+                    AssertTrue(row is not null, "found by its own value: " + v);
+                    AssertEqual(v, row!["label"] as string, "label");
+                    AssertEqual(v + "!", row["note"] as string, "note");
+                    AssertEqual(v, Lyn.Db.LynDb.Table("t").Where("id", id).First()?["label"] as string, "through the query builder");
+                }
+                AssertEqual((long)values.Length, Convert.ToInt64(db.QueryOne("SELECT COUNT(*) AS n FROM t")!["n"]), "every row, and the table still there");
+                AssertFalse(File.Exists(canary), "a value ran a dot-command");
+
+                // A ? inside a string literal, an identifier or a comment is text, not a placeholder
+                var lit = db.QueryOne("SELECT 'why?' AS q, ? AS v /* or? */ -- and?\n", new object?[] { "x'y" });
+                AssertEqual("why?", lit!["q"] as string);
+                AssertEqual("x'y", lit["v"] as string);
+
+                // Numbers stay numbers, null stays null, bytes are a blob
+                var typed = db.QueryOne("SELECT typeof(?) a, typeof(?) b, typeof(?) c, typeof(?) d, typeof(?) e, hex(?) f",
+                    new object?[] { 42, 1.5, true, null, "7", new byte[] { 0, 255 } });
+                AssertEqual("integer,real,integer,null,text,00FF", string.Join(",", typed!.Values));
+
+                // NUL: sqlite3 prints text only up to it, so it is refused before anything is written
+                var e = AssertThrows<ArgumentException>(() => db.Execute("INSERT INTO t (label) VALUES (?)", new object?[] { "a\0b" }));
+                AssertContains(e.Message, "NUL");
+                AssertEqual((long)values.Length, Convert.ToInt64(db.QueryOne("SELECT COUNT(*) AS n FROM t")!["n"]));
+
+                // Inside a transaction (one sqlite3 process for all statements) too
+                Lyn.Db.LynDb.Transaction(c =>
+                {
+                    c.Execute("INSERT INTO t (label) VALUES (?)", new object?[] { "tx'\\" });
+                    AssertEqual("tx'\\", c.QueryOne("SELECT label FROM t WHERE label = ?", new object?[] { "tx'\\" })?["label"] as string);
+                });
+            }
+            finally { Lyn.Db.LynDb.Reset(); }
         });
         LynReset.All();
     }

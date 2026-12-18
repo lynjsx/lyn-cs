@@ -187,21 +187,84 @@ public static class LynDb
             return $"'{s.Replace("'", "''")}'";
         }
 
-        private static string Interpolate(string sql, IReadOnlyList<object?>? parameters)
+        /// <summary>
+        /// The SQL with each `?` placeholder written by <paramref name="name"/> (0-based). A `?` inside a string
+        /// literal, a quoted identifier or a comment is text, not a placeholder.
+        /// </summary>
+        internal static string NamePlaceholders(string sql, int count, Func<int, string> name)
         {
-            if (parameters is null || parameters.Count == 0) return sql;
-            var outSb = new StringBuilder(sql.Length + parameters.Count * 8);
+            var outSb = new StringBuilder(sql.Length + count * 4);
             int idx = 0;
-            foreach (char c in sql)
+            for (int i = 0; i < sql.Length; i++)
             {
+                char c = sql[i];
+                char close = c switch { '\'' => '\'', '"' => '"', '`' => '`', _ => '\0' };
+                if (close != '\0')
+                {
+                    int end = sql.IndexOf(close, i + 1);
+                    end = end < 0 ? sql.Length - 1 : end;
+                    outSb.Append(sql, i, end - i + 1);
+                    i = end; // '' inside a literal is two literals in a row: the same text
+                    continue;
+                }
+                if (c == '-' && i + 1 < sql.Length && sql[i + 1] == '-')
+                {
+                    int end = sql.IndexOf('\n', i);
+                    end = end < 0 ? sql.Length - 1 : end;
+                    outSb.Append(sql, i, end - i + 1);
+                    i = end;
+                    continue;
+                }
+                if (c == '/' && i + 1 < sql.Length && sql[i + 1] == '*')
+                {
+                    int end = sql.IndexOf("*/", i + 2, StringComparison.Ordinal);
+                    end = end < 0 ? sql.Length - 1 : end + 1;
+                    outSb.Append(sql, i, end - i + 1);
+                    i = end;
+                    continue;
+                }
                 if (c == '?')
                 {
-                    if (idx >= parameters.Count) throw new ArgumentException("Not enough bind params for SQL: " + sql);
-                    outSb.Append(QuoteVal(parameters[idx++]));
+                    if (idx >= count) throw new ArgumentException("Not enough bind params for SQL: " + sql);
+                    outSb.Append(name(idx++));
+                    continue;
                 }
-                else outSb.Append(c);
+                outSb.Append(c);
             }
             return outSb.ToString();
+        }
+
+        /// <summary>
+        /// The sqlite3 CLI driver binds values too: each one goes into the shell's parameter table as a literal that
+        /// holds no character of the value (text as hex), and the statement reads it as ?1, ?2, ... So no value is
+        /// ever part of the SQL text.
+        /// </summary>
+        private static string BindForCli(string sql, IReadOnlyList<object?>? parameters)
+        {
+            if (parameters is null || parameters.Count == 0) return sql;
+            var sb = new StringBuilder();
+            sb.Append(".parameter clear\n");
+            for (int i = 0; i < parameters.Count; i++)
+                sb.Append(".parameter set ?").Append(i + 1).Append(' ').Append(CliLiteral(parameters[i])).Append('\n');
+            sb.Append(NamePlaceholders(sql, parameters.Count, i => "?" + (i + 1).ToString(CultureInfo.InvariantCulture)));
+            return sb.ToString();
+        }
+
+        /// <summary>A value as the sqlite3 shell's .parameter set reads it: a number, NULL, or hex.</summary>
+        private static string CliLiteral(object? val)
+        {
+            if (val is null || val is DBNull) return "NULL";
+            if (val is bool b) return b ? "1" : "0";
+            if (val is byte or sbyte or short or ushort or int or uint or long or ulong)
+                return Convert.ToString(val, CultureInfo.InvariantCulture)!;
+            if (val is double d) return double.IsFinite(d) ? d.ToString("R", CultureInfo.InvariantCulture) : "NULL";
+            if (val is float f) return float.IsFinite(f) ? f.ToString("R", CultureInfo.InvariantCulture) : "NULL";
+            if (val is decimal m) return m.ToString(CultureInfo.InvariantCulture);
+            if (val is byte[] bytes) return $"X'{Convert.ToHexString(bytes)}'";
+            string s = Convert.ToString(val, CultureInfo.InvariantCulture) ?? "";
+            // Stored whole, but the sqlite3 shell prints text only up to a NUL: it would read back cut short
+            if (s.Contains('\0')) throw new ArgumentException("NUL byte in an SQL text value (the sqlite3 CLI driver can't read it back; store it as byte[] or use LynDb.ConnectAdo)");
+            return $"\"CAST(X'{Convert.ToHexString(Encoding.UTF8.GetBytes(s))}' AS TEXT)\"";
         }
 
         private void EnsureWal()
@@ -269,22 +332,14 @@ public static class LynDb
             if (tx?.AdoTx is not null) cmd.Transaction = tx.AdoTx;
             if (parameters is { Count: > 0 })
             {
-                var sb = new StringBuilder();
-                int idx = 0;
-                foreach (char c in sql)
+                cmd.CommandText = NamePlaceholders(sql, parameters.Count, i =>
                 {
-                    if (c == '?')
-                    {
-                        string pName = "@p" + idx;
-                        sb.Append(pName);
-                        var p = cmd.CreateParameter();
-                        p.ParameterName = pName;
-                        p.Value = parameters[idx++] ?? DBNull.Value;
-                        cmd.Parameters.Add(p);
-                    }
-                    else sb.Append(c);
-                }
-                cmd.CommandText = sb.ToString();
+                    var p = cmd.CreateParameter();
+                    p.ParameterName = "@p" + i.ToString(CultureInfo.InvariantCulture);
+                    p.Value = parameters[i] ?? DBNull.Value;
+                    cmd.Parameters.Add(p);
+                    return p.ParameterName;
+                });
             }
             else
             {
@@ -306,7 +361,7 @@ public static class LynDb
                 });
             }
             EnsureWal();
-            RunSqliteCli(Interpolate(sql, parameters), sql, false);
+            RunSqliteCli(BindForCli(sql, parameters), sql, false);
             return 1;
         }
 
@@ -315,7 +370,7 @@ public static class LynDb
             if (_ado is not null) return WithAdo(() => AdoRows(sql, parameters));
 
             EnsureWal();
-            string raw = RunSqliteCli(Interpolate(sql, parameters), sql, true).Trim();
+            string raw = RunSqliteCli(BindForCli(sql, parameters), sql, true).Trim();
             if (raw.Length == 0) return new List<Dictionary<string, object?>>();
             var arr = LynJson.ParseArray(raw);
             var outList = new List<Dictionary<string, object?>>();
@@ -358,7 +413,7 @@ public static class LynDb
                 });
             }
             EnsureWal();
-            string combined = Interpolate(sql.TrimEnd(';'), parameters) + "; SELECT last_insert_rowid() AS id;";
+            string combined = BindForCli(sql.TrimEnd(';'), parameters) + "; SELECT last_insert_rowid() AS id;";
             string raw = RunSqliteCli(combined, sql, true).Trim();
             if (raw.Length == 0) return 0;
             var arr = LynJson.ParseArray(raw);
@@ -571,6 +626,8 @@ public static class LynDb
                 try
                 {
                     _proc.StandardInput.WriteLine(sql);
+                    // A statement without its ; (or ending in a -- comment) ends here, not inside the marker
+                    _proc.StandardInput.WriteLine(";");
                     _proc.StandardInput.WriteLine($"SELECT '{_nonce}' AS __lyn_sync;");
                     _proc.StandardInput.Flush();
                 }

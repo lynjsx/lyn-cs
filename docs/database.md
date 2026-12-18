@@ -33,6 +33,15 @@ LynDb.Register(
 );
 ```
 
+```csharp
+var conn = LynDb.Connection();
+conn.QueryRows("SELECT * FROM notes WHERE title = ? AND note <> 'why?'", new object?[] { "it's \\ fine" });
+// sent to sqlite3 as:  .parameter set ?1 "CAST(X'697427...' AS TEXT)"
+//                      SELECT * FROM notes WHERE title = ?1 AND note <> 'why?'
+```
+
+Both drivers bind values: on the `sqlite3` CLI each one goes into the shell's parameter table as hex, so no value is ever part of the SQL text. A `?` inside a string literal, a quoted name or a comment is text, not a placeholder.
+
 ### Pluggable ADO.NET (`DbConnection`) for Production Databases
 
 Pass any standard .NET `DbConnection` — `Microsoft.Data.Sqlite`, `Npgsql` (PostgreSQL), `Microsoft.Data.SqlClient` (SQL Server), or `MySqlConnector` (MySQL/MariaDB):
@@ -276,7 +285,7 @@ Users.Delete(alice["id"]!);
 `LynDb.Model` is intentionally fail-closed. Chain `.Fillable("title", "status")` on your model definition before calling `.Create(...)` or `.Update(...)`.
 
 **`NUL byte in an SQL text value`**
-On the built-in `sqlite3` CLI driver, a string you tried to save contains the invisible `\0` character. SQLite would silently cut the text at that point, so Lyn refuses it. Strip it first: `value.Replace("\0", "")`.
+On the built-in `sqlite3` CLI driver, a string you tried to save contains the invisible `\0` character. The value would be stored, but `sqlite3` prints text only up to that point, so it would read back cut short: Lyn refuses it. Strip it first (`value.Replace("\0", "")`), store it as `byte[]`, or use `LynDb.ConnectAdo(...)`.
 
 **`Invalid SQL identifier: tasks.user_id` when calling `.Join(...)` or `.Where(...)`**
 `QuoteIdent` rejects dots so untrusted input cannot inject table qualifiers. Pass plain column names: `.Join("users", "user_id", "id", kind: "LEFT")` (Lyn qualifies both sides automatically: `"tasks"."user_id" = "users"."id"`).
