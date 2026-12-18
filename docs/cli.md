@@ -112,6 +112,7 @@ Starts `Lyn.Http.DevServer` (zero-dependency HTTP/1.1 + SSE server built on `Tcp
 | `--service` | `false` | Service-only microservice node; requires `LYN_SERVICE_SECRET` to verify signed calls |
 | `--worker` | `false` | Also work the queue and run due scheduled tasks in this process |
 | `--split=<name>=<url>,...` | *(none)* | Registers remote microservice targets (e.g. `--split=billing=http://127.0.0.1:8091`) |
+| `--split` / `--split=<name>,...` | *(none)* | Starts each `[Service]` (all, or the ones named) as a child `lyncs serve --service` (`--replicas=N`, `--split-port=P`) |
 
 Example:
 

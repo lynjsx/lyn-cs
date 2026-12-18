@@ -58,6 +58,7 @@ public static class AlignTests
         Suite("Alignment: forms (F07)", Forms);
         Suite("Alignment: tokens (F30)", Tokens);
         Suite("Alignment: storage (F28)", Storage);
+        Suite("Alignment: --split starts the services (F35)", Split);
     }
 
     private static void RpcExposure()
@@ -420,5 +421,57 @@ public static class AlignTests
             AssertThrows<ArgumentException>(() => minio.TemporaryUrl("../other-bucket/x", 300));
             AssertThrows<ArgumentOutOfRangeException>(() => minio.TemporaryUrl("x", 604801));
         });
+    }
+
+    private static void Split()
+    {
+        Test("F35 --split=billing starts a `lyncs serve --service` child, and the gateway forwards to it, signed", () =>
+        {
+            string dir = Project("ui/pages/index.lyncs", """
+                [Service("billing")]
+                public string charge(int cents) => $"{cents} charged by {System.Environment.GetEnvironmentVariable("LYN_SERVICE")}";
+
+                public LynNode Home() {
+                    string msg = state("");
+                    return <button onClick={() => { msg = charge(250); }}>Pay</button>;
+                }
+                """);
+            Environment.SetEnvironmentVariable("LYN_CLI", Path.Combine(AppContext.BaseDirectory, "lyncs.dll"));
+            Environment.SetEnvironmentVariable("LYN_SERVICE_SECRET", null);
+            var children = new List<System.Diagnostics.Process>();
+            try
+            {
+                var log = new StringWriter();
+                children = Lyn.Cli.LynCli.StartServices(dir, new[] { "billing" }, 2, 4710, false, log);
+                AssertEqual(2, children.Count);
+                AssertContains(log.ToString(), "http://127.0.0.1:4710, http://127.0.0.1:4711");
+                AssertTrue((Lyn.Service.LynService.ServiceSecret() ?? "").Length >= 32, "a secret was made up for the mesh");
+
+                var gateway = LynApp.FromDir(dir);
+                for (int i = 0; i < 2; i++) // round robin over both replicas
+                {
+                    var res = Rpc(gateway, "charge").Body();
+                    AssertContains(res, "Missing required parameter", "the call reached a service node");
+                }
+                var ok = gateway.Handle(new LynRequest("POST", "/_lyn/rpc", "", H("Content-Type", "application/json", "X-Lyn-Rpc", "1", "Host", "localhost"),
+                    Encoding.UTF8.GetBytes("{\"fn\":\"charge\",\"args\":[250]}"), "127.0.0.1"));
+                AssertEqual(200, ok.Status, ok.Body());
+                AssertContains(ok.Body(), "250 charged by billing");
+
+                // The service node itself refuses unsigned calls
+                using var http = new HttpClient();
+                var direct = http.PostAsync("http://127.0.0.1:4710/_lyn/rpc", new StringContent("{\"fn\":\"charge\",\"args\":[1]}", Encoding.UTF8, "application/json")).GetAwaiter().GetResult();
+                AssertTrue((int)direct.StatusCode is 401 or 403, "unsigned call to the service node: " + (int)direct.StatusCode);
+            }
+            finally
+            {
+                foreach (var c in children) Lyn.Util.ChildProcess.Kill(c);
+                Environment.SetEnvironmentVariable("LYN_CLI", null);
+                Environment.SetEnvironmentVariable("LYN_SERVICE_SECRET", null);
+                Lyn.Service.LynService.Reset();
+            }
+            AssertTrue(children.All(c => c.HasExited), "the children are stopped");
+        });
+        LynReset.All();
     }
 }

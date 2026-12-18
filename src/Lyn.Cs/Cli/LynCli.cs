@@ -204,6 +204,8 @@ public Dict ping() {
         bool enableAdmin = false;
         bool worker = false;
         string? splitSpec = null;
+        int replicas = 1;
+        int? splitPort = null;
 
         for (int i = 0; i < args.Length; i++)
         {
@@ -218,8 +220,10 @@ public Dict ping() {
             else if (a == "--admin") enableAdmin = true;
             else if (a == "--service") serviceOnly = true;
             else if (a == "--worker") worker = true;
-            else if (a == "--split" && i + 1 < args.Length) splitSpec = args[++i];
+            else if (a == "--split") splitSpec = i + 1 < args.Length && !args[i + 1].StartsWith('-') && LooksLikeSplitSpec(args[i + 1]) ? args[++i] : "*";
             else if (a.StartsWith("--split=", StringComparison.Ordinal)) splitSpec = a[8..];
+            else if (a.StartsWith("--replicas=", StringComparison.Ordinal)) replicas = Math.Clamp(int.Parse(a[11..], CultureInfo.InvariantCulture), 1, 8);
+            else if (a.StartsWith("--split-port=", StringComparison.Ordinal)) splitPort = int.Parse(a[13..], CultureInfo.InvariantCulture);
             else if (!a.StartsWith('-')) dir = a;
         }
 
@@ -239,17 +243,34 @@ public Dict ping() {
             return 1;
         }
 
+        var app = new LynApp(cfg);
+        // --split=billing=http://...: a service that runs elsewhere. --split=billing, or --split alone (every
+        // [Service] the app has): started here as child `lyncs serve --service` processes, stopped with this one
+        var children = new List<System.Diagnostics.Process>();
         if (!string.IsNullOrWhiteSpace(splitSpec))
         {
-            foreach (string entry in splitSpec.Split(','))
+            var start = new List<string>();
+            foreach (string entry in splitSpec.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
             {
                 int eq = entry.IndexOf('=');
                 if (eq > 0) LynService.RegisterService(entry[..eq].Trim(), entry[(eq + 1)..].Trim());
+                else if (entry == "*") start.AddRange(app.Project.ServerRegistry.All().Where(r => r.Service is not null).Select(r => r.Service!.Name));
+                else start.Add(entry);
             }
+            if (start.Count > 0)
+            {
+                try { children = StartServices(cfg.Root, start.Distinct(StringComparer.OrdinalIgnoreCase).ToList(), replicas, splitPort, forceProd, stdout); }
+                catch (Exception ex)
+                {
+                    stderr.WriteLine("Could not start the split services: " + ex.Message);
+                    return 1;
+                }
+            }
+            else if (splitSpec == "*") stdout.WriteLine("  --split: the app has no [Service(\"...\")] functions; running as one process.");
             stdout.WriteLine("  Split services: " + LynJson.Stringify(LynService.Services()));
         }
+        using var stopChildren = new DisposeAction(() => { foreach (var c in children) Lyn.Util.ChildProcess.Kill(c); });
 
-        var app = new LynApp(cfg);
         bool startupRan;
         try
         {
@@ -305,6 +326,110 @@ public Dict ping() {
         workerThread?.Join(TimeSpan.FromSeconds(30));
         server.Stop();
         return 0;
+    }
+
+    private static bool LooksLikeSplitSpec(string a) => a.Contains('=') || !Directory.Exists(a);
+
+    private sealed class DisposeAction(Action action) : IDisposable
+    {
+        public void Dispose() => action();
+    }
+
+    /// <summary>
+    /// The command that runs this CLI again: the lyncs executable, or `dotnet lyncs.dll`. LYN_CLI (a path to
+    /// lyncs or lyncs.dll) overrides it.
+    /// </summary>
+    internal static System.Diagnostics.ProcessStartInfo SelfCommand()
+    {
+        string? over = Environment.GetEnvironmentVariable("LYN_CLI");
+        string? entry = over ?? System.Reflection.Assembly.GetEntryAssembly()?.Location;
+        string? host = Environment.ProcessPath;
+        if (!string.IsNullOrEmpty(entry) && entry.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
+        {
+            var dotnet = new System.Diagnostics.ProcessStartInfo(host is not null && Path.GetFileNameWithoutExtension(host).Equals("dotnet", StringComparison.OrdinalIgnoreCase) ? host : "dotnet");
+            dotnet.ArgumentList.Add(entry);
+            return dotnet;
+        }
+        return new System.Diagnostics.ProcessStartInfo(over ?? host ?? "lyncs");
+    }
+
+    /// <summary>
+    /// Starts `lyncs serve --service` for each service (replicas each), on ports from <paramref name="basePort"/> up
+    /// or free ones, signs with LYN_SERVICE_SECRET (made up when unset) and registers them with LynService once they
+    /// answer. The processes are returned for the caller to stop.
+    /// </summary>
+    internal static List<System.Diagnostics.Process> StartServices(string dir, IReadOnlyList<string> services, int replicas, int? basePort, bool prod, TextWriter stdout)
+    {
+        string secret = LynService.ServiceSecret() ?? Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(24)).ToLowerInvariant();
+        Environment.SetEnvironmentVariable("LYN_SERVICE_SECRET", secret);
+        var started = new List<System.Diagnostics.Process>();
+        int next = basePort ?? 0;
+        try
+        {
+            foreach (string name in services)
+            {
+                var urls = new List<string>();
+                for (int r = 0; r < Math.Max(1, replicas); r++)
+                {
+                    int port = basePort is null ? FreePort() : next++;
+                    var psi = SelfCommand();
+                    foreach (string a in new[] { "serve", dir, "--service", "--host", "127.0.0.1", "--port", port.ToString(CultureInfo.InvariantCulture) })
+                        psi.ArgumentList.Add(a);
+                    if (prod) psi.ArgumentList.Add("--prod");
+                    psi.Environment["LYN_SERVICE"] = name;
+                    psi.Environment["LYN_SERVICE_SECRET"] = secret;
+                    psi.UseShellExecute = false;
+                    psi.RedirectStandardOutput = true;
+                    psi.RedirectStandardError = true;
+                    var proc = Lyn.Util.ChildProcess.Start(psi);
+                    started.Add(proc);
+                    string prefix = $"[{name}] ";
+                    proc.OutputDataReceived += (_, e) => { if (e.Data is not null) Console.Out.WriteLine(prefix + e.Data); };
+                    proc.ErrorDataReceived += (_, e) => { if (e.Data is not null) Console.Error.WriteLine(prefix + e.Data); };
+                    proc.BeginOutputReadLine();
+                    proc.BeginErrorReadLine();
+                    string url = $"http://127.0.0.1:{port}";
+                    WaitUntilUp(url, proc, TimeSpan.FromSeconds(120));
+                    urls.Add(url);
+                }
+                LynService.RegisterService(name, string.Join(",", urls), secret);
+                stdout.WriteLine($"  Service {name,-10} -> {string.Join(", ", urls)}");
+            }
+        }
+        catch
+        {
+            foreach (var p in started) Lyn.Util.ChildProcess.Kill(p);
+            throw;
+        }
+        return started;
+    }
+
+    private static int FreePort()
+    {
+        var l = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        l.Start();
+        int port = ((System.Net.IPEndPoint)l.LocalEndpoint).Port;
+        l.Stop();
+        return port;
+    }
+
+    private static void WaitUntilUp(string baseUrl, System.Diagnostics.Process proc, TimeSpan limit)
+    {
+        using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(2) };
+        var until = DateTime.UtcNow + limit;
+        while (DateTime.UtcNow < until)
+        {
+            if (proc.HasExited) throw new InvalidOperationException($"the service process at {baseUrl} exited ({proc.ExitCode})");
+            try
+            {
+                using var res = http.GetAsync(baseUrl + "/_lyn/health").GetAwaiter().GetResult();
+                if ((int)res.StatusCode < 500) return;
+            }
+            catch (HttpRequestException) { }
+            catch (TaskCanceledException) { }
+            Thread.Sleep(250);
+        }
+        throw new TimeoutException($"the service at {baseUrl} did not answer within {limit.TotalSeconds:0}s");
     }
 
     private static int CmdCheck(string[] args, TextWriter stdout, TextWriter stderr)
@@ -678,7 +803,8 @@ Usage: lyncs <command> [options]
 Commands:
   new <dir> [--minimal|--api|--saas]    Scaffold a new Lyn C# project
   serve [dir] [--port 8085] [--prod]    Start standalone HTTP server + HMR + Studio + Admin
-              [--service] [--split=...] [--worker]
+              [--service] [--worker]
+              [--split | --split=billing,reports | --split=billing=http://host:port] [--replicas=N]
   check [dir] [--format text|json|github] Compile & type-check all .lyncs files via Roslyn
   list [dir] [--json]                   List discovered pages, [Route] endpoints, and RPCs
   compile <file.lyncs> [--js]           Inspect generated C# class or tree-shaken ES2020 JS

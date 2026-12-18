@@ -74,6 +74,20 @@ Expected JSON output:
 
 ## 3. Running Isolated Service Workers & Round-Robin Failover
 
+### On One Machine: `--split`
+
+```bash
+./bin/lyncs serve my-app --split                  # every [Service] of the app gets its own process
+./bin/lyncs serve my-app --split=billing --replicas=2
+./bin/lyncs serve my-app --split=billing=http://10.0.0.7:8091   # one that runs elsewhere
+```
+
+```text
+  Service billing    -> http://127.0.0.1:53817, http://127.0.0.1:53818
+```
+
+Each child is `lyncs serve --service` with `LYN_SERVICE` set; the gateway signs with `LYN_SERVICE_SECRET` (a random one when unset) and stops the children when it stops. `--split-port=9100` picks the ports from 9100 up instead of free ones.
+
 ### Step A: Start One or More Isolated Service Workers
 
 Set `LYN_SERVICE` (identifying which service this node executes locally) and `LYN_SERVICE_SECRET` (the shared 32+ byte HMAC key), and start the worker with `--service` (or `"service_only": true` in `lyn.json`):
