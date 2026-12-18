@@ -320,7 +320,7 @@ Pages (4):
   /notes                   -> <NotesPage />  (ui/pages/notes.lyncs)
   /users/:id               -> <UserProfile />  (ui/pages/users/[id].lyncs)
 Endpoints (0):
-Server RPCs (2):
+Server RPCs, called from the browser (2):
   greet(string name)
   addNote(string text)
 ```

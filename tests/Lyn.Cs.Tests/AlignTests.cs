@@ -1,0 +1,166 @@
+using System.Globalization;
+using System.Text;
+using Lyn;
+using Lyn.Http;
+using Lyn.Json;
+using Lyn.Service;
+using Lyn.Testing;
+using static Lyn.Cs.Tests.TestRunner;
+
+namespace Lyn.Cs.Tests;
+
+/// <summary>
+/// Regression tests for the feature alignment across the Lyn ports (align-features). Each test fails on the code
+/// before its fix.
+/// </summary>
+public static class AlignTests
+{
+    private static Dictionary<string, string> H(params string[] kv)
+    {
+        var m = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i + 1 < kv.Length; i += 2) m[kv[i]] = kv[i + 1];
+        return m;
+    }
+
+    internal static string Project(params string[] files)
+    {
+        string dir = MakeTempDir("lyncs_align_");
+        Directory.CreateDirectory(Path.Combine(dir, "ui", "pages"));
+        for (int i = 0; i + 1 < files.Length; i += 2)
+        {
+            string path = Path.Combine(dir, files[i]);
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            File.WriteAllText(path, files[i + 1]);
+        }
+        return dir;
+    }
+
+    private static LynResponse Rpc(LynApp app, string fn, Dictionary<string, string>? extra = null)
+    {
+        string body = "{\"fn\":\"" + fn + "\",\"args\":[]}";
+        var h = H("Content-Type", "application/json", "X-Lyn-Rpc", "1", "Host", "localhost");
+        if (extra is not null) foreach (var kv in extra) h[kv.Key] = kv.Value;
+        return app.Handle(new LynRequest("POST", "/_lyn/rpc", "", h, Encoding.UTF8.GetBytes(body), "127.0.0.1"));
+    }
+
+    private static Dictionary<string, string> Signed(string fn, string secret)
+    {
+        string body = "{\"fn\":\"" + fn + "\",\"args\":[]}";
+        string ts = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture);
+        return H("X-Lyn-Service-Ts", ts, LynService.HeaderV3, LynService.SignV3(ts, "POST", "/_lyn/rpc", body, secret));
+    }
+
+    public static void Run()
+    {
+        Suite("Alignment: only what browser code calls is an RPC (F04)", RpcExposure);
+    }
+
+    private static void RpcExposure()
+    {
+        const string Api = """
+            public string saveNote() => "saved";
+            public string latest() => "rows";
+            public string startReport() => "started";
+
+            [Service("billing")]
+            public string charge() => "charged";
+
+            [Service("billing")]
+            public string refund() => "refunded";
+
+            [Admin(Title = "Wipe")]
+            public string wipe() => "wiped";
+
+            [Route("/api/ping", "GET")]
+            public string ping() => "pong";
+
+            private string helper() => "inner";
+            """;
+        const string Page = """
+            public LynNode Home() {
+                string msg = state("");
+                string rows = live(latest());
+                return <p><button onClick={() => { msg = saveNote(); }}>Save</button> <button onClick={() => { msg = refund(); }}>Refund</button> {msg} {rows}</p>;
+            }
+            """;
+
+        Test("F04 a visitor reaches only the functions browser code calls; [Service] ones not called from the browser need a signed mesh call", () =>
+        {
+            var app = LynApp.FromDir(Project("ui/pages/index.lyncs", Api + "\n" + Page));
+            AssertEqual(200, Rpc(app, "saveNote").Status, "called from a handler");
+            AssertEqual(200, Rpc(app, "latest").Status, "called again by live()");
+            AssertEqual(200, Rpc(app, "refund").Status, "a [Service] function a handler calls (runs here: no split)");
+            string unknown = Rpc(app, "noSuchFunction").Body();
+            foreach (var (fn, what) in new[]
+            {
+                ("startReport", "a public function no browser code calls"),
+                ("charge", "a [Service] function no browser code calls"),
+                ("wipe", "an [Admin] function"),
+                ("ping", "a [Route] function"),
+                ("helper", "a private function"),
+                ("Home", "a component"),
+            })
+            {
+                var res = Rpc(app, fn);
+                AssertEqual(404, res.Status, $"{fn}: {what}: {res.Body()}");
+                AssertEqual(unknown, res.Body().Replace(fn, "noSuchFunction"), $"{fn} answers as if it didn't exist");
+                // In a batch too
+                var batch = app.Handle(new LynRequest("POST", "/_lyn/rpc", "", H("Content-Type", "application/json", "X-Lyn-Rpc", "1", "Host", "localhost"),
+                    Encoding.UTF8.GetBytes("{\"batch\":[{\"fn\":\"" + fn + "\",\"args\":[]}]}"), "127.0.0.1"));
+                AssertContains(batch.Body(), "Unknown server function", fn + " in a batch");
+                AssertNotContains(batch.Body(), "\"ok\":true,\"result\"", fn + " in a batch");
+            }
+            AssertEqual(200, app.Handle(new LynRequest("GET", "/api/ping")).Status, "a [Route] function through its route");
+        });
+        LynReset.All();
+
+        Test("F04 the service mesh, with its secret, reaches [Service] functions; a bad signature or another function doesn't", () =>
+        {
+            const string secret = "mesh-secret-0123456789-abcdefghij";
+            Environment.SetEnvironmentVariable("LYN_SERVICE_SECRET", secret);
+            try
+            {
+                var app = LynApp.FromDir(Project("ui/pages/index.lyncs", Api + "\n" + Page));
+                var ok = Rpc(app, "charge", Signed("charge", secret));
+                AssertEqual(200, ok.Status, ok.Body());
+                AssertContains(ok.Body(), "charged");
+                AssertEqual(401, Rpc(app, "charge", Signed("charge", "wrong-secret-0123456789-abcdefgh")).Status, "a wrong secret");
+                AssertEqual(404, Rpc(app, "startReport", Signed("startReport", secret)).Status, "not a [Service] function");
+                AssertEqual(404, Rpc(app, "wipe", Signed("wipe", secret)).Status, "an [Admin] function");
+                AssertEqual(404, Rpc(app, "charge").Status, "unsigned");
+            }
+            finally
+            {
+                Environment.SetEnvironmentVariable("LYN_SERVICE_SECRET", null);
+                LynService.Reset();
+            }
+        });
+        LynReset.All();
+
+        Test("F04 browser code can't call an [Admin] function: a compile error that names the caller's line", () =>
+        {
+            string dir = Project("ui/pages/index.lyncs", "public LynNode Home() {\n    string m = state(\"\");\n    return <button onClick={() => { m = wipe(); }}>x</button>;\n}\n",
+                "ui/api/api.lyncs", "[Admin(Title = \"Wipe\")]\npublic string wipe() => \"wiped\";\n");
+            var e = AssertThrows<LynErrors.CompileError>(() => LynApp.FromDir(dir));
+            AssertContains(e.Message, "wipe() has [Admin]");
+            AssertTrue(e.File.EndsWith("index.lyncs", StringComparison.Ordinal) && e.Line == 3, $"{e.File}:{e.Line}");
+        });
+        LynReset.All();
+
+        Test("F04 lyncs list shows only browser-called functions as RPCs", () =>
+        {
+            string dir = Project("ui/pages/index.lyncs", Api + "\n" + Page);
+            var outW = new StringWriter();
+            AssertEqual(0, Lyn.Cli.LynCli.Run(new[] { "list", dir }, outW, new StringWriter()));
+            string text = outW.ToString();
+            string rpcs = text[text.IndexOf("Server RPCs", StringComparison.Ordinal)..];
+            int mesh = rpcs.IndexOf("Service functions", StringComparison.Ordinal);
+            string browser = mesh < 0 ? rpcs : rpcs[..mesh];
+            AssertContains(browser, "saveNote(");
+            AssertNotContains(browser, "startReport(");
+            AssertNotContains(browser, "charge(");
+            AssertTrue(mesh > 0 && rpcs[mesh..].Contains("[billing] charge("), text);
+        });
+        LynReset.All();
+    }
+}

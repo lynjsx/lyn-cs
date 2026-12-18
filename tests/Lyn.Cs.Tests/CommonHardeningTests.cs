@@ -322,6 +322,8 @@ public int add(int a, int b) => a + b;
 [RateLimit(Max = 1, Per = 60)]
 public string once() => "ok";
 
+public LynNode Callers() => <button onClick={() => { add(1, 2); once(); }}>call</button>;
+
 public LynNode Home() => <main>home</main>;
 """);
             File.WriteAllText(Path.Combine(dir, "ui", "pages", "limited.lyncs"), """

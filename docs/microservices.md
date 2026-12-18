@@ -38,6 +38,13 @@ public Dict buildQuarterlyReport(int year, int quarter) {
 }
 ```
 
+```text
+browser handler calls chargeInvoice(...)  -> POST /_lyn/rpc on the app node, forwarded signed to billing
+nothing in the browser calls it            -> 404 for visitors; LynService.Call("billing", "chargeInvoice", ...) still works
+```
+
+A `[Service]` function is an RPC for visitors only if browser code calls it; the mesh, with a valid `X-Lyn-Service-Sig-V3`, reaches every `[Service]` function.
+
 ---
 
 ## 2. Inspecting Your Split Topology (`lyncs split:plan`)

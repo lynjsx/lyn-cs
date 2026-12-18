@@ -93,7 +93,7 @@ public Dict adminListUsers(string role = "") {
     return dict("items", q.OrderBy("id", "DESC").Get());
 }
 
-/// <summary>Admin-only function — no [Route] and no UI caller, so NEVER exposed on public /_lyn/rpc!</summary>
+/// <summary>Admin-only function: [Admin] without [Route] is never on /_lyn/rpc (a UI caller is a compile error).</summary>
 [Admin(Group = "Users", Type = AdminType.Form, Title = "Create User", Order = 2, SubmitLabel = "Create Account")]
 [AdminField("name", Type = "text", Label = "Full Name", Required = "true", Placeholder = "Ada Lovelace")]
 [AdminField("email", Type = "email", Label = "Email", Required = "true", Placeholder = "ada@example.com")]
@@ -139,8 +139,8 @@ public Dict pruneSessions(int olderThanDays = 30) {
 | Source | Item ID Prefix | Transport | How to Declare | Publicly Exposed? |
 | --- | --- | --- | --- | --- |
 | **HTTP Endpoints** | `endpoint:METHOD:/path` | Direct HTTP or multipart | Add `[Admin]` alongside `[Route("/api/...")]` | At its `[Route]` URL |
-| **Public RPC Functions** | `rpc:fnName` | `POST /_lyn/rpc` | Add `[Admin]` to a server function called from a `.lyncs` handler | Via `/_lyn/rpc` |
-| **Admin-Only Functions** | `admin_rpc:fnName` | `POST /_lyn/admin/api/invoke` | Add `[Admin]` to a plain `.lyncs` method with no `[Route]` and no UI callers | **Admin only** (never on `/_lyn/rpc`) |
+| **Public RPC Functions** | `rpc:fnName` | `POST /_lyn/rpc` | A server function browser code calls, found by `AutoDiscover` (admin-like name) | Via `/_lyn/rpc` |
+| **Admin-Only Functions** | `admin_rpc:fnName` | `POST /_lyn/admin/api/invoke` | Add `[Admin]` to a `.lyncs` method with no `[Route]` (browser code calling it is a compile error) | **Admin only** (never on `/_lyn/rpc`) |
 | **Programmatic Callables** | `registered:id` | `POST /_lyn/admin/api/invoke` | Call `AdminRegistry.Register(...)` in startup C# | **Admin only** |
 
 ### Automatic Convention Discovery (`AutoDiscover = true`)

@@ -29,6 +29,8 @@ public sealed class ServerRegistry
         public string File { get; }
         public int Line { get; }
         public IReadOnlyList<ILynMiddleware>? Middlewares { get; }
+        /// <summary>Whether browser code calls it: only then can a visitor reach it at /_lyn/rpc.</summary>
+        public bool CalledFromBrowser { get; init; }
 
         public Entry(
             string name, object target, MethodInfo method, List<Analyzer.Param> parameters,
@@ -89,7 +91,9 @@ public sealed class ServerRegistry
 
     public object? InvokeRpc(string fnName, List<object?>? args, object? user, string remoteAddr, LynRequest? req)
     {
-        if (!_entries.TryGetValue(fnName, out var entry))
+        // A visitor reaches only what browser code calls; a signed service-mesh call reaches [Service] functions too.
+        // Anything else answers as if it didn't exist.
+        if (!_entries.TryGetValue(fnName, out var entry) || !Reachable(entry, req))
             throw new LynErrors.HttpError($"Unknown server function '{fnName}'", 404);
 
         if (_globalGuard is not null && !_globalGuard(fnName, user))
@@ -121,6 +125,10 @@ public sealed class ServerRegistry
             throw new LynErrors.HttpError(message ?? (res.Status == 401 ? "Authentication required" : "Forbidden"), res.Status < 400 ? 403 : res.Status);
         }
     }
+
+    /// <summary>Whether this request may call the function at /_lyn/rpc.</summary>
+    public static bool Reachable(Entry entry, LynRequest? req) =>
+        entry.CalledFromBrowser || (entry.Service is not null && req?.ServiceVerified == true);
 
     /// <summary>The check of Configure(guard), for callers other than the RPC endpoint (the Admin Console).</summary>
     internal static void CheckGlobalGuard(string fnName, object? user)

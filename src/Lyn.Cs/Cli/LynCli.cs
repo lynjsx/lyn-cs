@@ -328,7 +328,8 @@ public Dict ping() {
             {
                 ["pages"] = proj.PageRoutes.Select(p => new Dictionary<string, object?> { ["pattern"] = p.Pattern, ["component"] = p.Comp, ["file"] = proj.DisplayPath(p.File) }).ToList(),
                 ["endpoints"] = proj.Endpoints.Select(e => new Dictionary<string, object?> { ["methods"] = e.Methods, ["pattern"] = e.Pattern, ["fn"] = e.Name }).ToList(),
-                ["rpcs"] = proj.ServerRegistry.All().Select(r => r.Name).ToList(),
+                ["rpcs"] = proj.ServerRegistry.All().Where(r => r.CalledFromBrowser).Select(r => r.Name).ToList(),
+                ["services"] = proj.ServerRegistry.All().Where(r => !r.CalledFromBrowser && r.Service is not null).Select(r => r.Name).ToList(),
                 ["components"] = proj.Components.Keys.ToList()
             }, pretty: true));
             return 0;
@@ -337,8 +338,16 @@ public Dict ping() {
         foreach (var p in proj.PageRoutes) stdout.WriteLine($"  {p.Pattern,-24} -> <{p.Comp} />  ({proj.DisplayPath(p.File)})");
         stdout.WriteLine($"Endpoints ({proj.Endpoints.Count}):");
         foreach (var e in proj.Endpoints) stdout.WriteLine($"  {string.Join(",", e.Methods),-8} {e.Pattern,-22} -> {e.Name}()");
-        stdout.WriteLine($"Server RPCs ({proj.ServerRegistry.All().Count}):");
-        foreach (var r in proj.ServerRegistry.All()) stdout.WriteLine($"  {r.Name}({string.Join(", ", r.Params.Select(p => p.Type + " " + p.Name))})");
+        // Only what browser code calls is an RPC; a [Service] function nothing in the browser calls is for the mesh
+        var rpcs = proj.ServerRegistry.All().Where(r => r.CalledFromBrowser).ToList();
+        stdout.WriteLine($"Server RPCs, called from the browser ({rpcs.Count}):");
+        foreach (var r in rpcs) stdout.WriteLine($"  {r.Name}({string.Join(", ", r.Params.Select(p => p.Type + " " + p.Name))})");
+        var mesh = proj.ServerRegistry.All().Where(r => !r.CalledFromBrowser && r.Service is not null).ToList();
+        if (mesh.Count > 0)
+        {
+            stdout.WriteLine($"Service functions, signed mesh calls only ({mesh.Count}):");
+            foreach (var r in mesh) stdout.WriteLine($"  [{r.Service!.Name}] {r.Name}({string.Join(", ", r.Params.Select(p => p.Type + " " + p.Name))})");
+        }
         return 0;
     }
 

@@ -48,6 +48,11 @@ public string editorOnly() => "secret-editor";
 [RateLimit(Max = 2, Per = 60)]
 public string limitedFn() => "ok";
 
+// Only what browser code calls is an RPC
+public LynNode RpcCallers() {
+    return <button onClick={() => { createItem("abc"); editorOnly(); limitedFn(); }}>Call</button>;
+}
+
 public LynNode Home() {
     int count = state(5);
     string theme = context("theme", "dark");

@@ -1266,7 +1266,7 @@ public static class HardeningRound2Tests
                 var e = AssertThrows<LynErrors.HttpError>(() => req.JsonMap());
                 AssertEqual(400, e.Status);
             }
-            var app = LynApp.FromDir(NewApp("public object echo(object a) => dict(\"got\", a);\npublic LynNode Home() => <p>hi</p>;\n",
+            var app = LynApp.FromDir(NewApp("public object echo(object a) => dict(\"got\", a);\npublic LynNode Home() => <button onClick={() => { echo(1); }}>hi</button>;\n",
                 "[Route(\"/api/echo\", \"POST\")]\npublic object echoApi(object a) => dict(\"got\", a);\n"));
             LynResponse Send(string path, string body) => app.Handle(new LynRequest("POST", path, "",
                 H("Content-Type", "application/json", "X-Lyn-Rpc", "1", "Host", "localhost"), Encoding.UTF8.GetBytes(body), "127.0.0.1"));
@@ -1284,7 +1284,7 @@ public static class HardeningRound2Tests
 
         Test("H-13 [Middleware] runs on pages, layouts, endpoints, server functions and in the Admin Console", () =>
         {
-            string dir = NewApp("[Middleware(typeof(GateMw))]\npublic LynNode Home() => <p>secret page</p>;\n",
+            string dir = NewApp("public LynNode Callers() => <button onClick={() => { hidden(); broken(); }}>x</button>;\n[Middleware(typeof(GateMw))]\npublic LynNode Home() => <p>secret page</p>;\n",
                 "[Middleware(typeof(GateMw))]\npublic string hidden() => \"secret rpc\";\n"
                 + "[Middleware(typeof(GateMw))]\npublic string broken() { throw new LynErrors.HttpError(\"full\", 409); }\n"
                 + "[Route(\"/api/hidden\", \"GET\")]\n[Middleware(typeof(GateMw))]\n[Admin(Title = \"Hidden\")]\npublic Dict hiddenApi() => dict(\"v\", \"secret api\");\n");
@@ -1370,7 +1370,7 @@ public static class HardeningRound2Tests
 
         Test("H-45 the guard for all server functions also holds in the Admin Console", () =>
         {
-            var app = LynApp.FromDir(NewApp("public LynNode Home() => <button onClick={() => adminWipe()}>x</button>;\n[Admin(Title = \"Wipe\")]\npublic string adminWipe() => \"wiped\";\n"));
+            var app = LynApp.FromDir(NewApp("public LynNode Home() => <p>x</p>;\n[Admin(Title = \"Wipe\")]\npublic string adminWipe() => \"wiped\";\n"));
             app.Admin(new AdminPanel.Config { Guard = _ => true });
             ServerRegistry.Configure((name, _) => name != "adminWipe");
             var res = app.Handle(new LynRequest("POST", "/_lyn/admin/api/invoke", "", H("Content-Type", "application/json", "X-Lyn-Admin", "1", "Host", "localhost"),

@@ -194,6 +194,7 @@ public sealed class LynProject : IDisposable
             }
 
             CheckComponentReferences();
+            var browserCalls = BrowserCalls(_compiledFiles.Values);
 
             // Include optional user helper C# files under `<project>/src/**/*.cs`
             string projSrc = Path.Combine(Config.Root, "src");
@@ -285,7 +286,8 @@ public sealed class LynProject : IDisposable
                     }
                     else if (!fn.IsPrivate)
                     {
-                        if (fn.Admin is not null && !fn.CalledFromHandlers)
+                        // [Admin] functions are for the Admin Console only, never for /_lyn/rpc
+                        if (fn.Admin is not null)
                         {
                             _adminOnlyFunctions.Add(new AdminFnEntry(
                                 fn.Name, instance, m, fn.Params, fn.Auth, fn.RateLimit,
@@ -295,7 +297,8 @@ public sealed class LynProject : IDisposable
                         {
                             ServerRegistry.Register(new ServerRegistry.Entry(
                                 fn.Name, instance, m, fn.Params, fn.Auth, fn.RateLimit, fn.Service,
-                                fn.Permissions, fn.Admin, fn.DocSummary, path, fn.Line, CreateMiddlewares(type, fn.Name, fn.Line, fn.Middlewares, path)));
+                                fn.Permissions, fn.Admin, fn.DocSummary, path, fn.Line, CreateMiddlewares(type, fn.Name, fn.Line, fn.Middlewares, path))
+                            { CalledFromBrowser = browserCalls.Contains(fn.Name) });
                         }
                     }
                 }
@@ -339,6 +342,38 @@ public sealed class LynProject : IDisposable
             if ((c.RateLimit is null && c.Middlewares is null) || served.Contains(c.Name)) continue;
             throw new LynErrors.CompileError($"{(c.RateLimit is not null ? "[RateLimit]" : "[Middleware]")} does nothing on {c.Name}: it is neither a page nor a layout. Put it on the page, or on the server function it calls", c.File, c.Line, 1);
         }
+    }
+
+    /// <summary>
+    /// The server functions that browser code of these files calls: the only ones a visitor can reach at /_lyn/rpc.
+    /// Browser code may not call an [Admin] function (only the Admin Console calls those).
+    /// </summary>
+    private static HashSet<string> BrowserCalls(IEnumerable<FileCompiler.CompiledFile> files)
+    {
+        var all = files.ToList();
+        var calls = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var cf in all) calls.UnionWith(cf.BrowserCalls);
+        foreach (var cf in all)
+        {
+            foreach (var fn in cf.Analysis.Functions)
+            {
+                if (fn.Admin is null || fn.Route is not null || fn.IsPrivate || !calls.Contains(fn.Name)) continue;
+                var caller = all.First(c => c.BrowserCalls.Contains(fn.Name));
+                throw new LynErrors.CompileError(
+                    $"{fn.Name}() has [Admin]: only the Admin Console calls it, so browser code can't. Write a function for this page that does what its visitors may do",
+                    caller.File, CallLine(caller, fn.Name), 1);
+            }
+        }
+        return calls;
+    }
+
+    private static int CallLine(FileCompiler.CompiledFile cf, string fn)
+    {
+        string[] lines = (cf.Analysis.RawSource ?? "").Split('\n');
+        var re = new System.Text.RegularExpressions.Regex(@"(?<![A-Za-z0-9_.])" + System.Text.RegularExpressions.Regex.Escape(fn) + @"\s*\(");
+        for (int i = 0; i < lines.Length; i++)
+            if (re.IsMatch(lines[i]) && !lines[i].Contains("public ")) return i + 1;
+        return 1;
     }
 
     private void CheckComponentReferences()
