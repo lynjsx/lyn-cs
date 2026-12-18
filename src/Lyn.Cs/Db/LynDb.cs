@@ -41,9 +41,16 @@ public static class LynDb
         return c;
     }
 
-    public static Conn ConnectAdo(DbConnection dbConn, string name = "default")
+    /// <summary>The SQL a connection speaks: identifier quotes, auto-increment ids, upserts, LIMIT and catalog queries.</summary>
+    public enum SqlDialect { Sqlite, Postgres, MySql, SqlServer }
+
+    /// <summary>
+    /// Any ADO.NET connection. The dialect comes from the connection's type (Npgsql, MySqlConnector / MySql.Data,
+    /// SqlClient, Microsoft.Data.Sqlite) unless <paramref name="dialect"/> names it.
+    /// </summary>
+    public static Conn ConnectAdo(DbConnection dbConn, string name = "default", SqlDialect? dialect = null)
     {
-        var c = new Conn(":ado:", false, dbConn);
+        var c = new Conn(":ado:", false, dbConn, dialect);
         Connections[name] = c;
         DatabaseChanged();
         return c;
@@ -79,6 +86,9 @@ public static class LynDb
 
     public static Query Table(string tableName, string connName = "default") =>
         Connection(connName).Table(tableName);
+
+    /// <summary>Runs <paramref name="action"/> after the open transaction commits (never if it rolls back), or now.</summary>
+    public static void AfterCommit(Action action, string connName = "default") => Connection(connName).AfterCommit(action);
 
     public static T Transaction<T>(Func<Conn, T> work, bool immediate = false, string connName = "default") =>
         Connection(connName).Transaction(work, immediate);
@@ -126,6 +136,7 @@ public static class LynDb
             public DbTransaction? AdoTx;
             public SqliteSession? Cli;
             public readonly List<(string Channel, object? Payload)> Pending = new();
+            public readonly List<Action> AfterCommit = new();
         }
 
         public bool IsAdo => _ado is not null;
@@ -135,16 +146,38 @@ public static class LynDb
         /// Transaction() (nested ones and savepoints included) or by a raw BEGIN passed to Execute().</summary>
         public bool InTransaction => _tx.Value is { Depth: > 0 };
 
-        public Conn(string path, bool wal, DbConnection? ado)
+        public SqlDialect Dialect { get; }
+
+        public Conn(string path, bool wal, DbConnection? ado) : this(path, wal, ado, null) { }
+
+        public Conn(string path, bool wal, DbConnection? ado, SqlDialect? dialect)
         {
             _path = path;
             _wal = wal;
             _ado = ado;
+            Dialect = dialect ?? DetectDialect(ado);
             if (ado is null && path != ":memory:")
             {
                 string? parent = System.IO.Path.GetDirectoryName(System.IO.Path.GetFullPath(path));
                 if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
             }
+        }
+
+        private static SqlDialect DetectDialect(DbConnection? ado)
+        {
+            if (ado is null) return SqlDialect.Sqlite;
+            string t = (ado.GetType().FullName ?? "").ToLowerInvariant();
+            if (t.Contains("npgsql") || t.Contains("postgres")) return SqlDialect.Postgres;
+            if (t.Contains("mysql") || t.Contains("mariadb")) return SqlDialect.MySql;
+            if (t.Contains("sqlclient") || t.Contains("sqlserver")) return SqlDialect.SqlServer;
+            return SqlDialect.Sqlite;
+        }
+
+        /// <summary>A checked identifier, quoted for this connection's dialect ("name", or `name` on MySQL).</summary>
+        public string Ident(string? name)
+        {
+            string q = QuoteIdent(name);
+            return Dialect == SqlDialect.MySql ? "`" + q[1..^1] + "`" : q;
         }
 
         private static bool SqliteSafeSupported()
@@ -407,9 +440,23 @@ public static class LynDb
                 // Both statements under one gate: another insert in between would give this caller its id
                 return WithAdo(() =>
                 {
-                    using (var cmd = CreateAdoCommand(sql, parameters)) cmd.ExecuteNonQuery();
-                    var row = AdoRows("SELECT last_insert_rowid() AS id;", null).FirstOrDefault();
-                    return row is not null && row.TryGetValue("id", out var v) && v is not null ? Convert.ToInt64(v) : 0;
+                    string insert = sql.TrimEnd().TrimEnd(';');
+                    Dictionary<string, object?>? row;
+                    switch (Dialect)
+                    {
+                        case SqlDialect.Postgres: // the table's "id", as Laravel's insertGetId
+                            row = AdoRows(insert + " RETURNING \"id\";", parameters).FirstOrDefault();
+                            break;
+                        case SqlDialect.SqlServer: // SCOPE_IDENTITY() is only known in the batch of the INSERT
+                            row = AdoRows(insert + "; SELECT CAST(SCOPE_IDENTITY() AS BIGINT) AS id;", parameters).FirstOrDefault();
+                            break;
+                        default:
+                            using (var cmd = CreateAdoCommand(sql, parameters)) cmd.ExecuteNonQuery();
+                            row = AdoRows(Dialect == SqlDialect.MySql ? "SELECT LAST_INSERT_ID() AS id;" : "SELECT last_insert_rowid() AS id;", null).FirstOrDefault();
+                            break;
+                    }
+                    object? v = row?.Values.FirstOrDefault();
+                    return v is null or DBNull ? 0 : Convert.ToInt64(v, CultureInfo.InvariantCulture);
                 });
             }
             EnsureWal();
@@ -450,17 +497,24 @@ public static class LynDb
 
             string sp = "lyn_sp_" + (++st.Depth);
             int mark = st.Pending.Count;
+            int actionMark = st.AfterCommit.Count;
             try
             {
-                RunInTx($"SAVEPOINT {sp};");
+                RunInTx(Dialect == SqlDialect.SqlServer ? $"SAVE TRANSACTION {sp};" : $"SAVEPOINT {sp};");
                 T r = work(this);
-                RunInTx($"RELEASE SAVEPOINT {sp};");
+                if (Dialect != SqlDialect.SqlServer) RunInTx($"RELEASE SAVEPOINT {sp};");
                 return r;
             }
             catch
             {
-                try { RunInTx($"ROLLBACK TO SAVEPOINT {sp};"); RunInTx($"RELEASE SAVEPOINT {sp};"); } catch { /* the outer rollback undoes it */ }
+                try
+                {
+                    if (Dialect == SqlDialect.SqlServer) RunInTx($"ROLLBACK TRANSACTION {sp};");
+                    else { RunInTx($"ROLLBACK TO SAVEPOINT {sp};"); RunInTx($"RELEASE SAVEPOINT {sp};"); }
+                }
+                catch { /* the outer rollback undoes it */ }
                 if (st.Pending.Count > mark) st.Pending.RemoveRange(mark, st.Pending.Count - mark);
+                if (st.AfterCommit.Count > actionMark) st.AfterCommit.RemoveRange(actionMark, st.AfterCommit.Count - actionMark);
                 throw;
             }
             finally
@@ -530,8 +584,10 @@ public static class LynDb
                 throw;
             }
             var pending = st.Pending.ToList();
+            var after = st.AfterCommit.ToList();
             EndOuter(st);
             foreach (var (ch, payload) in pending) LiveHub.Global.Notify(ch, payload);
+            foreach (var action in after) action();
         }
 
         private void RollbackOuter(TxState st)
@@ -556,6 +612,7 @@ public static class LynDb
         private void EndOuter(TxState st)
         {
             st.Pending.Clear();
+            st.AfterCommit.Clear();
             st.Depth = 0;
             try { st.AdoTx?.Dispose(); } catch { /* ignore */ }
             st.AdoTx = null;
@@ -593,6 +650,18 @@ public static class LynDb
         /// Sends a live notification, or holds it until the outermost COMMIT when a transaction is open in this
         /// flow (dropped on ROLLBACK), so no client hears about a write that never happened.
         /// </summary>
+        /// <summary>
+        /// Runs <paramref name="action"/> after the outermost COMMIT of the transaction open in this flow (dropped on
+        /// ROLLBACK, or when the savepoint it was registered in rolls back), or at once when none is open. Use it
+        /// for mail, queued jobs and cache keys that must only follow a write that happened.
+        /// </summary>
+        public void AfterCommit(Action action)
+        {
+            var st = _tx.Value;
+            if (st is { Depth: > 0 }) st.AfterCommit.Add(action);
+            else action();
+        }
+
         public void Notify(string channel, object? payload)
         {
             var st = _tx.Value;
@@ -679,15 +748,20 @@ public static class LynDb
         public bool HasTable(string tableName)
         {
             if (string.IsNullOrEmpty(tableName) || !IdentRe.IsMatch(tableName)) return false;
+            if (Dialect != SqlDialect.Sqlite)
+            {
+                try { return QueryOne(CatalogSql("tables") + " AND table_name = ?;", new object?[] { tableName }) is not null; }
+                catch { return false; }
+            }
             try
             {
                 var row = QueryOne("SELECT name FROM sqlite_master WHERE type='table' AND name = ?;", new object?[] { tableName });
                 if (row is not null) return true;
             }
-            catch { /* non-SQLite ADO fallback */ }
+            catch { /* fallback below */ }
             try
             {
-                QueryRows($"SELECT 1 FROM {QuoteIdent(tableName)} WHERE 1=0;");
+                QueryRows($"SELECT 1 FROM {Ident(tableName)} WHERE 1=0;");
                 return true;
             }
             catch { return false; }
@@ -698,17 +772,35 @@ public static class LynDb
             if (!HasTable(tableName)) return new List<string>();
             try
             {
-                var rows = QueryRows($"PRAGMA table_info({QuoteIdent(tableName)});");
+                var rows = Dialect == SqlDialect.Sqlite
+                    ? QueryRows($"PRAGMA table_info({QuoteIdent(tableName)});")
+                    : QueryRows(CatalogSql("columns") + " AND table_name = ? ORDER BY ordinal_position;", new object?[] { tableName });
                 return rows.Select(r => r.TryGetValue("name", out var n) ? n?.ToString() ?? "" : "").Where(n => n.Length > 0).ToList();
             }
             catch { return new List<string>(); }
+        }
+
+        // information_schema, in the schema (Postgres) or database (MySQL) the connection uses
+        private string CatalogSql(string what)
+        {
+            string scope = Dialect switch
+            {
+                SqlDialect.Postgres => "table_schema = current_schema()",
+                SqlDialect.MySql => "table_schema = DATABASE()",
+                _ => "table_schema = SCHEMA_NAME()",
+            };
+            return what == "columns"
+                ? $"SELECT column_name AS name FROM information_schema.columns WHERE {scope}"
+                : $"SELECT table_name AS name FROM information_schema.tables WHERE table_type = 'BASE TABLE' AND {scope}";
         }
 
         public List<string> Tables()
         {
             try
             {
-                var rows = QueryRows("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name;");
+                var rows = Dialect == SqlDialect.Sqlite
+                    ? QueryRows("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name;")
+                    : QueryRows(CatalogSql("tables") + " ORDER BY table_name;");
                 return rows.Select(r => r.TryGetValue("name", out var n) ? n?.ToString() ?? "" : "").Where(n => n.Length > 0).ToList();
             }
             catch { return new List<string>(); }
@@ -729,24 +821,67 @@ public static class LynDb
         private bool _forUpdate;
         private object? _trackedId;
 
+        private readonly List<string> _groups = new();
+        private readonly List<string> _havings = new();
+        private readonly List<object?> _havingBinds = new();
+
+        private static readonly Regex AggregateRe = new(@"\A\s*(COUNT|SUM|AVG|MIN|MAX)\s*\(\s*(\*|[A-Za-z_][A-Za-z0-9_]*)\s*\)\s*\z", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        private static readonly Regex AliasRe = new(@"\A(.+?)\s+AS\s+([A-Za-z_][A-Za-z0-9_]*)\s*\z", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
         public Query(Conn conn, string table)
         {
             _conn = conn;
             _table = table;
-            QuoteIdent(table);
+            _conn.Ident(table);
         }
 
+        /// <summary>
+        /// Columns to read: "title", "*", "title AS t", or an aggregate such as "COUNT(*) AS n" or "SUM(total) AS sum"
+        /// (COUNT, SUM, AVG, MIN, MAX of one column or *). Anything else is refused.
+        /// </summary>
         public Query Select(params string[] cols)
         {
             foreach (string c in cols)
-                _selects.Add(c == "*" ? "*" : QuoteIdent(c));
+            {
+                if (c == "*") { _selects.Add("*"); continue; }
+                var alias = AliasRe.Match(c);
+                string expr = alias.Success ? alias.Groups[1].Value.Trim() : c;
+                string sql = AggregateRe.IsMatch(expr) ? Aggregate(expr) : _conn.Ident(expr);
+                _selects.Add(alias.Success ? $"{sql} AS {_conn.Ident(alias.Groups[2].Value)}" : sql);
+            }
+            return this;
+        }
+
+        private string Aggregate(string expr)
+        {
+            var m = AggregateRe.Match(expr);
+            if (!m.Success) throw new ArgumentException("Expected COUNT/SUM/AVG/MIN/MAX of a column or *: " + expr);
+            string arg = m.Groups[2].Value == "*" ? "*" : _conn.Ident(m.Groups[2].Value);
+            return $"{m.Groups[1].Value.ToUpperInvariant()}({arg})";
+        }
+
+        public Query GroupBy(params string[] cols)
+        {
+            foreach (string c in cols) _groups.Add(_conn.Ident(c));
+            return this;
+        }
+
+        /// <summary>A condition on a group: an aggregate ("COUNT(*)", "SUM(total)") or a selected alias, compared to a value.</summary>
+        public Query Having(string aggregateOrAlias, string op, object? val)
+        {
+            string cleanOp = op.Trim().ToUpperInvariant();
+            if (!AllowedOps.Contains(cleanOp) || cleanOp is "IN" or "NOT IN")
+                throw new ArgumentException($"Unsupported SQL operator: {op}");
+            string lhs = AggregateRe.IsMatch(aggregateOrAlias) ? Aggregate(aggregateOrAlias) : _conn.Ident(aggregateOrAlias);
+            _havings.Add($"{lhs} {cleanOp} ?");
+            _havingBinds.Add(val);
             return this;
         }
 
         public Query Join(string otherTable, string leftCol, string rightCol, string kind = "INNER")
         {
             string k = kind.ToUpperInvariant() is "INNER" or "LEFT" or "RIGHT" ? kind.ToUpperInvariant() : "INNER";
-            _joins.Add($"{k} JOIN {QuoteIdent(otherTable)} ON {QuoteIdent(_table)}.{QuoteIdent(leftCol)} = {QuoteIdent(otherTable)}.{QuoteIdent(rightCol)}");
+            _joins.Add($"{k} JOIN {_conn.Ident(otherTable)} ON {_conn.Ident(_table)}.{_conn.Ident(leftCol)} = {_conn.Ident(otherTable)}.{_conn.Ident(rightCol)}");
             return this;
         }
 
@@ -762,13 +897,13 @@ public static class LynDb
 
         public Query WhereNull(string col)
         {
-            _wheres.Add(("AND", $"{QuoteIdent(col)} IS NULL"));
+            _wheres.Add(("AND", $"{_conn.Ident(col)} IS NULL"));
             return this;
         }
 
         public Query WhereNotNull(string col)
         {
-            _wheres.Add(("AND", $"{QuoteIdent(col)} IS NOT NULL"));
+            _wheres.Add(("AND", $"{_conn.Ident(col)} IS NOT NULL"));
             return this;
         }
 
@@ -777,7 +912,7 @@ public static class LynDb
             string cleanOp = op.Trim().ToUpperInvariant();
             if (!AllowedOps.Contains(cleanOp))
                 throw new ArgumentException($"Unsupported SQL operator: {op}");
-            string qCol = QuoteIdent(col);
+            string qCol = _conn.Ident(col);
 
             if (cleanOp is "IN" or "NOT IN")
             {
@@ -804,7 +939,7 @@ public static class LynDb
         public Query OrderBy(string col, string dir = "ASC")
         {
             string d = dir.Trim().Equals("DESC", StringComparison.OrdinalIgnoreCase) ? "DESC" : "ASC";
-            _orders.Add($"{QuoteIdent(col)} {d}");
+            _orders.Add($"{_conn.Ident(col)} {d}");
             return this;
         }
 
@@ -830,15 +965,29 @@ public static class LynDb
             if (_trackedId is not null) LiveHub.TrackRow(_table, _trackedId);
 
             string cols = _selects.Count == 0 ? "*" : string.Join(", ", _selects);
-            var sb = new StringBuilder($"SELECT {cols} FROM {QuoteIdent(_table)}");
+            var sb = new StringBuilder($"SELECT {cols} FROM {_conn.Ident(_table)}");
             foreach (var j in _joins) sb.Append(' ').Append(j);
             sb.Append(BuildWhereSql());
-            if (_orders.Count > 0) sb.Append(" ORDER BY ").Append(string.Join(", ", _orders));
-            if (_limit.HasValue) sb.Append(" LIMIT ").Append(_limit.Value);
-            if (_offset.HasValue) sb.Append(" OFFSET ").Append(_offset.Value);
-            if (_forUpdate && _conn.IsAdo) sb.Append(" FOR UPDATE");
+            if (_groups.Count > 0) sb.Append(" GROUP BY ").Append(string.Join(", ", _groups));
+            if (_havings.Count > 0) sb.Append(" HAVING ").Append(string.Join(" AND ", _havings));
+            if (_conn.Dialect == SqlDialect.SqlServer)
+            {
+                if (_orders.Count > 0 || _limit.HasValue || _offset.HasValue)
+                    sb.Append(" ORDER BY ").Append(_orders.Count > 0 ? string.Join(", ", _orders) : "(SELECT NULL)");
+                if (_limit.HasValue || _offset.HasValue) sb.Append(" OFFSET ").Append(_offset ?? 0).Append(" ROWS");
+                if (_limit.HasValue) sb.Append(" FETCH NEXT ").Append(_limit.Value).Append(" ROWS ONLY");
+            }
+            else
+            {
+                if (_orders.Count > 0) sb.Append(" ORDER BY ").Append(string.Join(", ", _orders));
+                if (_limit.HasValue) sb.Append(" LIMIT ").Append(_limit.Value);
+                // MySQL takes OFFSET only after a LIMIT
+                else if (_offset.HasValue && _conn.Dialect == SqlDialect.MySql) sb.Append(" LIMIT 18446744073709551615");
+                if (_offset.HasValue) sb.Append(" OFFSET ").Append(_offset.Value);
+            }
+            if (_forUpdate && _conn.Dialect is SqlDialect.Postgres or SqlDialect.MySql) sb.Append(" FOR UPDATE");
             sb.Append(';');
-            return _conn.QueryRows(sb.ToString(), _binds);
+            return _conn.QueryRows(sb.ToString(), _binds.Concat(_havingBinds).ToList());
         }
 
         public Dictionary<string, object?>? First()
@@ -853,12 +1002,70 @@ public static class LynDb
         public long Count()
         {
             LiveHub.TrackTable(_table);
-            string sql = $"SELECT COUNT(*) AS cnt FROM {QuoteIdent(_table)}{BuildWhereSql()};";
+            string sql = $"SELECT COUNT(*) AS cnt FROM {_conn.Ident(_table)}{BuildWhereSql()};";
             var row = _conn.QueryOne(sql, _binds);
             return row is not null && row.TryGetValue("cnt", out var c) && c is not null ? Convert.ToInt64(c) : 0;
         }
 
         public bool Exists() => Count() > 0;
+
+        /// <summary>One column's values, in row order.</summary>
+        public List<object?> Pluck(string col)
+        {
+            _selects.Clear();
+            _selects.Add(_conn.Ident(col));
+            return Get().Select(r => r.Values.FirstOrDefault()).ToList();
+        }
+
+        public object? Sum(string col) => Scalar("SUM", col);
+        public object? Avg(string col) => Scalar("AVG", col);
+        public object? Min(string col) => Scalar("MIN", col);
+        public object? Max(string col) => Scalar("MAX", col);
+
+        private object? Scalar(string fn, string col)
+        {
+            LiveHub.TrackTable(_table);
+            string sql = $"SELECT {fn}({_conn.Ident(col)}) AS agg FROM {_conn.Ident(_table)}{BuildWhereSql()};";
+            var row = _conn.QueryOne(sql, _binds);
+            return row?.GetValueOrDefault("agg");
+        }
+
+        /// <summary>
+        /// Inserts each row, or updates <paramref name="update"/> columns (default: every column not in
+        /// <paramref name="uniqueBy"/>) of the row with the same <paramref name="uniqueBy"/> values, which need a
+        /// unique index. ON CONFLICT on SQLite and PostgreSQL, ON DUPLICATE KEY UPDATE on MySQL.
+        /// </summary>
+        public int Upsert(IEnumerable<Dictionary<string, object?>> rows, string[] uniqueBy, string[]? update = null)
+        {
+            var list = rows.ToList();
+            if (list.Count == 0) return 0;
+            if (uniqueBy.Length == 0) throw new ArgumentException("Upsert needs the columns of a unique index (uniqueBy)");
+            if (_conn.Dialect == SqlDialect.SqlServer) throw new NotSupportedException("Upsert on SQL Server: use MERGE through Execute()");
+            var cols = list[0].Keys.ToList();
+            if (list.Any(r => r.Count != cols.Count || cols.Any(c => !r.ContainsKey(c))))
+                throw new ArgumentException("Every upserted row needs the same columns");
+            var updateCols = (update ?? cols.Where(c => !uniqueBy.Contains(c, StringComparer.Ordinal)).ToArray()).ToList();
+            string row = "(" + string.Join(", ", Enumerable.Repeat("?", cols.Count)) + ")";
+            var sb = new StringBuilder($"INSERT INTO {_conn.Ident(_table)} ({string.Join(", ", cols.Select(_conn.Ident))}) VALUES ");
+            sb.Append(string.Join(", ", Enumerable.Repeat(row, list.Count)));
+            if (_conn.Dialect == SqlDialect.MySql)
+            {
+                // A no-op update keeps "insert or leave alone" when there is nothing to update
+                var sets = updateCols.Count > 0 ? updateCols.Select(c => $"{_conn.Ident(c)} = VALUES({_conn.Ident(c)})")
+                    : new[] { $"{_conn.Ident(uniqueBy[0])} = {_conn.Ident(uniqueBy[0])}" };
+                sb.Append(" ON DUPLICATE KEY UPDATE ").Append(string.Join(", ", sets));
+            }
+            else
+            {
+                sb.Append(" ON CONFLICT (").Append(string.Join(", ", uniqueBy.Select(_conn.Ident))).Append(')');
+                sb.Append(updateCols.Count == 0 ? " DO NOTHING"
+                    : " DO UPDATE SET " + string.Join(", ", updateCols.Select(c => $"{_conn.Ident(c)} = excluded.{_conn.Ident(c)}")));
+            }
+            sb.Append(';');
+            int n = _conn.Execute(sb.ToString(), list.SelectMany(r => cols.Select(c => r[c])).ToList());
+            _conn.Notify("table:" + _table, new Dictionary<string, object?> { ["action"] = "upsert" });
+            return n;
+        }
 
         public Dictionary<string, object?> Paginate(int page = 1, int perPage = 15)
         {
@@ -880,10 +1087,10 @@ public static class LynDb
         public long Insert(Dictionary<string, object?> values)
         {
             if (values.Count == 0) throw new ArgumentException("Insert values cannot be empty");
-            var cols = values.Keys.Select(QuoteIdent).ToList();
+            var cols = values.Keys.Select(_conn.Ident).ToList();
             var vals = values.Values.ToList();
             string placeholders = string.Join(", ", Enumerable.Repeat("?", vals.Count));
-            string sql = $"INSERT INTO {QuoteIdent(_table)} ({string.Join(", ", cols)}) VALUES ({placeholders});";
+            string sql = $"INSERT INTO {_conn.Ident(_table)} ({string.Join(", ", cols)}) VALUES ({placeholders});";
             long id = _conn.InsertReturningId(sql, vals);
             _conn.Notify("table:" + _table, new Dictionary<string, object?> { ["action"] = "insert", ["id"] = id });
             return id;
@@ -896,11 +1103,11 @@ public static class LynDb
             var allBinds = new List<object?>();
             foreach (var kv in values)
             {
-                sets.Add($"{QuoteIdent(kv.Key)} = ?");
+                sets.Add($"{_conn.Ident(kv.Key)} = ?");
                 allBinds.Add(kv.Value);
             }
             allBinds.AddRange(_binds);
-            string sql = $"UPDATE {QuoteIdent(_table)} SET {string.Join(", ", sets)}{BuildWhereSql()};";
+            string sql = $"UPDATE {_conn.Ident(_table)} SET {string.Join(", ", sets)}{BuildWhereSql()};";
             int n = _conn.Execute(sql, allBinds);
             _conn.Notify("table:" + _table, new Dictionary<string, object?> { ["action"] = "update" });
             if (_trackedId is not null)
@@ -910,7 +1117,7 @@ public static class LynDb
 
         public int Delete()
         {
-            string sql = $"DELETE FROM {QuoteIdent(_table)}{BuildWhereSql()};";
+            string sql = $"DELETE FROM {_conn.Ident(_table)}{BuildWhereSql()};";
             int n = _conn.Execute(sql, _binds);
             _conn.Notify("table:" + _table, new Dictionary<string, object?> { ["action"] = "delete" });
             if (_trackedId is not null)
@@ -925,51 +1132,93 @@ public static class LynDb
     {
         public sealed class TableBuilder
         {
+            private readonly SqlDialect _d;
             internal List<string> Definitions { get; } = new();
 
-            public TableBuilder Id(string name = "id") { Definitions.Add($"{QuoteIdent(name)} INTEGER PRIMARY KEY AUTOINCREMENT"); return this; }
+            public TableBuilder() : this(SqlDialect.Sqlite) { }
+            internal TableBuilder(SqlDialect dialect) => _d = dialect;
+
+            private string Q(string name)
+            {
+                string q = QuoteIdent(name);
+                return _d == SqlDialect.MySql ? "`" + q[1..^1] + "`" : q;
+            }
+
+            public TableBuilder Id(string name = "id")
+            {
+                Definitions.Add(Q(name) + _d switch
+                {
+                    SqlDialect.Postgres => " BIGSERIAL PRIMARY KEY",
+                    SqlDialect.MySql => " BIGINT AUTO_INCREMENT PRIMARY KEY",
+                    SqlDialect.SqlServer => " BIGINT IDENTITY(1,1) PRIMARY KEY",
+                    _ => " INTEGER PRIMARY KEY AUTOINCREMENT",
+                });
+                return this;
+            }
             public TableBuilder String(string name, int length = 255, bool nullable = false, string? defaultVal = null) =>
-                AddCol(name, $"VARCHAR({length})", nullable, defaultVal is null ? null : Conn.QuoteVal(defaultVal));
-            public TableBuilder Text(string name, bool nullable = true) => AddCol(name, "TEXT", nullable, null);
+                AddCol(name, _d == SqlDialect.SqlServer ? $"NVARCHAR({length})" : $"VARCHAR({length})", nullable, defaultVal is null ? null : Conn.QuoteVal(defaultVal));
+            public TableBuilder Text(string name, bool nullable = true) => AddCol(name, TextType, nullable, null);
             public TableBuilder Integer(string name, bool nullable = false, int? defaultVal = null) =>
-                AddCol(name, "INTEGER", nullable, defaultVal?.ToString(CultureInfo.InvariantCulture));
+                AddCol(name, _d == SqlDialect.Sqlite ? "INTEGER" : "INT", nullable, defaultVal?.ToString(CultureInfo.InvariantCulture));
             public TableBuilder BigInt(string name, bool nullable = false) => AddCol(name, "BIGINT", nullable, null);
             public TableBuilder Float(string name, bool nullable = false, double? defaultVal = null) =>
-                AddCol(name, "REAL", nullable, defaultVal?.ToString(CultureInfo.InvariantCulture));
-            public TableBuilder Boolean(string name, bool defaultVal = false) =>
-                AddCol(name, "INTEGER", false, defaultVal ? "1" : "0");
+                AddCol(name, _d switch { SqlDialect.Postgres => "DOUBLE PRECISION", SqlDialect.MySql => "DOUBLE", SqlDialect.SqlServer => "FLOAT", _ => "REAL" },
+                    nullable, defaultVal?.ToString(CultureInfo.InvariantCulture));
+            public TableBuilder Boolean(string name, bool defaultVal = false) => _d switch
+            {
+                SqlDialect.Postgres => AddCol(name, "BOOLEAN", false, defaultVal ? "TRUE" : "FALSE"),
+                SqlDialect.MySql => AddCol(name, "TINYINT(1)", false, defaultVal ? "1" : "0"),
+                SqlDialect.SqlServer => AddCol(name, "BIT", false, defaultVal ? "1" : "0"),
+                _ => AddCol(name, "INTEGER", false, defaultVal ? "1" : "0"),
+            };
             public TableBuilder Timestamps()
             {
-                Definitions.Add("\"created_at\" TEXT");
-                Definitions.Add("\"updated_at\" TEXT");
+                Definitions.Add($"{Q("created_at")} {StampType}");
+                Definitions.Add($"{Q("updated_at")} {StampType}");
                 return this;
             }
-            public TableBuilder SoftDeletes() { Definitions.Add("\"deleted_at\" TEXT"); return this; }
+            public TableBuilder SoftDeletes() { Definitions.Add($"{Q("deleted_at")} {StampType}"); return this; }
             public TableBuilder Unique(params string[] cols)
             {
-                Definitions.Add($"UNIQUE({string.Join(", ", cols.Select(QuoteIdent))})");
+                Definitions.Add($"UNIQUE({string.Join(", ", cols.Select(Q))})");
                 return this;
             }
+
+            private string TextType => _d == SqlDialect.SqlServer ? "NVARCHAR(MAX)" : "TEXT";
+            // ISO-8601 text, as the rest of Lyn writes times; a VARCHAR where TEXT can't be indexed or defaulted
+            private string StampType => _d == SqlDialect.Sqlite || _d == SqlDialect.Postgres ? "TEXT" : _d == SqlDialect.SqlServer ? "NVARCHAR(40)" : "VARCHAR(40)";
 
             private TableBuilder AddCol(string name, string sqlType, bool nullable, string? defSql)
             {
-                string s = $"{QuoteIdent(name)} {sqlType}";
+                string s = $"{Q(name)} {sqlType}";
                 if (!nullable) s += " NOT NULL";
                 if (defSql is not null) s += " DEFAULT " + defSql;
                 Definitions.Add(s);
                 return this;
             }
+
+            internal string CreateSql(string tableName) => _d == SqlDialect.SqlServer
+                ? $"IF OBJECT_ID(N'{QuoteIdent(tableName)[1..^1]}', N'U') IS NULL CREATE TABLE {Q(tableName)} ({string.Join(", ", Definitions)});"
+                : $"CREATE TABLE IF NOT EXISTS {Q(tableName)} ({string.Join(", ", Definitions)});";
         }
 
-        public static void Create(string tableName, Action<TableBuilder> define, string connName = "default")
+        public static void Create(string tableName, Action<TableBuilder> define, string connName = "default") =>
+            Create(Connection(connName), tableName, define);
+
+        public static void Create(Conn conn, string tableName, Action<TableBuilder> define)
         {
-            var tb = new TableBuilder();
+            var tb = new TableBuilder(conn.Dialect);
             define(tb);
-            Connection(connName).Execute($"CREATE TABLE IF NOT EXISTS {QuoteIdent(tableName)} ({string.Join(", ", tb.Definitions)});");
+            conn.Execute(tb.CreateSql(tableName));
         }
 
         public static void DropIfExists(string tableName, string connName = "default") =>
-            Connection(connName).Execute($"DROP TABLE IF EXISTS {QuoteIdent(tableName)};");
+            DropIfExists(Connection(connName), tableName);
+
+        public static void DropIfExists(Conn conn, string tableName) =>
+            conn.Execute(conn.Dialect == SqlDialect.SqlServer
+                ? $"IF OBJECT_ID(N'{QuoteIdent(tableName)[1..^1]}', N'U') IS NOT NULL DROP TABLE {conn.Ident(tableName)};"
+                : $"DROP TABLE IF EXISTS {conn.Ident(tableName)};");
     }
 
     // --- Migrator ---
@@ -991,13 +1240,13 @@ public static class LynDb
 
         private void EnsureTable()
         {
-            _conn.Execute("CREATE TABLE IF NOT EXISTS \"lyn_migrations\" (\"id\" INTEGER PRIMARY KEY AUTOINCREMENT, \"name\" VARCHAR(190) NOT NULL UNIQUE, \"ran_at\" TEXT NOT NULL);");
+            Schema.Create(_conn, "lyn_migrations", t => t.Id().String("name", 190).String("ran_at", 40).Unique("name"));
         }
 
         public List<string> Applied()
         {
             EnsureTable();
-            return _conn.QueryRows("SELECT \"name\" FROM \"lyn_migrations\" ORDER BY \"id\";")
+            return _conn.QueryRows($"SELECT {_conn.Ident("name")} FROM {_conn.Ident("lyn_migrations")} ORDER BY {_conn.Ident("id")};")
                 .Select(r => r.TryGetValue("name", out var v) ? v?.ToString() ?? "" : "")
                 .Where(n => n.Length > 0).ToList();
         }
@@ -1011,7 +1260,7 @@ public static class LynDb
             {
                 if (done.Contains(m.Name)) continue;
                 m.Up(_conn);
-                _conn.Execute("INSERT INTO \"lyn_migrations\" (\"name\", \"ran_at\") VALUES (?, ?);",
+                _conn.Execute($"INSERT INTO {_conn.Ident("lyn_migrations")} ({_conn.Ident("name")}, {_conn.Ident("ran_at")}) VALUES (?, ?);",
                     new object?[] { m.Name, DateTime.UtcNow.ToString("O") });
                 ran.Add(m.Name);
             }
@@ -1028,7 +1277,7 @@ public static class LynDb
                 string name = applied[i];
                 var mig = _migrations.FirstOrDefault(m => m.Name == name);
                 mig?.Down?.Invoke(_conn);
-                _conn.Execute("DELETE FROM \"lyn_migrations\" WHERE \"name\" = ?;", new object?[] { name });
+                _conn.Execute($"DELETE FROM {_conn.Ident("lyn_migrations")} WHERE {_conn.Ident("name")} = ?;", new object?[] { name });
                 rolled.Add(name);
             }
             return rolled;

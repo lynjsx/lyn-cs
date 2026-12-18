@@ -244,13 +244,16 @@ public static class Permissions
     {
         if (!UseDb() || (_tablesEnsured && HasTables())) return;
         var conn = LynDb.Connection();
-        conn.Execute($"CREATE TABLE IF NOT EXISTS \"{TablePermissions}\" (id INTEGER PRIMARY KEY AUTOINCREMENT, perm_key VARCHAR(190) NOT NULL UNIQUE, label VARCHAR(190) NOT NULL DEFAULT '', category VARCHAR(120) NOT NULL DEFAULT 'General', description TEXT, is_custom INTEGER NOT NULL DEFAULT 1, created_at TEXT, updated_at TEXT);");
-        conn.Execute($"CREATE TABLE IF NOT EXISTS \"{TableRoles}\" (id INTEGER PRIMARY KEY AUTOINCREMENT, slug VARCHAR(120) NOT NULL UNIQUE, name VARCHAR(160) NOT NULL, description TEXT, is_system INTEGER NOT NULL DEFAULT 0, created_at TEXT, updated_at TEXT);");
-        conn.Execute($"CREATE TABLE IF NOT EXISTS \"{TableRolePermissions}\" (id INTEGER PRIMARY KEY AUTOINCREMENT, role_id INTEGER NOT NULL, permission_key VARCHAR(190) NOT NULL, UNIQUE(role_id, permission_key));");
-        conn.Execute($"CREATE TABLE IF NOT EXISTS \"{TableGroups}\" (id INTEGER PRIMARY KEY AUTOINCREMENT, slug VARCHAR(120) NOT NULL UNIQUE, name VARCHAR(160) NOT NULL, description TEXT, created_at TEXT, updated_at TEXT);");
-        conn.Execute($"CREATE TABLE IF NOT EXISTS \"{TableGroupMembers}\" (id INTEGER PRIMARY KEY AUTOINCREMENT, group_id INTEGER NOT NULL, user_id VARCHAR(120) NOT NULL, UNIQUE(group_id, user_id));");
-        conn.Execute($"CREATE TABLE IF NOT EXISTS \"{TableGroupRoles}\" (id INTEGER PRIMARY KEY AUTOINCREMENT, group_id INTEGER NOT NULL, role_id INTEGER NOT NULL, UNIQUE(group_id, role_id));");
-        conn.Execute($"CREATE TABLE IF NOT EXISTS \"{TableUserRoles}\" (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id VARCHAR(120) NOT NULL, role_id INTEGER NOT NULL, UNIQUE(user_id, role_id));");
+        // Through the schema builder: the same tables on SQLite, PostgreSQL, MySQL and SQL Server
+        LynDb.Schema.Create(conn, TablePermissions, t => t.Id().String("perm_key", 190).String("label", 190, defaultVal: "")
+            .String("category", 120, defaultVal: "General").Text("description").Integer("is_custom", defaultVal: 1).Timestamps().Unique("perm_key"));
+        LynDb.Schema.Create(conn, TableRoles, t => t.Id().String("slug", 120).String("name", 160).Text("description")
+            .Integer("is_system", defaultVal: 0).Timestamps().Unique("slug"));
+        LynDb.Schema.Create(conn, TableRolePermissions, t => t.Id().Integer("role_id").String("permission_key", 190).Unique("role_id", "permission_key"));
+        LynDb.Schema.Create(conn, TableGroups, t => t.Id().String("slug", 120).String("name", 160).Text("description").Timestamps().Unique("slug"));
+        LynDb.Schema.Create(conn, TableGroupMembers, t => t.Id().Integer("group_id").String("user_id", 120).Unique("group_id", "user_id"));
+        LynDb.Schema.Create(conn, TableGroupRoles, t => t.Id().Integer("group_id").Integer("role_id").Unique("group_id", "role_id"));
+        LynDb.Schema.Create(conn, TableUserRoles, t => t.Id().String("user_id", 120).Integer("role_id").Unique("user_id", "role_id"));
         _tablesEnsured = true;
     }
 

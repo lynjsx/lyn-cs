@@ -59,6 +59,7 @@ public static class AlignTests
         Suite("Alignment: tokens (F30)", Tokens);
         Suite("Alignment: storage (F28)", Storage);
         Suite("Alignment: --split starts the services (F35)", Split);
+        Suite("Alignment: SQL dialects, query builder extras, after-commit (F19, F20, F21, F23)", Dialects);
     }
 
     private static void RpcExposure()
@@ -471,6 +472,135 @@ public static class AlignTests
                 Lyn.Service.LynService.Reset();
             }
             AssertTrue(children.All(c => c.HasExited), "the children are stopped");
+        });
+        LynReset.All();
+    }
+
+    private static string Sqls(FakeAdoConnection f) => string.Join("\n", f.Log.Select(l => l.Sql));
+
+    private static void Dialects()
+    {
+        Test("F23 MySQL: backtick identifiers, AUTO_INCREMENT ids, LAST_INSERT_ID, ON DUPLICATE KEY UPDATE", () =>
+        {
+            var f = new FakeAdoConnection { Answer = sql => sql.Contains("LAST_INSERT_ID") ? FakeAdoConnection.Rows("id", 41L) : null };
+            var db = Lyn.Db.LynDb.ConnectAdo(f, dialect: Lyn.Db.LynDb.SqlDialect.MySql);
+            Lyn.Db.LynDb.Schema.Create("notes", t => t.Id().String("title").Boolean("done").Timestamps().Unique("title"));
+            AssertContains(Sqls(f), "CREATE TABLE IF NOT EXISTS `notes` (`id` BIGINT AUTO_INCREMENT PRIMARY KEY, `title` VARCHAR(255) NOT NULL, `done` TINYINT(1) NOT NULL DEFAULT 0, `created_at` VARCHAR(40), `updated_at` VARCHAR(40), UNIQUE(`title`));");
+            AssertEqual(41L, Lyn.Db.LynDb.Table("notes").Insert(new Dictionary<string, object?> { ["title"] = "a" }));
+            AssertContains(Sqls(f), "INSERT INTO `notes` (`title`) VALUES (@p0);");
+            Lyn.Db.LynDb.Table("notes").Where("done", false).OrderBy("id", "DESC").Offset(5).Get();
+            AssertContains(Sqls(f), "SELECT * FROM `notes` WHERE `done` = @p0 ORDER BY `id` DESC LIMIT 18446744073709551615 OFFSET 5;");
+            Lyn.Db.LynDb.Table("notes").Upsert(new[] { new Dictionary<string, object?> { ["title"] = "a", ["done"] = true } }, new[] { "title" });
+            AssertContains(Sqls(f), "INSERT INTO `notes` (`title`, `done`) VALUES (@p0, @p1) ON DUPLICATE KEY UPDATE `done` = VALUES(`done`);");
+            f.Answer = sql => sql.Contains("information_schema.tables") ? FakeAdoConnection.Rows("name", "notes") : sql.Contains("information_schema.columns") ? FakeAdoConnection.Rows("name", "id", "title") : null;
+            AssertEqual("id,title", string.Join(",", Lyn.Db.LynDb.Columns("notes")));
+            AssertContains(Sqls(f), "table_schema = DATABASE()");
+            new Lyn.Db.LynDb.Migrator().Add("001", _ => { }).Up();
+            AssertContains(Sqls(f), "INSERT INTO `lyn_migrations` (`name`, `ran_at`) VALUES (@p0, @p1);");
+            AssertNotContains(Sqls(f), "\"");
+        });
+        LynReset.All();
+
+        Test("F23 PostgreSQL: BIGSERIAL ids, BOOLEAN, INSERT ... RETURNING id, ON CONFLICT, FOR UPDATE, savepoints", () =>
+        {
+            var f = new FakeAdoConnection { Answer = sql => sql.Contains("RETURNING") ? FakeAdoConnection.Rows("id", 7L) : null };
+            Lyn.Db.LynDb.ConnectAdo(f, dialect: Lyn.Db.LynDb.SqlDialect.Postgres);
+            Lyn.Db.LynDb.Schema.Create("notes", t => t.Id().String("title").Boolean("done", true).Float("score"));
+            AssertContains(Sqls(f), "\"id\" BIGSERIAL PRIMARY KEY, \"title\" VARCHAR(255) NOT NULL, \"done\" BOOLEAN NOT NULL DEFAULT TRUE, \"score\" DOUBLE PRECISION NOT NULL");
+            AssertEqual(7L, Lyn.Db.LynDb.Table("notes").Insert(new Dictionary<string, object?> { ["title"] = "x" }));
+            AssertContains(Sqls(f), "INSERT INTO \"notes\" (\"title\") VALUES (@p0) RETURNING \"id\";");
+            Lyn.Db.LynDb.Table("notes").Upsert(new[] { new Dictionary<string, object?> { ["title"] = "x", ["done"] = false } }, new[] { "title" });
+            AssertContains(Sqls(f), "ON CONFLICT (\"title\") DO UPDATE SET \"done\" = excluded.\"done\";");
+            Lyn.Db.LynDb.Transaction(c => {
+                c.Table("notes").Where("id", 7).LockForUpdate().First();
+                c.Transaction(_ => 1);
+            });
+            AssertContains(Sqls(f), "SELECT * FROM \"notes\" WHERE \"id\" = @p0 LIMIT 1 FOR UPDATE;");
+            AssertContains(Sqls(f), "SAVEPOINT lyn_sp_2;\nRELEASE SAVEPOINT lyn_sp_2;\nCOMMIT");
+        });
+        LynReset.All();
+
+        Test("F23 SQL Server: IDENTITY ids, OFFSET/FETCH, SCOPE_IDENTITY in the INSERT's batch, SAVE TRANSACTION", () =>
+        {
+            var f = new FakeAdoConnection { Answer = sql => sql.Contains("SCOPE_IDENTITY") ? FakeAdoConnection.Rows("id", 3L) : null };
+            Lyn.Db.LynDb.ConnectAdo(f, dialect: Lyn.Db.LynDb.SqlDialect.SqlServer);
+            Lyn.Db.LynDb.Schema.Create("notes", t => t.Id().Text("body"));
+            AssertContains(Sqls(f), "IF OBJECT_ID(N'notes', N'U') IS NULL CREATE TABLE \"notes\" (\"id\" BIGINT IDENTITY(1,1) PRIMARY KEY, \"body\" NVARCHAR(MAX));");
+            AssertEqual(3L, Lyn.Db.LynDb.Table("notes").Insert(new Dictionary<string, object?> { ["body"] = "b" }));
+            AssertContains(Sqls(f), "INSERT INTO \"notes\" (\"body\") VALUES (@p0); SELECT CAST(SCOPE_IDENTITY() AS BIGINT) AS id;");
+            Lyn.Db.LynDb.Table("notes").Limit(10).Offset(20).Get();
+            AssertContains(Sqls(f), "SELECT * FROM \"notes\" ORDER BY (SELECT NULL) OFFSET 20 ROWS FETCH NEXT 10 ROWS ONLY;");
+            Lyn.Db.LynDb.Transaction(c => { c.Transaction(_ => 1); });
+            AssertContains(Sqls(f), "SAVE TRANSACTION lyn_sp_2;");
+            AssertThrows<NotSupportedException>(() => Lyn.Db.LynDb.Table("notes").Upsert(new[] { new Dictionary<string, object?> { ["body"] = "b" } }, new[] { "body" }));
+        });
+        LynReset.All();
+
+        Test("F23 the dialect comes from the connection's type name", () =>
+        {
+            AssertEqual(Lyn.Db.LynDb.SqlDialect.Sqlite, new Lyn.Db.LynDb.Conn(":ado:", false, new FakeAdoConnection()).Dialect);
+            AssertEqual(Lyn.Db.LynDb.SqlDialect.Sqlite, Lyn.Db.LynDb.Connect(Path.Combine(MakeTempDir("lyncs_d_"), "a.db")).Dialect);
+        });
+        LynReset.All();
+
+        Test("F20 Pluck, GroupBy/Having, Sum/Avg/Min/Max, Upsert and aliased selects on SQLite", () =>
+        {
+            Lyn.Db.LynDb.Connect(Path.Combine(MakeTempDir("lyncs_qb_"), "app.db"));
+            Lyn.Db.LynDb.Schema.Create("orders", t => t.Id().String("sku").String("customer").Integer("qty").Float("total").Unique("sku"));
+            var q = () => Lyn.Db.LynDb.Table("orders");
+            foreach (var (sku, cust, qty, total) in new[] { ("a", "ann", 1, 10.0), ("b", "ann", 2, 20.0), ("c", "bob", 5, 5.5) })
+                q().Insert(new Dictionary<string, object?> { ["sku"] = sku, ["customer"] = cust, ["qty"] = qty, ["total"] = total });
+            AssertEqual("a,b,c", string.Join(",", q().OrderBy("sku").Pluck("sku")));
+            AssertEqual(35.5, Convert.ToDouble(q().Sum("total")));
+            AssertEqual(8L / 3.0, Convert.ToDouble(q().Avg("qty")), "avg");
+            AssertEqual(1L, Convert.ToInt64(q().Min("qty")));
+            AssertEqual(5L, Convert.ToInt64(q().Where("customer", "bob").Max("qty")));
+            var groups = q().Select("customer", "COUNT(*) AS n", "SUM(total) AS spent").GroupBy("customer").Having("COUNT(*)", ">", 1).Get();
+            AssertEqual(1, groups.Count);
+            AssertEqual("ann", groups[0]["customer"]);
+            AssertEqual(2L, Convert.ToInt64(groups[0]["n"]));
+            AssertEqual(30.0, Convert.ToDouble(groups[0]["spent"]));
+            AssertThrows<ArgumentException>(() => q().Select("total); DROP TABLE orders; --"));
+            AssertThrows<ArgumentException>(() => q().Having("SUM(total) OR 1=1", ">", 1));
+
+            q().Upsert(new[]
+            {
+                new Dictionary<string, object?> { ["sku"] = "a", ["customer"] = "ann", ["qty"] = 9, ["total"] = 90.0 },
+                new Dictionary<string, object?> { ["sku"] = "d", ["customer"] = "cy", ["qty"] = 1, ["total"] = 1.0 },
+            }, new[] { "sku" }, new[] { "qty" });
+            AssertEqual(4L, q().Count());
+            var a = q().Where("sku", "a").First()!;
+            AssertEqual(9L, Convert.ToInt64(a["qty"]));
+            AssertEqual(10.0, Convert.ToDouble(a["total"]), "only the named columns are updated");
+        });
+        LynReset.All();
+
+        Test("F19 AfterCommit runs after the outermost COMMIT, never after a rollback (or a rolled-back savepoint)", () =>
+        {
+            Lyn.Db.LynDb.Connect(Path.Combine(MakeTempDir("lyncs_ac_"), "app.db"));
+            Lyn.Db.LynDb.Schema.Create("t", t => t.Id().String("v"));
+            var ran = new List<string>();
+            Lyn.Db.LynDb.AfterCommit(() => ran.Add("now"));
+            AssertEqual("now", string.Join(",", ran), "no transaction: at once");
+            Lyn.Db.LynDb.Transaction(c =>
+            {
+                c.Table("t").Insert(new Dictionary<string, object?> { ["v"] = "x" });
+                c.AfterCommit(() => ran.Add("outer"));
+                try
+                {
+                    c.Transaction<int>(inner => { inner.AfterCommit(() => ran.Add("inner-rolled-back")); throw new InvalidOperationException("no"); });
+                }
+                catch (InvalidOperationException) { }
+                c.Transaction(inner => { inner.AfterCommit(() => ran.Add("inner-kept")); return 0; });
+                AssertEqual("now", string.Join(",", ran), "nothing before COMMIT");
+            });
+            AssertEqual("now,outer,inner-kept", string.Join(",", ran));
+            AssertThrows<InvalidOperationException>(() => Lyn.Db.LynDb.Transaction(c =>
+            {
+                c.AfterCommit(() => ran.Add("rolled-back"));
+                throw new InvalidOperationException("abort");
+            }));
+            AssertEqual("now,outer,inner-kept", string.Join(",", ran));
         });
         LynReset.All();
     }

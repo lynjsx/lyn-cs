@@ -53,6 +53,20 @@ using Lyn.Db;
 // LynDb.ConnectAdo(pg, name: "default");
 ```
 
+```csharp
+LynDb.ConnectAdo(new MySqlConnection(cs));                                  // dialect from the type: MySql
+LynDb.ConnectAdo(conn, dialect: LynDb.SqlDialect.Postgres);                 // or named
+```
+
+| Dialect | Identifiers | `t.Id()` | `Insert` id | `Upsert` | `Limit`/`Offset` |
+| --- | --- | --- | --- | --- | --- |
+| `Sqlite` | `"name"` | `INTEGER PRIMARY KEY AUTOINCREMENT` | `last_insert_rowid()` | `ON CONFLICT` | `LIMIT`/`OFFSET` |
+| `Postgres` | `"name"` | `BIGSERIAL PRIMARY KEY` | `RETURNING "id"` | `ON CONFLICT` | `LIMIT`/`OFFSET` |
+| `MySql` | `` `name` `` | `BIGINT AUTO_INCREMENT PRIMARY KEY` | `LAST_INSERT_ID()` | `ON DUPLICATE KEY UPDATE` | `LIMIT`/`OFFSET` |
+| `SqlServer` | `"name"` | `BIGINT IDENTITY(1,1) PRIMARY KEY` | `SCOPE_IDENTITY()` | not supported | `OFFSET`/`FETCH` |
+
+The query builder, schema builder, `Migrator`, RBAC tables and `HasTable`/`Columns` (through `information_schema`) follow the dialect. The test suite checks the SQL against a fake connection, not against live servers.
+
 Inside `.lyncs` files, `db("tasks")` is a built-in shortcut for `LynDb.Table("tasks")`. To query a secondary connection, pass `connName`: `LynDb.Table("events", connName: "analytics")`.
 
 All requests share the connection you pass in, and a `DbConnection` can only do one thing at a time, so Lyn runs statements on it one after another. A `Transaction(...)` keeps the connection until it ends: other requests wait for it (up to 30 seconds, then `TimeoutException`), and their writes are never part of it. Use the connection only through `LynDb`, not from your own code at the same time.
@@ -105,6 +119,17 @@ LynDb.Table("tasks")
 LynDb.Table("tasks").Where("id", newId).Delete();
 ```
 
+```csharp
+List<object?> titles = LynDb.Table("tasks").OrderBy("id").Pluck("title");
+object? spent = LynDb.Table("orders").Where("customer_id", 7).Sum("total");      // Avg, Min, Max too
+var perCustomer = LynDb.Table("orders")
+    .Select("customer_id", "COUNT(*) AS n", "SUM(total) AS spent")
+    .GroupBy("customer_id").Having("COUNT(*)", ">", 1).Get();
+LynDb.Table("stock").Upsert(rows, uniqueBy: new[] { "sku" }, update: new[] { "qty" });
+```
+
+`Select` takes a column, `col AS alias`, or `COUNT|SUM|AVG|MIN|MAX(col or *) AS alias`, nothing else; `Upsert` needs a unique index on the `uniqueBy` columns.
+
 ### Automatic `LiveHub` Tracking & Notifications
 
 `LynDb.Query` integrates seamlessly with [Realtime `live()` Subscriptions](live.md):
@@ -150,6 +175,15 @@ try {
     // The order insert was rolled back, and no "table:orders" live update was sent
 }
 ```
+
+```csharp
+LynDb.Transaction(conn => {
+    long id = conn.Table("orders").Insert(order);
+    conn.AfterCommit(() => LynMail.Queue(email, "Order received", text: $"#{id}"));   // or LynDb.AfterCommit(...)
+});
+```
+
+`AfterCommit` runs once the outermost `COMMIT` is done, never after a rollback (or a rolled-back savepoint), and at once outside a transaction.
 
 > **Keep transactions short.** While a transaction is open on SQLite, other writers wait (up to 5 seconds on the CLI driver, then fail). Don't call slow web APIs or send emails inside one: do that after it returns.
 
