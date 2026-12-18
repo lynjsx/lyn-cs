@@ -694,7 +694,7 @@ public sealed class LynStudio
         var catalog = UiKit.Catalog.Select(item => new Dictionary<string, object?>
         {
             ["name"] = item.Name,
-            ["version"] = "0.4.0",
+            ["version"] = "0.5.0",
             ["category"] = "UI Kit",
             ["description"] = item.Summary,
             ["tags"] = new List<string> { "zero-js", "lyncs", item.Name.ToLowerInvariant() },
