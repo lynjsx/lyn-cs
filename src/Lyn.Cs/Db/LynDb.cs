@@ -1223,6 +1223,16 @@ public static class LynDb
 
     // --- Migrator ---
 
+    /// <summary>
+    /// A migration in the app's src/ (lyncs make:migration writes one): `lyncs migrate` runs every class that
+    /// implements it, in the order of their names (M20261218120000_create_notes).
+    /// </summary>
+    public interface IMigration
+    {
+        void Up(Conn db);
+        void Down(Conn db);
+    }
+
     public sealed class Migrator
     {
         public sealed record Migration(string Name, Action<Conn> Up, Action<Conn>? Down = null);

@@ -48,6 +48,13 @@ To inspect your installed version or print help:
 | `lyncs clear [dir]` | — | Delete `.lyn-cache` |
 | `lyncs make:component <Name>` | `make` | Scaffold `ui/components/<Name>.lyncs` |
 | `lyncs make:page <Name>` | — | Scaffold `ui/pages/<name>.lyncs` |
+| `lyncs make:crud <name> [dir]` | — | A migration plus a working list/create/delete page (`--fields=title:string,done:bool`, `--auth`, `--force`) |
+| `lyncs make:model <Name> [dir]` | — | `src/Models/<Name>.cs` with a fillable `LynDb.Model` (`--fields=...`, `--migration`) |
+| `lyncs make:migration <name> [dir]` | — | `src/Migrations/M<timestamp>_<name>.cs` (`create_notes_table` writes a `Schema.Create`) |
+| `lyncs make:job <Name> [dir]` | — | `src/Jobs/<Name>Job.cs` with a `LynQueue.Define` handler |
+| `lyncs migrate [dir]` | — | Load the app and run pending migrations |
+| `lyncs migrate:rollback [dir]` | — | Undo the last migration (`--step=N`) |
+| `lyncs migrate:status [dir]` | — | List migrations as `applied` or `pending` |
 | `lyncs ui:list` | — | List built-in UI Kit components |
 | `lyncs ui:add <Name> [dir]` | — | Copy a UI Kit component into `ui/components/` (`--force`) |
 | `lyncs ui:export [out] [dir]` | — | Export `ui/components/*.lyncs` into a portable JSON bundle |
@@ -93,6 +100,20 @@ Generate a clean `.lyncs` component or page boilerplate quickly:
 # Target a specific project folder as the second argument
 ./bin/lyncs make:page Settings ./my-app
 ```
+
+### `lyncs make:crud`, `make:model`, `make:migration`, `make:job` and `migrate`
+
+```bash
+./bin/lyncs make:crud notes --fields=title:string,done:bool,qty:int   # page at /notes + migration
+./bin/lyncs make:model Task --fields=title:string,priority:int --migration
+./bin/lyncs make:migration add_index_to_tasks
+./bin/lyncs make:job SendDigest      # then add SendDigestJob.Define(); to LynStartup.Configure
+./bin/lyncs migrate                  # Migrated: 20261218093000_create_notes, ...
+./bin/lyncs migrate:status           # [applied] / [pending] per migration
+./bin/lyncs migrate:rollback --step=1
+```
+
+Migrations are classes implementing `LynDb.IMigration` under `src/`, run in class-name order; `migrate` loads the app, so it uses the connection `LynStartup.Configure` opens.
 
 ---
 

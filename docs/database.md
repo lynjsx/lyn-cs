@@ -243,6 +243,16 @@ var status = migrator.Status();          // [{ name, status: "applied" or "pendi
 List<string> rolled = migrator.Down(1);  // Rolls back the last 1 migration
 ```
 
+Or let `lyncs migrate` find them: any `LynDb.IMigration` class in `src/` (`lyncs make:migration create_posts_table` writes one).
+
+```csharp
+public sealed class M20261218093000_create_posts : LynDb.IMigration
+{
+    public void Up(LynDb.Conn db) => LynDb.Schema.Create(db, "posts", t => t.Id().String("title").Timestamps());
+    public void Down(LynDb.Conn db) => LynDb.Schema.DropIfExists(db, "posts");
+}
+```
+
 ---
 
 ## 5. ActiveRecord ORM (`LynDb.Model`)

@@ -60,6 +60,7 @@ public static class AlignTests
         Suite("Alignment: storage (F28)", Storage);
         Suite("Alignment: --split starts the services (F35)", Split);
         Suite("Alignment: SQL dialects, query builder extras, after-commit (F19, F20, F21, F23)", Dialects);
+        Suite("Alignment: generators and migrate (F21, F42)", Generators);
     }
 
     private static void RpcExposure()
@@ -601,6 +602,89 @@ public static class AlignTests
                 throw new InvalidOperationException("abort");
             }));
             AssertEqual("now,outer,inner-kept", string.Join(",", ran));
+        });
+        LynReset.All();
+    }
+
+    private const string DbStartup = """
+        using System.IO;
+        using Lyn.Db;
+        using Lyn.Http;
+
+        public static class LynStartup
+        {
+            public static void Configure(LynApp app) =>
+                LynDb.Connect(Path.Combine(app.Config.Root, "data", "app.sqlite"));
+        }
+        """;
+
+    private static void Generators()
+    {
+        Test("F42 make:crud writes a migration and a page; `lyncs migrate` creates the table and the page works", () =>
+        {
+            string dir = Project("src/LynStartup.cs", DbStartup, "lyn.json", "{}");
+            var made = Cli("make:crud", "notes", dir, "--fields=title:string,done:bool,qty:int");
+            AssertEqual(0, made.Code, made.Err);
+            AssertTrue(File.Exists(Path.Combine(dir, "ui", "pages", "notes.lyncs")));
+            AssertEqual(1, Directory.GetFiles(Path.Combine(dir, "src", "Migrations"), "M*_create_notes.cs").Length);
+            AssertEqual(1, Cli("make:crud", "notes", dir).Code, "an existing page is kept without --force");
+
+            var status = Cli("migrate:status", dir);
+            AssertEqual(0, status.Code, status.Err);
+            AssertContains(status.Out, "[pending] ");
+            LynReset.All();
+            var up = Cli("migrate", dir);
+            AssertEqual(0, up.Code, up.Err);
+            AssertContains(up.Out, "Migrated: ");
+            AssertContains(up.Out, "_create_notes");
+            LynReset.All();
+            AssertContains(Cli("migrate", dir).Out, "Nothing to migrate.");
+            LynReset.All();
+
+            var app = LynApp.FromDir(dir);
+            AssertTrue(app.RunStartup());
+            var t = new LynAppTester(app);
+            t.Get("/notes").AssertOk().AssertSee("<h1>Notes</h1>");
+            var created = t.Rpc("createNote", new Dictionary<string, object?> { ["title"] = "Milk", ["done"] = true, ["qty"] = 2 }).AssertOk().Json();
+            AssertContains(LynJson.Stringify(created["result"]), "Milk");
+            AssertEqual(1L, Lyn.Db.LynDb.Table("notes").Count());
+            t.Rpc("createNote", new Dictionary<string, object?> { ["title"] = "", ["done"] = false, ["qty"] = 1 }).AssertStatus(422);
+            long id = Convert.ToInt64(Lyn.Db.LynDb.Table("notes").First()!["id"]);
+            t.Rpc("deleteNote", id).AssertOk();
+            AssertEqual(0L, Lyn.Db.LynDb.Table("notes").Count());
+            app.Project.Dispose();
+            LynReset.All();
+
+            var down = Cli("migrate:rollback", dir);
+            AssertEqual(0, down.Code, down.Err);
+            AssertContains(down.Out, "Rolled back: ");
+            LynReset.All();
+            Lyn.Db.LynDb.Connect(Path.Combine(dir, "data", "app.sqlite"));
+            AssertFalse(Lyn.Db.LynDb.HasTable("notes"));
+        });
+        LynReset.All();
+
+        Test("F42 make:model --migration, make:migration and make:job write code that compiles with the app", () =>
+        {
+            string dir = Project("src/LynStartup.cs", DbStartup, "lyn.json", "{}",
+                "ui/pages/index.lyncs", "public LynNode Home() => <p>{Task.Model.All().Count}</p>;\n");
+            AssertEqual(0, Cli("make:model", "Task", dir, "--fields=title:string,priority:int", "--migration").Code);
+            AssertTrue(File.Exists(Path.Combine(dir, "src", "Models", "Task.cs")));
+            Thread.Sleep(1100); // the next migration gets a later timestamp
+            AssertEqual(0, Cli("make:migration", "add_index_to_tasks", dir).Code);
+            var job = Cli("make:job", "SendDigest", dir);
+            AssertEqual(0, job.Code, job.Err);
+            AssertContains(File.ReadAllText(Path.Combine(dir, "src", "Jobs", "SendDigestJob.cs")), "LynQueue.Define(\"send_digest\"");
+            var up = Cli("migrate", dir);
+            AssertEqual(0, up.Code, up.Err + up.Out);
+            AssertContains(up.Out, "_create_tasks");
+            AssertContains(up.Out, "_add_index_to_tasks");
+            LynReset.All();
+            var app = LynApp.FromDir(dir);
+            AssertTrue(app.RunStartup());
+            Lyn.Db.LynDb.Table("tasks").Insert(new Dictionary<string, object?> { ["title"] = "a", ["priority"] = 1 });
+            new LynAppTester(app).Get("/").AssertOk().AssertSee("<p>1</p>");
+            app.Project.Dispose();
         });
         LynReset.All();
     }

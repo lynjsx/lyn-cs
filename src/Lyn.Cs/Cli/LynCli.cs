@@ -41,6 +41,13 @@ public static class LynCli
                 "cache" => CmdCache(rest, stdout, stderr),
                 "clear" => CmdClear(rest, stdout, stderr),
                 "make" or "make:component" or "make:page" => CmdMake(cmd, rest, stdout, stderr),
+                "make:migration" => CmdMakeMigration(rest, stdout, stderr),
+                "make:model" => CmdMakeModel(rest, stdout, stderr),
+                "make:job" => CmdMakeJob(rest, stdout, stderr),
+                "make:crud" => CmdMakeCrud(rest, stdout, stderr),
+                "migrate" => CmdMigrate("up", rest, stdout, stderr),
+                "migrate:rollback" => CmdMigrate("down", rest, stdout, stderr),
+                "migrate:status" => CmdMigrate("status", rest, stdout, stderr),
                 "queue:work" => CmdQueueWork(rest, stdout, stderr),
                 "queue:status" => CmdQueueStatus(rest, stdout, stderr),
                 "queue:failed" => CmdQueueFailed(rest, stdout, stderr),
@@ -581,6 +588,286 @@ public LynNode {{compName}}() {
         return 0;
     }
 
+    // --- Generators: migrations, models, jobs, CRUD pages ---
+
+    private static readonly System.Text.RegularExpressions.Regex FieldNameRe = new(@"\A[a-z_][a-z0-9_]{0,62}\z");
+
+    private static string Snake(string name) =>
+        System.Text.RegularExpressions.Regex.Replace(
+            System.Text.RegularExpressions.Regex.Replace(name.Trim(), @"(?<=[a-z0-9])([A-Z])", "_$1").ToLowerInvariant(), @"[^a-z0-9]+", "_").Trim('_');
+
+    private static string Pascal(string snake) =>
+        string.Concat(snake.Split('_', StringSplitOptions.RemoveEmptyEntries).Select(w => char.ToUpperInvariant(w[0]) + w[1..]));
+
+    private static string Singular(string plural) =>
+        plural.EndsWith("ies", StringComparison.Ordinal) ? plural[..^3] + "y"
+        : plural.EndsWith("ses", StringComparison.Ordinal) || plural.EndsWith("xes", StringComparison.Ordinal) ? plural[..^2]
+        : plural.EndsWith('s') && !plural.EndsWith("ss", StringComparison.Ordinal) ? plural[..^1] : plural;
+
+    private static string Plural(string singular) =>
+        singular.EndsWith('y') && singular.Length > 1 && !"aeiou".Contains(singular[^2]) ? singular[..^1] + "ies"
+        : singular.EndsWith('s') || singular.EndsWith('x') ? singular + "es" : singular + "s";
+
+    /// <summary>--fields=title:string,done:bool,qty:int (string, text, int, bigint, float, bool); default title:string.</summary>
+    private static List<(string Name, string Type)> ParseFields(Dictionary<string, string> flags)
+    {
+        var fields = new List<(string, string)>();
+        string spec = flags.GetValueOrDefault("fields") ?? "title:string";
+        foreach (string part in spec.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            var bits = part.Split(':', 2);
+            string name = Snake(bits[0]);
+            string type = bits.Length > 1 ? bits[1].Trim().ToLowerInvariant() : "string";
+            if (!FieldNameRe.IsMatch(name) || name is "id" or "created_at" or "updated_at")
+                throw new ArgumentException($"Invalid field name '{bits[0]}'");
+            if (type is not ("string" or "text" or "int" or "bigint" or "float" or "bool"))
+                throw new ArgumentException($"Unknown field type '{type}' (string, text, int, bigint, float, bool)");
+            fields.Add((name, type));
+        }
+        return fields;
+    }
+
+    private static string SchemaCall((string Name, string Type) f) => f.Type switch
+    {
+        "text" => $".Text(\"{f.Name}\")",
+        "int" => $".Integer(\"{f.Name}\", defaultVal: 0)",
+        "bigint" => $".BigInt(\"{f.Name}\")",
+        "float" => $".Float(\"{f.Name}\", defaultVal: 0)",
+        "bool" => $".Boolean(\"{f.Name}\")",
+        _ => $".String(\"{f.Name}\")",
+    };
+
+    private static string WriteNew(string path, string content, bool force)
+    {
+        if (File.Exists(path) && !force) throw new IOException($"{path} exists (pass --force to overwrite)");
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        File.WriteAllText(path, content, Encoding.UTF8);
+        return path;
+    }
+
+    private static string MigrationFile(string root, string name, string up, string down, DateTime? at = null)
+    {
+        string stamp = (at ?? DateTime.UtcNow).ToString("yyyyMMddHHmmss", CultureInfo.InvariantCulture);
+        string cls = $"M{stamp}_{name}";
+        return WriteNew(Path.Combine(root, "src", "Migrations", cls + ".cs"), $$"""
+using Lyn.Db;
+
+/// <summary>Run with `lyncs migrate`, undone with `lyncs migrate:rollback`.</summary>
+public sealed class {{cls}} : LynDb.IMigration
+{
+    public void Up(LynDb.Conn db) {{up}}
+
+    public void Down(LynDb.Conn db) {{down}}
+}
+
+""", false);
+    }
+
+    private static int CmdMakeMigration(string[] args, TextWriter stdout, TextWriter stderr)
+    {
+        var pos = args.Where(a => !a.StartsWith("--", StringComparison.Ordinal)).ToList();
+        if (pos.Count == 0) { stderr.WriteLine("Usage: lyncs make:migration <name> [dir]   (create_notes_table writes a Schema.Create)"); return 1; }
+        string name = Snake(pos[0]);
+        string root = LynConfig.Load(pos.Count > 1 ? pos[1] : ".").Root;
+        var create = System.Text.RegularExpressions.Regex.Match(name, @"\Acreate_([a-z0-9_]+?)(?:_table)?\z");
+        string up = create.Success
+            ? $"=>\n        LynDb.Schema.Create(db, \"{create.Groups[1].Value}\", t => t.Id().Timestamps());"
+            : "{\n        // db.Execute(\"ALTER TABLE ...\");\n    }";
+        string down = create.Success
+            ? $"=>\n        LynDb.Schema.DropIfExists(db, \"{create.Groups[1].Value}\");"
+            : "{\n    }";
+        stdout.WriteLine("Created " + MigrationFile(root, name, up, down));
+        return 0;
+    }
+
+    private static int CmdMakeModel(string[] args, TextWriter stdout, TextWriter stderr)
+    {
+        var (_, flags) = DirAndFlags(args);
+        var pos = args.Where(a => !a.StartsWith("--", StringComparison.Ordinal)).ToList();
+        if (pos.Count == 0) { stderr.WriteLine("Usage: lyncs make:model <Name> [dir] [--fields=title:string,done:bool] [--migration]"); return 1; }
+        string singular = Singular(Snake(pos[0]));
+        string table = Plural(singular);
+        string cls = Pascal(singular);
+        string root = LynConfig.Load(pos.Count > 1 ? pos[1] : ".").Root;
+        var fields = ParseFields(flags);
+        string fillable = string.Join(", ", fields.Select(f => $"\"{f.Name}\""));
+        stdout.WriteLine("Created " + WriteNew(Path.Combine(root, "src", "Models", cls + ".cs"), $$"""
+using Lyn.Db;
+
+/// <summary>The {{table}} table: {{cls}}.Model.All(), .Find(id), .Create(dict), .Update(id, dict), .Delete(id).</summary>
+public static class {{cls}}
+{
+    public static readonly LynDb.Model Model = new LynDb.Model("{{table}}")
+        .Fillable({{fillable}});
+}
+
+""", flags.ContainsKey("force")));
+        if (flags.ContainsKey("migration"))
+            stdout.WriteLine("Created " + MigrationFile(root, $"create_{table}",
+                $"=>\n        LynDb.Schema.Create(db, \"{table}\", t => t.Id(){string.Concat(fields.Select(SchemaCall))}.Timestamps());",
+                $"=>\n        LynDb.Schema.DropIfExists(db, \"{table}\");"));
+        return 0;
+    }
+
+    private static int CmdMakeJob(string[] args, TextWriter stdout, TextWriter stderr)
+    {
+        var (_, flags) = DirAndFlags(args);
+        var pos = args.Where(a => !a.StartsWith("--", StringComparison.Ordinal)).ToList();
+        if (pos.Count == 0) { stderr.WriteLine("Usage: lyncs make:job <Name> [dir]"); return 1; }
+        string snake = Snake(pos[0]);
+        if (snake.EndsWith("_job", StringComparison.Ordinal)) snake = snake[..^4];
+        string cls = Pascal(snake) + "Job";
+        string root = LynConfig.Load(pos.Count > 1 ? pos[1] : ".").Root;
+        stdout.WriteLine("Created " + WriteNew(Path.Combine(root, "src", "Jobs", cls + ".cs"), $$"""
+using System.Collections.Generic;
+using Lyn.Queue;
+
+/// <summary>
+/// The "{{snake}}" job. Call {{cls}}.Define() in LynStartup.Configure; queue one with
+/// dispatch("{{snake}}", dict(...)) and run it with `lyncs queue:work`.
+/// </summary>
+public static class {{cls}}
+{
+    public static void Define() => LynQueue.Define("{{snake}}", maxAttempts: 3, Handle);
+
+    private static object? Handle(Dictionary<string, object?> payload, LynQueue.JobContext job)
+    {
+        job.Progress(50, "Working");
+        // ... the work, with payload["..."]
+        return null;
+    }
+}
+
+""", flags.ContainsKey("force")));
+        stdout.WriteLine($"Next: add {cls}.Define(); to LynStartup.Configure (src/LynStartup.cs)");
+        return 0;
+    }
+
+    /// <summary>
+    /// A working CRUD page backed by the database: a migration for the table, and ui/pages/&lt;table&gt;.lyncs with a
+    /// model, list/create/update/delete server functions and the page that calls them.
+    /// </summary>
+    private static int CmdMakeCrud(string[] args, TextWriter stdout, TextWriter stderr)
+    {
+        var (_, flags) = DirAndFlags(args);
+        var pos = args.Where(a => !a.StartsWith("--", StringComparison.Ordinal)).ToList();
+        if (pos.Count == 0) { stderr.WriteLine("Usage: lyncs make:crud <name> [dir] [--fields=title:string,done:bool] [--auth] [--force]"); return 1; }
+        string table = Plural(Singular(Snake(pos[0])));
+        if (table.Length == 0 || !char.IsAsciiLetter(table[0])) { stderr.WriteLine("The name must start with a letter"); return 1; }
+        string one = Pascal(Singular(table));
+        string many = Pascal(table);
+        var cfg = LynConfig.Load(pos.Count > 1 ? pos[1] : ".");
+        var fields = ParseFields(flags);
+        string auth = flags.ContainsKey("auth") ? "[Auth]\n" : "";
+        string fillable = string.Join(", ", fields.Select(f => $"\"{f.Name}\""));
+        string rules = string.Join(", ", fields.Where(f => f.Type != "bool").Select(f => $"\"{f.Name}\", \"{f.Type switch { "int" or "bigint" => "required|integer", "float" => "required|numeric", "text" => "required", _ => "required|max:255" }}\""));
+        string validate = rules.Length == 0 ? "" : $"    validate(input, stringMap({rules}));\n";
+        string states = string.Concat(fields.Select(f => f.Type == "bool" ? $"    bool {Camel(f.Name)} = state(false);\n" : $"    string {Camel(f.Name)} = state(\"\");\n"));
+        string inputs = string.Concat(fields.Select(f => f.Type == "bool"
+            ? $"                <label><input type=\"checkbox\" checked={{{Camel(f.Name)}}} onChange={{e => {{ {Camel(f.Name)} = e.target.@checked; }}}} /> {Pascal(f.Name)}</label>\n"
+            : $"                <input placeholder=\"{Pascal(f.Name)}\" value={{{Camel(f.Name)}}} onInput={{e => {{ {Camel(f.Name)} = e.target.value; }}}} />\n"));
+        string input = string.Join(", ", fields.Select(f => $"\"{f.Name}\", {Camel(f.Name)}"));
+        string reset = string.Concat(fields.Select(f => f.Type == "bool" ? $"{Camel(f.Name)} = false; " : $"{Camel(f.Name)} = \"\"; "));
+        string heads = string.Concat(fields.Select(f => $"<th>{Pascal(f.Name)}</th>"));
+        string cells = string.Concat(fields.Select(f => f.Type == "bool"
+            ? $"<td>{{truthy(get(r, \"{f.Name}\")) ? \"yes\" : \"no\"}}</td>"
+            : $"<td>{{get(r, \"{f.Name}\")}}</td>"));
+
+        string page = $$"""
+private static readonly LynDb.Model {{many}}Table = new LynDb.Model("{{table}}").Fillable({{fillable}});
+
+{{auth}}public List<Dict> list{{many}}() => LynDb.Table("{{table}}").OrderBy("id", "DESC").Get();
+
+{{auth}}public List<Dict> create{{one}}(Dict input) {
+{{validate}}    {{many}}Table.Create(input);
+    return list{{many}}();
+}
+
+{{auth}}public List<Dict> update{{one}}(int id, Dict input) {
+{{validate}}    {{many}}Table.Update(id, input);
+    return list{{many}}();
+}
+
+{{auth}}public List<Dict> delete{{one}}(int id) {
+    {{many}}Table.Delete(id);
+    return list{{many}}();
+}
+
+{{auth}}public LynNode {{many}}Page() {
+    Page.title("{{many}}");
+    List<Dict> rows = state(list{{many}}());
+{{states}}    string error = state("");
+    return (
+        <main style="max-width:860px;margin:2rem auto;padding:0 1rem">
+            <h1>{{many}}</h1>
+            <form onSubmit={e => {
+                e.preventDefault();
+                try { rows = create{{one}}(dict({{input}})); {{reset}}error = ""; }
+                catch (Exception ex) { error = ex.Message; }
+            } }>
+{{inputs}}                <button type="submit">Add</button>
+            </form>
+            {error != "" ? <p style="color:#b91c1c">{error}</p> : null}
+            <table>
+                <thead><tr>{{heads}}<th></th></tr></thead>
+                <tbody>{map(rows, r => (
+                    <tr key={get(r, "id")}>{{cells}}<td><button onClick={() => { rows = delete{{one}}(toInt(get(r, "id"))); } }>Delete</button></td></tr>
+                ))}</tbody>
+            </table>
+        </main>
+    );
+}
+
+""";
+        bool force = flags.ContainsKey("force");
+        string pagePath = WriteNew(Path.Combine(cfg.UiDir, "pages", table + ".lyncs"), page, force);
+        string migration = MigrationFile(cfg.Root, $"create_{table}",
+            $"=>\n        LynDb.Schema.Create(db, \"{table}\", t => t.Id(){string.Concat(fields.Select(SchemaCall))}.Timestamps());",
+            $"=>\n        LynDb.Schema.DropIfExists(db, \"{table}\");");
+        stdout.WriteLine("Created " + migration);
+        stdout.WriteLine("Created " + pagePath + $"  (/{table})");
+        stdout.WriteLine("Next: lyncs migrate");
+        return 0;
+    }
+
+    private static string Camel(string snake) { string p = Pascal(snake); return char.ToLowerInvariant(p[0]) + p[1..]; }
+
+    private static int CmdMigrate(string what, string[] args, TextWriter stdout, TextWriter stderr)
+    {
+        var (dir, flags) = DirAndFlags(args);
+        var app = LoadApp(dir, stderr);
+        if (app is null) return 1;
+        using var project = app.Project;
+        if (!Lyn.Db.LynDb.HasConnection())
+        {
+            stderr.WriteLine("No database: connect one in LynStartup.Configure (LynDb.Connect(\"data/app.sqlite\"))");
+            return 1;
+        }
+        var migrator = new Lyn.Db.LynDb.Migrator();
+        foreach (var type in project.CompiledTypes()
+            .Where(t => typeof(Lyn.Db.LynDb.IMigration).IsAssignableFrom(t) && !t.IsAbstract && t.GetConstructor(Type.EmptyTypes) is not null)
+            .OrderBy(t => t.Name, StringComparer.Ordinal))
+        {
+            var m = (Lyn.Db.LynDb.IMigration)Activator.CreateInstance(type)!;
+            migrator.Add(type.Name.StartsWith('M') ? type.Name[1..] : type.Name, m.Up, m.Down);
+        }
+        switch (what)
+        {
+            case "up":
+                var ran = migrator.Up();
+                stdout.WriteLine(ran.Count == 0 ? "Nothing to migrate." : "Migrated: " + string.Join(", ", ran));
+                break;
+            case "down":
+                var rolled = migrator.Down(Math.Max(1, IntFlag(flags, "step", 1)));
+                stdout.WriteLine(rolled.Count == 0 ? "Nothing to roll back." : "Rolled back: " + string.Join(", ", rolled));
+                break;
+            default:
+                foreach (var st in migrator.Status()) stdout.WriteLine($"  [{st["status"],-7}] {st["name"]}");
+                break;
+        }
+        return 0;
+    }
+
     /// <summary>
     /// Loads the app as `lyncs serve` does (compiles it and runs LynStartup.Configure), so the queue, job handlers,
     /// scheduled tasks and connections it sets up exist in this process too. Null when it can't start.
@@ -810,6 +1097,12 @@ Commands:
   compile <file.lyncs> [--js]           Inspect generated C# class or tree-shaken ES2020 JS
   cache [dir] / clear [dir]             Pre-compile or clear .lyn-cache
   make:component|make:page <Name>       Scaffold a component or page
+  make:crud <name> [dir] [--fields=title:string,done:bool] [--auth]
+                                        A database-backed CRUD page and its migration
+  make:model <Name> [dir] [--fields=...] [--migration]   A LynDb.Model class in src/Models
+  make:migration <name> [dir]           A migration class in src/Migrations
+  make:job <Name> [dir]                 A queue job class in src/Jobs
+  migrate|migrate:rollback [--step=N]|migrate:status [dir]   Run, undo or list the app's migrations
   queue:work [dir] [--stop-when-empty|--once] [--sleep=ms] [--max-jobs=N] [--lease=s]
                                         Work the app's queue (loads the app; loops until Ctrl+C)
   queue:status|failed [dir]             Inspect the app's jobs

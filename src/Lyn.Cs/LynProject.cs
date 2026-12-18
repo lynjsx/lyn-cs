@@ -60,6 +60,10 @@ public sealed class LynProject : IDisposable
     private Assembly? _currentAssembly;
 
     /// <summary>A class of the project's compiled code (src/**/*.cs and .lyncs files), by full or simple name.</summary>
+    /// <summary>The top-level types compiled from the project's .lyncs and src/**/*.cs (empty before the first build).</summary>
+    public IEnumerable<Type> CompiledTypes() =>
+        _currentAssembly is null ? Array.Empty<Type>() : _currentAssembly.GetTypes().Where(t => !t.IsNested);
+
     public Type? FindCompiledType(string name)
     {
         var asm = _currentAssembly;
