@@ -461,6 +461,8 @@ public static class AlignTests
                     Encoding.UTF8.GetBytes("{\"fn\":\"charge\",\"args\":[250]}"), "127.0.0.1"));
                 AssertEqual(200, ok.Status, ok.Body());
                 AssertContains(ok.Body(), "250 charged by billing");
+                for (int i = 0; i < 6; i++) // the same call again within a second is a new call, not a replay of the first
+                    AssertEqual("250 charged by billing", Lyn.Service.LynService.Call("billing", "charge", new List<object?> { 250 }));
 
                 // The service node itself refuses unsigned calls
                 using var http = new HttpClient();
