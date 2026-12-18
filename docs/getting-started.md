@@ -57,7 +57,7 @@ dotnet build src/Lyn.Cs.Cli/Lyn.Cs.Cli.csproj -c Release
 Expected output:
 
 ```text
-lyn-cs 0.5.1 (.NET 11.0.0)
+lyn-cs 0.6.0 (.NET 11.0.0)
 ```
 
 If you prefer not to use `./bin/lyncs`, you can also run any command directly with `dotnet run --project src/Lyn.Cs.Cli -- <command>`.
@@ -110,7 +110,7 @@ Start the development server:
 Expected terminal output:
 
 ```text
-Lyn C# 0.5.1 serving /path/to/lyn-cs/hello-lyn (.NET 11.0.0)
+Lyn C# 0.6.0 serving /path/to/lyn-cs/hello-lyn (.NET 11.0.0)
   App:           http://127.0.0.1:8085/
   Studio:        http://127.0.0.1:8085/_lyn/studio (loopback clients only)
   Lyn Admin UI:  http://127.0.0.1:8085/_lyn/admin
