@@ -91,6 +91,14 @@ if (claims is not null) {
 }
 ```
 
+```csharp
+string t = LynAuth.SignToken("invite", claims, 600, audience: "billing");      // for one app or service
+var c = LynAuth.VerifyToken("invite", t, audience: "billing",
+                            leewaySeconds: LynAuth.ClockLeeway);              // 30 s for servers whose clocks differ
+```
+
+A token with an audience is accepted only when you ask for that audience (and one without, only when you ask for none); `IssueToken(claims, ttl, audience: "mobile")` does the same for API tokens.
+
 - `LynAuth.RevokeToken(token)` works for every kind (session, API, Admin, your own) until the token would have expired anyway.
 - `LynAuth.RevokeUserTokens(userId)` ends every token issued to a user so far, on every device. Call it after a password change or when an account is disabled. With a custom `ITokenRevocations` store, implement `IUserTokenRevocations` too: otherwise only the current process knows about it.
 - Several processes can share one `FileTokenRevocations` file. If it can't be read or is damaged, tokens are refused, not accepted.

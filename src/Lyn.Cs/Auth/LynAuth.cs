@@ -436,19 +436,21 @@ public static class LynAuth
     /// <summary>Purpose of the Lyn Admin session cookie.</summary>
     public const string AdminPurpose = "admin";
 
-    private static readonly HashSet<string> ReservedClaims = new(StringComparer.Ordinal) { "_exp", "_aud", "_jti", "_iat" };
+    private static readonly HashSet<string> ReservedClaims = new(StringComparer.Ordinal) { "_exp", "_aud", "_jti", "_iat", "_audience" };
 
     /// <summary>
     /// Signs claims for one purpose ("session", "api", "admin", "password-reset", ...). The token carries the
     /// purpose, an expiry and a random id, so it can be revoked, and a token minted for one purpose is refused
-    /// for every other.
+    /// for every other. With an <paramref name="audience"/> (the app or service it is for), VerifyToken accepts it
+    /// only when asked for that audience.
     /// </summary>
-    public static string SignToken(string purpose, Dictionary<string, object?> claims, long ttlSeconds)
+    public static string SignToken(string purpose, Dictionary<string, object?> claims, long ttlSeconds, string? audience = null)
     {
         if (string.IsNullOrWhiteSpace(purpose)) throw new ArgumentException("Token purpose is required", nameof(purpose));
         var data = new Dictionary<string, object?>(StringComparer.Ordinal);
         foreach (var kv in claims) if (!ReservedClaims.Contains(kv.Key)) data[kv.Key] = kv.Value;
         data["_aud"] = purpose.Trim();
+        if (!string.IsNullOrEmpty(audience)) data["_audience"] = audience;
         data["_jti"] = Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
         data["_iat"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         data["_exp"] = DateTimeOffset.UtcNow.ToUnixTimeSeconds() + Math.Max(1, ttlSeconds);
@@ -457,12 +459,23 @@ public static class LynAuth
         return $"{b64}.{sig}";
     }
 
-    /// <summary>The claims of a valid, unexpired, unrevoked token minted for <paramref name="purpose"/>, else null.</summary>
-    public static Dictionary<string, object?>? VerifyToken(string purpose, string? token)
+    /// <summary>How many seconds the clocks of two servers sharing tokens may differ by (the leeway VerifyToken can allow).</summary>
+    public const int ClockLeeway = 30;
+    // The most leeway VerifyToken allows; a revoked token stays refused that long after it expires
+    private const int MaxLeeway = 300;
+
+    /// <summary>
+    /// The claims of a valid, unexpired, unrevoked token minted for <paramref name="purpose"/>, else null. A token
+    /// signed for an audience is accepted only when <paramref name="audience"/> is the same, and one without an
+    /// audience only when none is asked for. <paramref name="leewaySeconds"/> accepts a token that expired that
+    /// long ago (another server's clock may be behind; see ClockLeeway).
+    /// </summary>
+    public static Dictionary<string, object?>? VerifyToken(string purpose, string? token, string? audience = null, int leewaySeconds = 0)
     {
-        var parsed = DecodeSigned(token);
+        var parsed = DecodeSigned(token, leewaySeconds);
         if (parsed is null) return null;
         if (parsed.GetValueOrDefault("_aud") as string != purpose) return null;
+        if (parsed.GetValueOrDefault("_audience") as string != (string.IsNullOrEmpty(audience) ? null : audience)) return null;
         string? jti = parsed.GetValueOrDefault("_jti") as string;
         if (string.IsNullOrEmpty(jti) || IsRevoked(jti) || IsUserRevoked(parsed)) return null;
         foreach (string k in ReservedClaims) parsed.Remove(k);
@@ -470,7 +483,7 @@ public static class LynAuth
     }
 
     // Signature and expiry only: callers check the purpose and revocation
-    private static Dictionary<string, object?>? DecodeSigned(string? token)
+    private static Dictionary<string, object?>? DecodeSigned(string? token, int leewaySeconds = 0)
     {
         if (string.IsNullOrEmpty(token) || token.Length > 16_384) return null;
         int dot = token.IndexOf('.');
@@ -484,7 +497,7 @@ public static class LynAuth
             var parsed = LynJson.ParseObject(json);
             if (!parsed.TryGetValue("_exp", out var expObj) || expObj is null) return null;
             long exp = Convert.ToInt64(expObj);
-            if (DateTimeOffset.UtcNow.ToUnixTimeSeconds() > exp) return null;
+            if (DateTimeOffset.UtcNow.ToUnixTimeSeconds() > exp + Math.Clamp(leewaySeconds, 0, MaxLeeway)) return null;
             return parsed;
         }
         catch { return null; }
@@ -504,8 +517,8 @@ public static class LynAuth
     public static Dictionary<string, object?>? DecodeSession(string? token) => VerifyToken(SessionPurpose, token);
 
     /// <summary>A Bearer API token (purpose "api"); its claims also carry its id as "jti".</summary>
-    public static string IssueToken(Dictionary<string, object?> claims, long ttlSeconds = 24 * 3600) =>
-        SignToken(ApiPurpose, claims, ttlSeconds);
+    public static string IssueToken(Dictionary<string, object?> claims, long ttlSeconds = 24 * 3600, string? audience = null) =>
+        SignToken(ApiPurpose, claims, ttlSeconds, audience);
 
     /// <summary>The claims of a valid Bearer API token (session and Admin tokens are refused).</summary>
     public static Dictionary<string, object?>? VerifyToken(string? token) => VerifyToken(ApiPurpose, token);
@@ -513,10 +526,10 @@ public static class LynAuth
     /// <summary>Revokes any token this app signed (session, Bearer, Admin) until it would have expired.</summary>
     public static void RevokeToken(string? token)
     {
-        var claims = DecodeSigned(token);
+        var claims = DecodeSigned(token, MaxLeeway);
         string? jti = claims?.GetValueOrDefault("_jti") as string;
         if (string.IsNullOrEmpty(jti)) return;
-        long exp = Convert.ToInt64(claims!["_exp"]);
+        long exp = Convert.ToInt64(claims!["_exp"]) + MaxLeeway;
         if (_tokenRevocations is not null) _tokenRevocations.Revoke(jti, exp);
         else
         {

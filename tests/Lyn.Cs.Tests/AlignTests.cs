@@ -56,6 +56,7 @@ public static class AlignTests
         Suite("Alignment: the sqlite3 CLI driver binds values (F19)", SqliteBinding);
         Suite("Alignment: queue and schedule commands load the app (F25, F26, F42)", Workers);
         Suite("Alignment: forms (F07)", Forms);
+        Suite("Alignment: tokens (F30)", Tokens);
     }
 
     private static void RpcExposure()
@@ -359,5 +360,40 @@ public static class AlignTests
             var app = LynApp.FromDir(Project("ui/pages/index.lyncs", src));
             new LynAppTester(app).Get("/").AssertOk().AssertSee("no");
         });
+    }
+
+    private static void Tokens()
+    {
+        Test("F30 a token signed for an audience is accepted only for it; leeway accepts one a little past expiry", () =>
+        {
+            Environment.SetEnvironmentVariable("LYN_APP_SECRET", "align-test-secret-0123456789abcdef0123456789");
+            try
+            {
+                var claims = new Dictionary<string, object?> { ["sub"] = 7 };
+                string forBilling = Lyn.Auth.LynAuth.SignToken("invite", claims, 600, audience: "billing");
+                AssertEqual(7, Convert.ToInt32(Lyn.Auth.LynAuth.VerifyToken("invite", forBilling, audience: "billing")!["sub"]));
+                AssertTrue(Lyn.Auth.LynAuth.VerifyToken("invite", forBilling) is null, "asked for no audience");
+                AssertTrue(Lyn.Auth.LynAuth.VerifyToken("invite", forBilling, audience: "reports") is null, "another audience");
+                AssertTrue(Lyn.Auth.LynAuth.VerifyToken("other", forBilling, audience: "billing") is null, "another purpose");
+                string plain = Lyn.Auth.LynAuth.SignToken("invite", claims, 600);
+                AssertTrue(Lyn.Auth.LynAuth.VerifyToken("invite", plain, audience: "billing") is null, "a token for nobody in particular");
+                AssertTrue(Lyn.Auth.LynAuth.VerifyToken("invite", plain) is not null);
+                // A claim can't set the audience
+                string forged = Lyn.Auth.LynAuth.SignToken("invite", new Dictionary<string, object?> { ["_audience"] = "billing" }, 600);
+                AssertTrue(Lyn.Auth.LynAuth.VerifyToken("invite", forged, audience: "billing") is null, "_audience from the claims");
+                string api = Lyn.Auth.LynAuth.IssueToken(claims, 600, audience: "mobile");
+                AssertTrue(Lyn.Auth.LynAuth.VerifyToken(api) is null);
+                AssertTrue(Lyn.Auth.LynAuth.VerifyToken(Lyn.Auth.LynAuth.ApiPurpose, api, "mobile") is not null);
+
+                string shortLived = Lyn.Auth.LynAuth.SignToken("invite", claims, 1);
+                Thread.Sleep(2100);
+                AssertTrue(Lyn.Auth.LynAuth.VerifyToken("invite", shortLived) is null, "expired");
+                AssertTrue(Lyn.Auth.LynAuth.VerifyToken("invite", shortLived, leewaySeconds: Lyn.Auth.LynAuth.ClockLeeway) is not null, "within the leeway");
+                Lyn.Auth.LynAuth.RevokeToken(shortLived);
+                AssertTrue(Lyn.Auth.LynAuth.VerifyToken("invite", shortLived, leewaySeconds: Lyn.Auth.LynAuth.ClockLeeway) is null, "revoked, also within the leeway");
+            }
+            finally { Environment.SetEnvironmentVariable("LYN_APP_SECRET", null); }
+        });
+        LynReset.All();
     }
 }
