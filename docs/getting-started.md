@@ -84,7 +84,7 @@ Available scaffolding presets:
 - *(default)* — Full-stack starter with `lyn.json`, `public/style.css`, `ui/pages/layout.lyncs`, and an interactive `ui/pages/index.lyncs`.
 - `--minimal` — Compact single-page starter with `lyn.json`, `layout.lyncs`, and `index.lyncs`.
 - `--api` — JSON API starter with `lyn.json` and `ui/api/health.lyncs` (`GET /api/ping`).
-- `--saas` — Full-stack starter plus `ui/api/health.lyncs` ready for adding `[Auth]`, `[Permission]`, and `[Admin]` routes.
+- `--saas` — Full-stack starter plus `ui/api/health.lyncs`, a SQLite connection in `src/LynStartup.cs`, and a `/projects` CRUD page with its migration (`lyncs migrate` creates the table).
 
 Here is the exact folder structure created by `./bin/lyncs new hello-lyn`:
 

@@ -196,7 +196,28 @@ public Dict ping() {
 """, Encoding.UTF8);
         }
 
+        if (preset == "saas")
+        {
+            // A database, and a Projects page with its migration (what make:crud writes)
+            Directory.CreateDirectory(Path.Combine(dir, "src"));
+            File.WriteAllText(Path.Combine(dir, "src", "LynStartup.cs"), """
+using System.IO;
+using Lyn.Db;
+using Lyn.Http;
+
+public static class LynStartup
+{
+    public static void Configure(LynApp app) =>
+        LynDb.Connect(Path.Combine(app.Config.Root, "data", "app.sqlite"));
+}
+
+""", Encoding.UTF8);
+            int made = CmdMakeCrud(new[] { "projects", dir, "--fields=name:string,plan:string" }, TextWriter.Null, stderr);
+            if (made != 0) return made;
+        }
+
         stdout.WriteLine($"Created Lyn C# ({preset}) app in {dir}");
+        if (preset == "saas") stdout.WriteLine($"Then: lyncs migrate {target}   (creates the projects table for /projects)");
         stdout.WriteLine($"Run: lyncs serve {target}");
         return 0;
     }

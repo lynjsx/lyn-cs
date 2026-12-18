@@ -666,6 +666,28 @@ public static class AlignTests
         });
         LynReset.All();
 
+        Test("F42 `lyncs new --saas` makes a database app with a Projects CRUD page that works after `lyncs migrate`", () =>
+        {
+            string dir = Path.Combine(MakeTempDir("lyncs_saas_"), "app");
+            var made = Cli("new", dir, "--saas");
+            AssertEqual(0, made.Code, made.Err);
+            AssertContains(made.Out, "lyncs migrate");
+            AssertEqual(0, Cli("check", dir).Code);
+            var up = Cli("migrate", dir);
+            AssertEqual(0, up.Code, up.Err);
+            AssertContains(up.Out, "_create_projects");
+            LynReset.All();
+            var app = LynApp.FromDir(dir);
+            AssertTrue(app.RunStartup());
+            var t = new LynAppTester(app);
+            t.Get("/projects").AssertOk().AssertSee("<h1>Projects</h1>");
+            t.Rpc("createProject", new Dictionary<string, object?> { ["name"] = "Apollo", ["plan"] = "pro" }).AssertOk();
+            AssertEqual(1L, Lyn.Db.LynDb.Table("projects").Count());
+            t.Get("/api/ping").AssertOk();
+            app.Project.Dispose();
+        });
+        LynReset.All();
+
         Test("F42 make:model --migration, make:migration and make:job write code that compiles with the app", () =>
         {
             string dir = Project("src/LynStartup.cs", DbStartup, "lyn.json", "{}",

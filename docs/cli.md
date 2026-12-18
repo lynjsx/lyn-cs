@@ -83,7 +83,7 @@ Creates a ready-to-run project directory containing `lyn.json`, `public/style.cs
 ./bin/lyncs new my-app           # Full-stack starter (layout + interactive index)
 ./bin/lyncs new tiny-app --minimal
 ./bin/lyncs new my-api --api     # JSON API starter with GET /api/ping
-./bin/lyncs new my-saas --saas   # Full-stack UI + GET /api/ping API starter
+./bin/lyncs new my-saas --saas   # + SQLite in src/LynStartup.cs, /projects CRUD page and its migration (run lyncs migrate)
 ```
 
 ### `lyncs make:component` and `lyncs make:page`
