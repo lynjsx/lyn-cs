@@ -53,6 +53,7 @@ public static class AlignTests
     public static void Run()
     {
         Suite("Alignment: only what browser code calls is an RPC (F04)", RpcExposure);
+        Suite("Alignment: two server functions or components with one name (F04, F32)", SameNames);
         Suite("Alignment: the sqlite3 CLI driver binds values (F19)", SqliteBinding);
         Suite("Alignment: queue and schedule commands load the app (F25, F26, F42)", Workers);
         Suite("Alignment: forms (F07)", Forms);
@@ -63,6 +64,36 @@ public static class AlignTests
         Suite("Alignment: generators and migrate (F21, F42)", Generators);
         Suite("Alignment: OAuth callback (F31)", OAuth);
         Suite("Alignment: model dirty tracking (F22)", DirtyTracking);
+    }
+
+    private static void SameNames()
+    {
+        const string Guarded = "[Permission(\"wipe.all\")]\npublic string wipe() {\n    return \"GUARDED\";\n}\n\npublic LynNode GuardedBox() {\n    return <button onClick={() => { wipe(); }}>a</button>;\n}\n";
+        const string Open = "public string wipe() {\n    return \"OPEN\";\n}\n\npublic LynNode OpenBox() {\n    return <button onClick={() => { wipe(); }}>z</button>;\n}\n";
+        const string Page = "public LynNode Home() {\n    return <p>home</p>;\n}\n";
+
+        string Refused(params string[] files)
+        {
+            try { LynApp.FromDir(Project(files)); }
+            catch (LynErrors.CompileError e) { return e.Message; }
+            return "";
+        }
+
+        Test("an open function can't take the place of a guarded one, whichever file comes first", () =>
+        {
+            AssertContains(Refused("ui/pages/index.lyncs", Page, "ui/api/a.lyncs", Guarded, "ui/api/z.lyncs", Open), "wipe() is also defined at");
+            AssertContains(Refused("ui/pages/index.lyncs", Page, "ui/api/a.lyncs", Open, "ui/api/z.lyncs", Guarded), "wipe() is also defined at");
+        });
+        Test("the same within one file: two overloads are one name for the browser", () =>
+            AssertContains(Refused("ui/pages/index.lyncs", Page, "ui/api/a.lyncs", Guarded + "\npublic string wipe(int id) {\n    return \"OPEN\";\n}\n"), "wipe() is also defined at"));
+        Test("two components with one name", () =>
+            AssertContains(Refused("ui/pages/index.lyncs", Page, "ui/components/home.lyncs", Page), "<Home> is also defined at"));
+        Test("public helpers that only their own files call may share a name", () =>
+            AssertEqual("", Refused("ui/pages/index.lyncs", Page, "ui/api/a.lyncs", "public string slug() {\n    return \"a\";\n}\n", "ui/api/b.lyncs", "public string slug() {\n    return \"b\";\n}\n")));
+        Test("private functions and endpoints may share a name", () =>
+            AssertEqual("", Refused("ui/pages/index.lyncs", Page,
+                "ui/api/a.lyncs", "private string slug() {\n    return \"a\";\n}\n\n[Route(\"/api/a\")]\npublic string index() {\n    return slug();\n}\n",
+                "ui/api/b.lyncs", "private string slug() {\n    return \"b\";\n}\n\n[Route(\"/api/b\")]\npublic string index() {\n    return slug();\n}\n")));
     }
 
     private static void RpcExposure()
