@@ -4,7 +4,7 @@
 
 Write reactive UI components as typed C# methods with JSX-style markup (`.lyncs`), compiled in-process by the .NET SDK's Roslyn compiler into collectible `AssemblyLoadContext`s with sub-second hot reload. Server RPCs auto-await with no `async`/`await` boilerplate, `call()` tracks external requests & multipart file uploads (`progress`), `live()` pushes real-time database updates over ETag `304`, SSE, Redis, or Mercure, and every full-stack battery ships in-box: SQLite3 + ADO.NET Query Builder, Migrations & ActiveRecord ORM, Cache (Memory/File/Redis), Local & pure-C# AWS SigV4 S3 Storage, Mailer (SMTP STARTTLS/SSL + Resend/Postmark + `.lyncs` HTML emails), Durable Job Queue with live progress, Cron Scheduler, OAuth 2.0 PKCE, `--split` Microservices, Pre-built UI Kit (`DataTable`, `VirtualList`, `Pagination`, `CrudPanel`), LSP 3.17 (`lyncs lsp`), headless E2E testing (`LynAppTester` & `BrowserSession`), an auto-discovered Application Admin Console (`/_lyn/admin`) with CSV Import & Granular RBAC Permission Objects, **Lyn Studio** (`/_lyn/studio`), and a zero-dependency **ASP.NET Core & Razor** adapter.
 
-- **LynJSX Ecosystem Umbrella**: https://lynjsx.com (Lyn PHP, Lyn Rails, Lyn Go, Lyn Perl, Lyn Python, Lyn Java, **Lyn C#**)
+- **LynJSX Ecosystem Umbrella**: https://lynjsx.com (Lyn PHP, Lyn Ruby, Lyn Go, Lyn Perl, Lyn Python, Lyn Java, **Lyn C#**)
 - **Website & Docs**: https://lynjsx.com/cs · https://lynjsx.com/cs/docs · https://lynjsx.com/cs/docs/snippets · [llms.txt](llms.txt) (https://lynjsx.com/cs/llms.txt)
 - **Repository**: https://github.com/lynjsx/lyn-cs
 - **NuGet / CLI**: `Lyn.Cs` & `Lyn.Cs.Cli` (`lyncs`)
