@@ -225,6 +225,10 @@ The compiler reports each of these with its line, when browser code reads the va
 - An event handler that assigns to a value computed from state: change the state instead.
 - Conditions that depend on each other in too many ways for the compiler to tell what the server may send (hundreds of them, each built on the ones before): compute some of them before the first `if` that reads state, or split the component.
 
+### Props Are Fixed When the Page Renders
+
+When the parent's state changes, a child component doesn't get a new value: `<Badge label={"n" + count} />` shows the first `count` until the page is loaded again. Share a value that changes with `context()`, give the child state of its own, or write its markup in the parent.
+
 ### Nested Data in JSX (Lists Inside a `Dict`, Typed `context()`, Conditional Elements)
 
 JSX expressions are C# on the server, so a value read with `get(...)` is an `object?`: helpers such as `map` and `any` can't tell what it holds, and Roslyn reports `CS0411: The type arguments for method 'LynBase.map<T, R>(...)' cannot be inferred`. Tell it the type, and use `?:` (not `&&`) to show an element or nothing:
