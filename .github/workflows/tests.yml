@@ -51,5 +51,7 @@ jobs:
           npm ci --no-audit --no-fund
           node runtime/build.mjs
           git diff --exit-code -- runtime/dist
+      - name: live() in several tabs
+        run: node tests/live_tabs.mjs
       - name: Tests
         run: dotnet run --project tests/Lyn.Cs.Tests/Lyn.Cs.Tests.csproj -c Release

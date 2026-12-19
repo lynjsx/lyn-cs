@@ -836,9 +836,11 @@ public sealed class LynApp
             }, Array.Empty<byte>());
         }
 
+        // The cursor first: an event that comes between the two reads is in the next answer too, not lost
+        long upTo = Project.LiveHub.Cursor;
         var events = Project.LiveHub.Since(afterCursor, channels);
         return LynResponse.Json(
-            new Dictionary<string, object?> { ["cursor"] = Project.LiveHub.Cursor, ["events"] = events },
+            new Dictionary<string, object?> { ["cursor"] = upTo, ["events"] = events },
             200,
             new Dictionary<string, string> { ["ETag"] = etag, ["Cache-Control"] = "private, no-cache" });
     }
