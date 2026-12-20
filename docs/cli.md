@@ -77,7 +77,7 @@ To inspect your installed version or print help:
 
 ### `lyncs new <app-name> [preset]`
 
-Creates a ready-to-run project directory containing `lyn.json`, `public/style.css`, `ui/pages/`, `ui/api/`, and a `.gitignore` that keeps `.env` files, keys (`*.pem`, `*.key`), SQLite databases, `.lyn-cache/`, `storage/`, `bin/` and `obj/` out of Git (an existing `.gitignore` is left alone):
+Creates a ready-to-run project directory containing `lyn.json`, `public/style.css`, `ui/pages/`, `ui/api/`, and a `.gitignore` that keeps `.env` files, keys (`*.pem`, `*.key`), SQLite databases, `.lyn-cache/`, `storage/`, `bin/` and `obj/` out of Git (an existing `.gitignore` is left alone). It also writes `.vscode/` with options to [debug in VS Code](studio-lsp-testing.md#debug-in-vs-code); files that are there already stay:
 
 ```bash
 ./bin/lyncs new my-app           # Full-stack starter (layout + interactive index)
@@ -127,11 +127,12 @@ Starts `Lyn.Http.DevServer` (zero-dependency HTTP/1.1 + SSE server built on `Tcp
 | --- | --- | --- |
 | `[dir]` or `--dir <path>` | `.` | Project root containing `lyn.json` |
 | `--host <ip>` | `127.0.0.1` | Bind IP address (use `0.0.0.0` inside containers) |
-| `--port <num>` | `8085` | HTTP port number |
+| `--port <num>` | `8085` | HTTP port number. When another server has it, the command says so and exits `1` |
 | `--prod` | `false` | Marks environment production (disables hot reload and Studio; requires a `LYN_APP_SECRET` of at least 32 bytes and fail-closed Admin) |
 | `--admin` | `false` | Forces `/_lyn/admin` enabled (also enabled automatically in dev when `[Admin]` routes exist) |
 | `--service` | `false` | Service-only microservice node; requires `LYN_SERVICE_SECRET` to verify signed calls |
 | `--worker` | `false` | Also work the queue and run due scheduled tasks in this process |
+| `--reuse` | `false` | Exit `0` when this project's dev server already runs on the port (VS Code's task uses it). Another project or program there is still an error |
 | `--split=<name>=<url>,...` | *(none)* | Registers remote microservice targets (e.g. `--split=billing=http://127.0.0.1:8091`) |
 | `--split` / `--split=<name>,...` | *(none)* | Starts each `[Service]` (all, or the ones named) as a child `lyncs serve --service` (`--replicas=N`, `--split-port=P`) |
 

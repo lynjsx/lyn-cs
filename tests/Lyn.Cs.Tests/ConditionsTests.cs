@@ -232,8 +232,8 @@ public static class ConditionsTests
             string plain = System.Text.RegularExpressions.Regex.Replace(body, @"(level|next) = state\((.*)\);", "$1 = $2;");
             AssertTrue(plain != body, "a plain form");
             AssertEqual(Js(plain, signature), Js(body, signature), "the browser's code: " + body);
-            // (each app has its own nonces and file versions)
-            string Page(string b, string q) { string h = BodyOf(b, signature, q); int at = h.IndexOf("<body", StringComparison.Ordinal); return System.Text.RegularExpressions.Regex.Replace(h[Math.Max(at, 0)..], @"(nonce=""|\?v=|data-csrf="")[^""&]*", "$1"); }
+            // (each app has its own nonces, file versions and source maps, which name its folder)
+            string Page(string b, string q) { string h = BodyOf(b, signature, q); int at = h.IndexOf("<body", StringComparison.Ordinal); return System.Text.RegularExpressions.Regex.Replace(h[Math.Max(at, 0)..], @"(nonce=""|\?v=|data-csrf="")[^""&]*|(//# source\w+=).*", "$1$2"); }
             foreach (string q in queries.Prepend("")) AssertEqual(Page(plain, q), Page(body, q), "the page: " + body);
         }
 

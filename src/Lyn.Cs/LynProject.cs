@@ -21,7 +21,11 @@ public sealed class LynProject : IDisposable
         string Name, object Instance, MethodInfo Method, string Js, JsEmitter.CompMeta? Meta,
         string File, int Line, Analyzer.RouteAnn? Route, Analyzer.AuthAnn? Auth,
         List<Analyzer.PermissionAnn> Permissions, List<Analyzer.Param> Params, Analyzer.RateLimitAnn? RateLimit = null,
-        IReadOnlyList<Http.ILynMiddleware>? Middlewares = null);
+        IReadOnlyList<Http.ILynMiddleware>? Middlewares = null)
+    {
+        /// <summary>Js with a source map, which the dev server sends to the local developer (null: none).</summary>
+        internal string? DebugJs { get; init; }
+    }
 
     public sealed record PageRoute(
         string Pattern, Regex Regex, List<string> ParamNames, string Comp,
@@ -155,6 +159,22 @@ public sealed class LynProject : IDisposable
         catch { return 0L; }
     }
 
+    /// <summary>Tests: build as if a debugger were attached.</summary>
+    internal static bool BuildForDebugger { get; set; }
+
+    /// <summary>Which project this is, for `lyncs serve --reuse`: a hash, so the answer doesn't say where it is on disk.</summary>
+    internal static string ProjectId(string root)
+    {
+        // The same folder through a link is the same project
+        string full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root)), dir = Path.GetPathRoot(full) ?? "/";
+        foreach (string part in full[dir.Length..].Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries))
+        {
+            dir = Path.Combine(dir, part);
+            try { dir = Directory.ResolveLinkTarget(dir, true)?.FullName ?? dir; } catch (IOException) { } catch (UnauthorizedAccessException) { }
+        }
+        return FileCompiler.Sha1Hex("lyn-project:" + dir)[..16];
+    }
+
     public void Rebuild()
     {
         lock (_sync)
@@ -178,6 +198,7 @@ public sealed class LynProject : IDisposable
             }
 
             int buildId = Interlocked.Increment(ref _buildSeq);
+            bool forDebugger = Config.Dev && (System.Diagnostics.Debugger.IsAttached || BuildForDebugger);
             var hashes = new List<string>();
             var sources = new List<(string FileName, string SourceCode)>();
             var byClass = new Dictionary<string, FileCompiler.CompiledFile>(StringComparer.Ordinal);
@@ -189,11 +210,13 @@ public sealed class LynProject : IDisposable
                 _fileMtimes[p] = Mtime(p);
                 string cls = $"F_{buildId}_{++seq}_{FileCompiler.Sha1Hex(p)[..8]}";
                 var cf = FileCompiler.CompileFile(p, cls, rpcNames);
+                if (Config.Dev) FileCompiler.AddSourceMaps(cf, rpcNames);
+                if (forDebugger) cf.AddLineDirectives();
                 _compiledFiles[p] = cf;
                 hashes.Add(cf.Hash);
                 sources.Add((cls + ".cs", cf.CSharpCode));
                 byClass[cls] = cf;
-                LynSourceMap.Register(cf.FullClassName, cf.File, DisplayPath(p), cf.LineMap);
+                LynSourceMap.Register(cf.FullClassName, cf.File, DisplayPath(p), cf.LineMap, cf.LineDirectives);
                 _sourceMapped.Add(cf.FullClassName);
             }
 
@@ -212,7 +235,7 @@ public sealed class LynProject : IDisposable
                 }
             }
 
-            var compiled = RoslynCompiler.Compile($"LynCompiled_{buildId}", sources, byClass);
+            var compiled = RoslynCompiler.Compile($"LynCompiled_{buildId}", sources, byClass, forDebugger);
             UnloadContext();
             _currentLoadContext = compiled.LoadContext;
             _currentAssembly = compiled.Assembly;
@@ -245,7 +268,7 @@ public sealed class LynProject : IDisposable
                     _components[cd.Name] = new CompEntry(
                         cd.Name, instance, method, js ?? "", meta, path, cd.Line,
                         cd.Route, cd.Auth, cd.Permissions, cd.Params, cd.RateLimit,
-                        CreateMiddlewares(type, cd.Name, cd.Line, cd.Middlewares, path));
+                        CreateMiddlewares(type, cd.Name, cd.Line, cd.Middlewares, path)) { DebugJs = cf.DebugJs.GetValueOrDefault(cd.Name) };
 
                     if (cd.Route is not null)
                     {
@@ -676,7 +699,16 @@ public sealed class LynProject : IDisposable
 
     public string RuntimeScriptsForCtx(ComponentContext ctx, bool spa, List<string>? layouts)
     {
+        bool debug = Config.Dev && ctx.Request is { LocalDeveloper: true };
+        var mapped = new List<string>();
+        var plainJs = new StringBuilder();
         var compJs = new StringBuilder();
+        void Send(CompEntry entry)
+        {
+            compJs.Append(entry.Js);
+            if (debug && entry.DebugJs is not null) mapped.Add(entry.DebugJs);
+            else plainJs.Append(entry.Js);
+        }
         var seen = new HashSet<string>(StringComparer.Ordinal);
         var queue = new Queue<string>(ctx.UsedComponents);
         while (queue.Count > 0)
@@ -685,7 +717,7 @@ public sealed class LynProject : IDisposable
             if (!seen.Add(name)) continue;
             if (_components.TryGetValue(name, out var entry) && !string.IsNullOrEmpty(entry.Js))
             {
-                compJs.Append(entry.Js);
+                Send(entry);
                 if (entry.Meta is not null)
                 {
                     foreach (var m in entry.Meta.Modules) ctx.Modules.Add(m);
@@ -701,7 +733,7 @@ public sealed class LynProject : IDisposable
             if (compJs.ToString().Contains($"__pe.comp({LynJson.Quote(entry.Name)}", StringComparison.Ordinal))
             {
                 seen.Add(entry.Name);
-                compJs.Append(entry.Js);
+                Send(entry);
                 if (entry.Meta is not null)
                 {
                     foreach (var m in entry.Meta.Modules) ctx.Modules.Add(m);
@@ -719,8 +751,8 @@ public sealed class LynProject : IDisposable
         }
 
         return BrowserRuntime.RuntimeTags(
-            ctx.Modules, ctx.CsHelpers, compJs.ToString(),
-            Config.AssetBase, Config.Dev, spa, ctx.Islands.Count > 0, stateHtml);
+            ctx.Modules, ctx.CsHelpers, plainJs.ToString(),
+            Config.AssetBase, Config.Dev, spa, ctx.Islands.Count > 0, stateHtml, mapped);
     }
 
     private string BuildPermissionsMeta(object? user)

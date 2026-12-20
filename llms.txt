@@ -66,6 +66,7 @@ public LynNode Home() {
 - **Nested data in JSX**: `(List<object?>)get(row, "tags")` or `List<Dict> cart = context("cart", new List<Dict>())` before `map(...)`; `cond ? <p/> : null`, never `cond && <p/>` (C# needs bools).
 - **Use C# interpolated strings `$"..."`** (NOT JS backtick template literals) inside `.lyncs` files — the compiler emits JS template literals automatically in browser code.
 - **Use `dict(k1, v1, ...)` / `list(a, b, ...)` / `new List<Dict> { ... }`** and `__pe.cs.*` helpers (`get`, `size`, `str`, `toInt`, `eq`, `ne`, `truthy`, `upper`, `lower`, `trim`, `contains`, `map`, `filter`, `sortBy`, `slice`, `concat`, `withKey`, `without`, `ceilDiv`, `range`, `formatNumber`, `zIndex`, `isAllowed`) in reactive expressions and handlers. Server-only classes (`new SqlConnection()`, `new FileStream()`) in browser handlers are compile-time errors.
+- **Debug in VS Code**: `lyncs new` writes `.vscode/` with "Lyn: full stack", "Lyn: server only" (`lyncs serve` under the .NET debugger, port 8090) and "Lyn: browser only" (`lyncs serve --reuse`, port 8085, breakpoints in event handlers). Dev pages carry inline source maps for a browser on the same computer; production has none.
 - **Security defaults enforced at compile & runtime**:
   - Lowercase `onclick={expr}` and `srcdoc={expr}` are **compile errors** — always use camelCase `onClick={...}`.
   - `{text}` is always HTML-escaped. Trusted HTML requires `<div html={trustedHtml} />` (empty element, no children).

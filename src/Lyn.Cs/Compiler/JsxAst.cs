@@ -31,6 +31,10 @@ public sealed class JsxAttr
     public string Kind { get; }
     public string Value { get; }
 
+    /// <summary>Where an "expr" value stands in the source.</summary>
+    internal sealed record Place(int From, int To, int Line);
+    internal Place? At { get; init; }
+
     public JsxAttr(string name, string kind, string value)
     {
         Name = name;

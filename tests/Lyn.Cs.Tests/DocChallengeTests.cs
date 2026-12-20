@@ -32,7 +32,7 @@ public static class DocChallengeTests
         return m;
     }
 
-    private static string? RepoRoot()
+    internal static string? RepoRoot()
     {
         for (string? d = AppContext.BaseDirectory; d is not null; d = Path.GetDirectoryName(d))
             if (File.Exists(Path.Combine(d, "runtime", "build.mjs")) && Directory.Exists(Path.Combine(d, "src", "Lyn.Cs"))) return d;
@@ -726,7 +726,7 @@ public static class DocChallengeTests
                 """);
         });
 
-        // Three islands; their code in one <script data-lyn-components> each (as a debugging server writes it), and
+        // Three islands; their code in one <script data-lyn-components> each (as the dev server writes it), and
         // the second's throws outside its __lyn.guard(), where the guard can't catch it
         string[] threeIslands = { "lyn.json", "{\"navigation\":\"spa\"}",
             "ui/pages/index.lyncs", "public LynNode Home() => <div><Ca /><Cb /><Cc /></div>;\n",
@@ -736,15 +736,14 @@ public static class DocChallengeTests
             "ui/components/Cc.lyncs", "public LynNode Cc() {\n    var n = state(0);\n    return (<button class=\"c\" onClick={() => { n = n + 1; }}>{n}</button>);\n}\n" };
         static string BreakSecondScript(string body)
         {
-            var m = Regex.Match(body, "<script data-lyn-components>\n(.*?)\n</script>\n", RegexOptions.Singleline);
-            AssertTrue(m.Success, "the page has its components' script");
-            string[] parts = Regex.Split(m.Groups[1].Value, "(?=__lyn\\.guard\\()");
-            AssertEqual(4, parts.Length, "the runtime's part, then one per component");
-            AssertTrue(parts[2].StartsWith("__lyn.guard(\"Cb\"", StringComparison.Ordinal), parts[2]);
-            var scripts = new StringBuilder();
-            foreach (string code in new[] { parts[0] + parts[1], "throw new Error('Cb is broken');\n" + parts[2], parts[3] })
-                scripts.Append("<script data-lyn-components>\n").Append(code).Append("\n</script>\n");
-            return body.Remove(m.Index, m.Length).Insert(m.Index, scripts.ToString());
+            const string tag = "<script data-lyn-components>";
+            string[] parts = body.Split(tag);
+            foreach (string name in new[] { "Ca", "Cb", "Cc" })
+                AssertEqual(1, parts.Count(p => p.Contains($"__lyn.guard(\"{name}\"", StringComparison.Ordinal)), name + " has a script");
+            int second = Array.FindIndex(parts, p => p.Contains("__lyn.guard(\"Cb\"", StringComparison.Ordinal));
+            AssertTrue(!parts[second].Contains("__lyn.guard(\"Ca\"", StringComparison.Ordinal) && !parts[second].Contains("__lyn.guard(\"Cc\"", StringComparison.Ordinal), "of its own");
+            parts[second] = "throw new Error('Cb is broken');\n" + parts[second];
+            return string.Join(tag, parts);
         }
         const string othersWork = """
             for (const cls of ['a', 'c']) {

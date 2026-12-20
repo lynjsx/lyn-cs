@@ -209,6 +209,7 @@ public sealed class LynApp
     {
         var sw = Stopwatch.StartNew();
         if (Config.Dev) Project.ReloadIfChanged();
+        req.LocalDeveloper = Config.Dev && IsLocalDeveloper(req);
 
         Func<LynRequest, LynResponse> chain = Dispatch;
         for (int i = _middlewares.Count - 1; i >= 0; i--)
@@ -343,7 +344,12 @@ public sealed class LynApp
     private bool StudioAllowed(LynRequest req)
     {
         if (!Config.StudioEnabled()) return false;
-        if (Config.StudioRemote) return true;
+        return Config.StudioRemote || IsLocalDeveloper(req);
+    }
+
+    /// <summary>A request from this computer, not through a proxy and not made by another site's page.</summary>
+    private bool IsLocalDeveloper(LynRequest req)
+    {
         if (!IsLoopback(req.RemoteAddr)) return false;
         foreach (string h in ProxyHeaders) if (req.Header(h) is not null) return false;
         if (!IsLocalHostHeader(req.Header("host"), Config.StudioHosts)) return false;
@@ -407,10 +413,9 @@ public sealed class LynApp
 
         if (path == "/_lyn/hmr")
         {
-            return LynResponse.Json(
-                new Dictionary<string, object?> { ["version"] = Project.VersionHash },
-                200,
-                new Dictionary<string, string> { ["Cache-Control"] = "no-store" });
+            var headers = new Dictionary<string, string> { ["Cache-Control"] = "no-store" };
+            if (req.LocalDeveloper) headers["X-Lyn-Project"] = LynProject.ProjectId(Config.Root);
+            return LynResponse.Json(new Dictionary<string, object?> { ["version"] = Project.VersionHash }, 200, headers);
         }
 
         if (path == Config.RpcPath)

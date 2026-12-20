@@ -216,10 +216,132 @@ public static class LynStartup
             if (made != 0) return made;
         }
 
+        WriteVsCode(Path.Combine(dir, ".vscode"), stdout);
+
         stdout.WriteLine($"Created Lyn C# ({preset}) app in {dir}");
         if (preset == "saas") stdout.WriteLine($"Then: lyncs migrate {target}   (creates the projects table for /projects)");
         stdout.WriteLine($"Run: lyncs serve {target}");
         return 0;
+    }
+
+    /// <summary>Debugging in VS Code (docs/studio-lsp-testing.md, "Debug in VS Code"). Files that are there already stay.</summary>
+    private static void WriteVsCode(string dir, TextWriter stdout)
+    {
+        Directory.CreateDirectory(dir);
+        void Add(string name, string content)
+        {
+            string path = Path.Combine(dir, name);
+            if (File.Exists(path)) stdout.WriteLine($"Kept existing {path}");
+            else File.WriteAllText(path, content, new UTF8Encoding(false));
+        }
+        // The debugger starts this lyncs itself: it doesn't follow a command on the PATH into the .NET process
+        string cli = LynJson.Quote(Path.Combine(AppContext.BaseDirectory, "lyncs.dll"));
+        Add("launch.json", $$"""
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Lyn: full stack (server + browser)",
+      "type": "coreclr",
+      "request": "launch",
+      "program": {{cli}},
+      "args": ["serve", "--port", "8090"],
+      "cwd": "${workspaceFolder}",
+      "console": "internalConsole",
+      "serverReadyAction": {
+        "pattern": "App: +(https?://\\S+)",
+        "action": "startDebugging",
+        "name": "Lyn: browser for full stack"
+      }
+    },
+    {
+      "name": "Lyn: server only",
+      "type": "coreclr",
+      "request": "launch",
+      "program": {{cli}},
+      "args": ["serve", "--port", "8090"],
+      "cwd": "${workspaceFolder}",
+      "console": "internalConsole"
+    },
+    {
+      "name": "Lyn: browser only",
+      "type": "chrome",
+      "request": "launch",
+      "url": "http://127.0.0.1:8085",
+      "webRoot": "${workspaceFolder}",
+      "preLaunchTask": "lyncs serve",
+      "skipFiles": ["**/_lyn/**"]
+    },
+    {
+      "name": "Lyn: browser for full stack",
+      "type": "chrome",
+      "request": "launch",
+      "url": "http://127.0.0.1:8090",
+      "webRoot": "${workspaceFolder}",
+      "presentation": { "hidden": true },
+      "skipFiles": ["**/_lyn/**"]
+    }
+  ]
+}
+
+""");
+        Add("tasks.json", """
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "lyncs serve",
+      "type": "shell",
+      "command": "lyncs serve --reuse",
+      "options": { "cwd": "${workspaceFolder}" },
+      "isBackground": true,
+      "problemMatcher": {
+        "owner": "lyn",
+        "pattern": { "regexp": "^(__lyn_none__)(\\d+)(.*)$", "file": 1, "line": 2, "message": 3 },
+        "background": {
+          "activeOnStart": true,
+          "beginsPattern": "^__lyn_none__$",
+          "endsPattern": "^Lyn C# (\\S+ serving|dev server already running at) "
+        }
+      }
+    }
+  ]
+}
+
+""");
+        Add("settings.json", """
+{
+  "debug.allowBreakpointsEverywhere": true
+}
+
+""");
+    }
+
+    private static bool PortTaken(string host, int port)
+    {
+        try
+        {
+            using var probe = new DevServer(null!, host, port);
+            probe.Bind();
+            return false;
+        }
+        catch (System.Net.Sockets.SocketException e)
+        {
+            // (an address this computer doesn't have, or a port below 1024, says so itself when the server starts)
+            return e.SocketErrorCode == System.Net.Sockets.SocketError.AddressAlreadyInUse;
+        }
+    }
+
+    /// <summary>Whether the server at url is the dev server of the project in root.</summary>
+    private static bool ServesProject(string url, string root)
+    {
+        try
+        {
+            using var http = new HttpClient(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(5) };
+            using var res = http.Send(new HttpRequestMessage(HttpMethod.Get, url + "/_lyn/hmr"), HttpCompletionOption.ResponseHeadersRead);
+            return res.Headers.TryGetValues("X-Lyn-Project", out var ids) && ids.Contains(LynProject.ProjectId(root));
+        }
+        catch (Exception e) when (e is HttpRequestException or TaskCanceledException or IOException) { return false; }
     }
 
     private static int CmdServe(string[] args, TextWriter stdout, TextWriter stderr)
@@ -231,6 +353,7 @@ public static class LynStartup
         bool serviceOnly = false;
         bool enableAdmin = false;
         bool worker = false;
+        bool reuse = false;
         string? splitSpec = null;
         int replicas = 1;
         int? splitPort = null;
@@ -248,6 +371,7 @@ public static class LynStartup
             else if (a == "--admin") enableAdmin = true;
             else if (a == "--service") serviceOnly = true;
             else if (a == "--worker") worker = true;
+            else if (a == "--reuse") reuse = true;
             else if (a == "--split") splitSpec = i + 1 < args.Length && !args[i + 1].StartsWith('-') && LooksLikeSplitSpec(args[i + 1]) ? args[++i] : "*";
             else if (a.StartsWith("--split=", StringComparison.Ordinal)) splitSpec = a[8..];
             else if (a.StartsWith("--replicas=", StringComparison.Ordinal)) replicas = Math.Clamp(int.Parse(a[11..], CultureInfo.InvariantCulture), 1, 8);
@@ -268,6 +392,19 @@ public static class LynStartup
         if (cfg.ServiceOnly && LynService.ServiceSecret() is null)
         {
             stderr.WriteLine("A service node (--service / \"service_only\": true) needs LYN_SERVICE_SECRET to verify callers.");
+            return 1;
+        }
+
+        // Before the app is built and its services start: they would do so for nothing
+        if (port > 0 && PortTaken(host, port))
+        {
+            string at = $"{host}:{port}", url = $"http://{(host == "0.0.0.0" ? "127.0.0.1" : host)}:{port}";
+            if (reuse && ServesProject(url, cfg.Root))
+            {
+                stdout.WriteLine($"Lyn C# dev server already running at {url}");
+                return 0;
+            }
+            stderr.WriteLine($"{at} is already in use by another server: stop it, or choose another port with --port");
             return 1;
         }
 
@@ -1111,6 +1248,7 @@ Usage: lyncs <command> [options]
 Commands:
   new <dir> [--minimal|--api|--saas]    Scaffold a new Lyn C# project
   serve [dir] [--port 8085] [--prod]    Start standalone HTTP server + HMR + Studio + Admin
+                                        (--reuse: fine if this project's dev server already runs there)
               [--service] [--worker]
               [--split | --split=billing,reports | --split=billing=http://host:port] [--replicas=N]
   check [dir] [--format text|json|github] Compile & type-check all .lyncs files via Roslyn

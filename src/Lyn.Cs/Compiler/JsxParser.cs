@@ -327,7 +327,9 @@ public sealed class JsxParser
                     if (exprEnd < 0)
                         throw new LynErrors.CompileError($"Unclosed '{{' in attribute {aName}", _file, LineAt(i), 1);
                     string inner = ScanCSharp(i + 1, exprEnd, false).Trim();
-                    attrs.Add(new JsxAttr(aName, "expr", inner));
+                    int from = i + 1;
+                    while (from < exprEnd && char.IsWhiteSpace(_src[from])) from++;
+                    attrs.Add(new JsxAttr(aName, "expr", inner) { At = new JsxAttr.Place(from, exprEnd, LineAt(from)) });
                     i = exprEnd + 1;
                 }
                 else

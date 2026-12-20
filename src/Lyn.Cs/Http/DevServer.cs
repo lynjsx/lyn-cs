@@ -27,13 +27,19 @@ public sealed class DevServer : IDisposable
         _requestedPort = port;
     }
 
-    public void Start()
+    /// <summary>Takes the address; a SocketException says why that isn't possible.</summary>
+    internal void Bind()
     {
         IPAddress ip = _host is "localhost" or "127.0.0.1" ? IPAddress.Loopback
             : (_host == "0.0.0.0" ? IPAddress.Any : IPAddress.Parse(_host));
         _listener = new TcpListener(ip, _requestedPort);
         _listener.Start();
         Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
+    }
+
+    public void Start()
+    {
+        Bind();
         _cts = new CancellationTokenSource();
         // Without the caller's context: someone signed in with LynAuth.Login at startup isn't every visitor's user
         using (ExecutionContext.SuppressFlow())

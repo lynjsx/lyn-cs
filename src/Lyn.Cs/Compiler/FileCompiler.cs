@@ -15,12 +15,16 @@ public static class FileCompiler
         public string ClassName { get; }
         public string FullClassName { get; }
         public string Hash { get; }
-        public string CSharpCode { get; }
+        public string CSharpCode { get; private set; }
         public Dictionary<string, string> JsComponents { get; }
         public Dictionary<string, JsEmitter.CompMeta> Meta { get; }
         public Analyzer.Analysis Analysis { get; }
         /// <summary>The server functions (of any file) that this file's browser code calls.</summary>
         public HashSet<string> BrowserCalls { get; init; } = new(StringComparer.Ordinal);
+        /// <summary>The code of components with event handlers, with a source map (see JsSourceMap); only when compiled for the dev server.</summary>
+        public Dictionary<string, string> DebugJs { get; internal set; } = new(StringComparer.Ordinal);
+        /// <summary>CSharpCode has #line directives: the debugger and stack traces name the .lyncs file and its lines themselves.</summary>
+        internal bool LineDirectives { get; private set; }
         public int[] LineMap { get; internal set; } = Array.Empty<int>();
 
         public CompiledFile(
@@ -39,6 +43,40 @@ public static class FileCompiler
 
         public int SourceLine(int generatedLine) =>
             generatedLine > 0 && generatedLine < LineMap.Length ? LineMap[generatedLine] : 0;
+
+        /// <summary>
+        /// Puts a #line directive before each line of CSharpCode that LineMap gives another place than the line before it, so
+        /// that a .NET debugger stops on .lyncs lines. Lines inside a string literal can't have one.
+        /// </summary>
+        internal void AddLineDirectives()
+        {
+            if (LineDirectives) return;
+            var code = new StringBuilder();
+            var map = new List<int> { 0 };
+            var strings = CSharpScan.Tokens(CSharpCode).Where(t => t.Kind is CSharpScan.Kind.String or CSharpScan.Kind.Interpolated).ToList();
+            int pos = 0, at = 0, next = 0; // next: the source line the compiler gives this one (0: none)
+            string[] lines = CSharpCode.Split('\n');
+            for (int i = 0; i < lines.Length; i++)
+            {
+                int want = SourceLine(i + 1);
+                while (at < strings.Count && strings[at].End <= pos) at++;
+                bool inString = at < strings.Count && strings[at].Start < pos;
+                if (want != next && !inString)
+                {
+                    code.Append(want == 0 ? "#line hidden" : $"#line {want} \"{File}\"").Append('\n');
+                    map.Add(want);
+                    next = want;
+                }
+                code.Append(lines[i]);
+                if (i < lines.Length - 1) code.Append('\n');
+                map.Add(want);
+                if (next > 0) next++;
+                pos += lines[i].Length + 1;
+            }
+            CSharpCode = code.ToString();
+            LineMap = map.ToArray();
+            LineDirectives = true;
+        }
     }
 
     /// <param name="projectServerFns">The public server functions of the project's other files, which browser code can call too</param>
@@ -61,6 +99,19 @@ public static class FileCompiler
             file, cls, "Lyn.Compiled." + cls, hash, csCode, js.Components, js.Meta, analysis) { BrowserCalls = js.ServerCalls };
         cf.LineMap = BuildLineMap(marks, csCode);
         return cf;
+    }
+
+    /// <summary>Compiles a file's browser code once more, with source maps (CompiledFile.DebugJs), for the dev server.</summary>
+    internal static void AddSourceMaps(CompiledFile cf, IReadOnlySet<string>? projectServerFns = null)
+    {
+        string source = cf.Analysis.RawSource ?? "";
+        if (!JsSourceMap.Usable(source) || !cf.JsComponents.Values.Any(js => js.Contains("(s, p, ", StringComparison.Ordinal))) return;
+        // From the source: emitting a component fills in parts of its plan
+        var analysis = new Analyzer(source, cf.File).Analyze();
+        var (js, handlers) = new JsEmitter(analysis, new CSharpEmitter(analysis, cf.ClassName).Emit().Plans, projectServerFns).EmitMarked();
+        foreach (var (name, marked) in js.Components)
+            if (handlers.TryGetValue(name, out var at) && JsSourceMap.Finish(marked, cf.JsComponents[name], name, cf.File, source, at) is string debug)
+                cf.DebugJs[name] = debug;
     }
 
     public static CompiledFile CompileFile(string path, string? className = null, IReadOnlySet<string>? projectServerFns = null)
