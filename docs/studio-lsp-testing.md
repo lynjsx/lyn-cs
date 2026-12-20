@@ -189,6 +189,111 @@ dotnet run --project tests/Lyn.Cs.Tests/Lyn.Cs.Tests.csproj -c Release
 
 ---
 
+## Debug in VS Code
+
+`lyncs new` writes `.vscode/launch.json`, `tasks.json` and `settings.json`. Open the project folder in VS Code, click left of a line number in a `.lyncs` file to set a breakpoint, open **Run and Debug**, choose an option and press F5:
+
+| Option | Stops in | Port | Starts |
+| --- | --- | --- | --- |
+| **Lyn: full stack (server + browser)** | both | 8090 | `lyncs serve` under the .NET debugger, then Chrome |
+| **Lyn: server only** | C# code that runs on the server: a page's first render, server functions, `src/*.cs` | 8090 | `lyncs serve` under the .NET debugger; open the page yourself |
+| **Lyn: browser only** | event handlers | 8085 | `lyncs serve --reuse` (or the one that already runs), then Chrome |
+
+You need Microsoft's C# extension for server code, and Chrome for browser code. `lyncs` must be on your `PATH` for **browser only**; otherwise write its full path in `tasks.json`.
+
+- **Server options start `lyncs.dll` by its path**: `lyncs new` writes the path on your computer into `launch.json`. Change `program` when you move Lyn, or when a teammate has it elsewhere.
+- **Where a line runs**: set a browser breakpoint on a statement inside a handler, such as `count = count + 1;` in `onClick={() => { ... }}`. A component's body stops on the server only, when the page renders. Expressions in markup and `call(...)` callbacks don't stop in the browser.
+- **One debugger at a time**: if Chrome's DevTools are open too, both VS Code and DevTools stop. Close one of them.
+- **`lyncs serve` keeps running** after you stop **browser only**, so the next start is quick. Close its terminal to stop it.
+- **Source maps are for you only**: the dev server sends them only to a browser on the same computer. They name the `.lyncs` file on disk and contain the code of the event handlers, which the browser has anyway. Pages of `--prod` have none.
+
+For a project that has no `.vscode` folder, add these three files. `.vscode/launch.json` (`program` is `lyncs.dll` in the folder you built or installed Lyn in, such as `src/Lyn.Cs.Cli/bin/Release/net11.0/lyncs.dll`):
+
+```json
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Lyn: full stack (server + browser)",
+      "type": "coreclr",
+      "request": "launch",
+      "program": "/path/to/lyncs.dll",
+      "args": ["serve", "--port", "8090"],
+      "cwd": "${workspaceFolder}",
+      "console": "internalConsole",
+      "serverReadyAction": {
+        "pattern": "App: +(https?://\\S+)",
+        "action": "startDebugging",
+        "name": "Lyn: browser for full stack"
+      }
+    },
+    {
+      "name": "Lyn: server only",
+      "type": "coreclr",
+      "request": "launch",
+      "program": "/path/to/lyncs.dll",
+      "args": ["serve", "--port", "8090"],
+      "cwd": "${workspaceFolder}",
+      "console": "internalConsole"
+    },
+    {
+      "name": "Lyn: browser only",
+      "type": "chrome",
+      "request": "launch",
+      "url": "http://127.0.0.1:8085",
+      "webRoot": "${workspaceFolder}",
+      "preLaunchTask": "lyncs serve",
+      "skipFiles": ["**/_lyn/**"]
+    },
+    {
+      "name": "Lyn: browser for full stack",
+      "type": "chrome",
+      "request": "launch",
+      "url": "http://127.0.0.1:8090",
+      "webRoot": "${workspaceFolder}",
+      "presentation": { "hidden": true },
+      "skipFiles": ["**/_lyn/**"]
+    }
+  ]
+}
+```
+
+`.vscode/tasks.json`:
+
+```json
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "lyncs serve",
+      "type": "shell",
+      "command": "lyncs serve --reuse",
+      "options": { "cwd": "${workspaceFolder}" },
+      "isBackground": true,
+      "problemMatcher": {
+        "owner": "lyn",
+        "pattern": { "regexp": "^(__lyn_none__)(\\d+)(.*)$", "file": 1, "line": 2, "message": 3 },
+        "background": {
+          "activeOnStart": true,
+          "beginsPattern": "^__lyn_none__$",
+          "endsPattern": "^Lyn C# (\\S+ serving|dev server already running at) "
+        }
+      }
+    }
+  ]
+}
+```
+
+`.vscode/settings.json` (VS Code otherwise refuses breakpoints in `.lyncs` files):
+
+```json
+{
+  "debug.allowBreakpointsEverywhere": true
+}
+```
+
+---
+
 ## Common Mistakes & Troubleshooting
 
 **`/_lyn/studio` returns `404` when running inside Docker or behind Nginx**

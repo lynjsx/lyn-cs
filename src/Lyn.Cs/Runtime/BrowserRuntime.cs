@@ -184,7 +184,8 @@ public static class BrowserRuntime
         bool dev,
         bool spa,
         bool hasIslands,
-        string? stateHtml)
+        string? stateHtml,
+        IReadOnlyList<string>? mappedJs = null)
     {
         if (!hasIslands && !spa && !dev && string.IsNullOrEmpty(compJs)) return "";
 
@@ -213,6 +214,9 @@ public static class BrowserRuntime
             inline = EscapeInlineScript(inline);
             sb.Append("<script data-lyn-components>\n").Append(inline).Append("\n</script>\n");
         }
+        // Components with a source map, for the local developer: each is a script of its own, whose lines count from the tag
+        foreach (string js in mappedJs ?? Array.Empty<string>())
+            sb.Append("<script data-lyn-components>").Append(EscapeInlineScript(js)).Append("</script>\n");
         if (!string.IsNullOrEmpty(stateHtml)) sb.Append(stateHtml);
         return sb.ToString();
     }

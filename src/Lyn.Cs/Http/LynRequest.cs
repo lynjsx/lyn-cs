@@ -36,6 +36,9 @@ public sealed class LynRequest
     /// <summary>Set by DevServer when Content-Length is over the limit and the body was not read (answered 413).</summary>
     internal bool DeclaredBodyTooLarge { get; set; }
 
+    /// <summary>From a browser on this computer, not through a proxy (set by LynApp): may get source maps in dev.</summary>
+    internal bool LocalDeveloper { get; set; }
+
     private Dictionary<string, string>? _query;
     private Dictionary<string, string>? _cookies;
     private Dictionary<string, object?>? _jsonMap;

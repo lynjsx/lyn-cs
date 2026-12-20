@@ -56,7 +56,7 @@ public LynNode Home() {
 - **Capitalized method = Component** (`public LynNode Card(...)`), rendered as `<Card prop={val} />`. **Lowercase method = Server function / endpoint** (`public Dict saveTask(string title)`).
 - **No `class` or `namespace` wrapper** in `.lyncs` files — write top-level `using`, fields, attributes, methods, and components directly. The compiler wraps each file in a generated `Lyn.Compiled.* : LynBase` class with `using Dict = Dictionary<string, object?>;` already imported.
 - **Reactive primitives only at component top-level**:
-  - `var x = state(init);` — reactive component state (JSON-serializable scalars, lists, `Dict`).
+  - `var x = state(init);` — reactive component state (JSON-serializable scalars, lists, `Dict`), changed in event handlers. One that the component's body assigns (`string level = state("low"); if (count > 2) level = "high";`) is a derived local instead; assigning it in a handler too is a compile error.
   - `var theme = context("theme", "light");` — shared reactive state across islands.
   - `var items = live(listItems());` or `live("channel", listItems())` — realtime auto-refreshed state.
   - `var req = call("/api/upload", dict("method", "POST", "lazy", true));` — external/upload call exposing `.data`, `.status` (`"idle"`, `"loading"`, `"success"`, `"error"`; not the HTTP code), `.code` (`int`, the last response's HTTP status; `0` before one, while loading, after a network error), `.error`, `.errorData` (a failed response's `data`, or `{ errors }`), `.loading`, `.progress`, and `.run(...)`. `call(() => save())` takes a callback whose value is `.data`.
@@ -66,6 +66,7 @@ public LynNode Home() {
 - **Nested data in JSX**: `(List<object?>)get(row, "tags")` or `List<Dict> cart = context("cart", new List<Dict>())` before `map(...)`; `cond ? <p/> : null`, never `cond && <p/>` (C# needs bools).
 - **Use C# interpolated strings `$"..."`** (NOT JS backtick template literals) inside `.lyncs` files — the compiler emits JS template literals automatically in browser code.
 - **Use `dict(k1, v1, ...)` / `list(a, b, ...)` / `new List<Dict> { ... }`** and `__pe.cs.*` helpers (`get`, `size`, `str`, `toInt`, `eq`, `ne`, `truthy`, `upper`, `lower`, `trim`, `contains`, `map`, `filter`, `sortBy`, `slice`, `concat`, `withKey`, `without`, `ceilDiv`, `range`, `formatNumber`, `zIndex`, `isAllowed`) in reactive expressions and handlers. Server-only classes (`new SqlConnection()`, `new FileStream()`) in browser handlers are compile-time errors.
+- **Debug in VS Code**: `lyncs new` writes `.vscode/` with "Lyn: full stack", "Lyn: server only" (`lyncs serve` under the .NET debugger, port 8090) and "Lyn: browser only" (`lyncs serve --reuse`, port 8085, breakpoints in event handlers). Dev pages carry inline source maps for a browser on the same computer; production has none.
 - **Security defaults enforced at compile & runtime**:
   - Lowercase `onclick={expr}` and `srcdoc={expr}` are **compile errors** — always use camelCase `onClick={...}`.
   - `{text}` is always HTML-escaped. Trusted HTML requires `<div html={trustedHtml} />` (empty element, no children).

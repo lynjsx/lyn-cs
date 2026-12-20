@@ -21,7 +21,11 @@ public static class RoslynCompiler
         protected override Assembly? Load(AssemblyName assemblyName) => null;
     }
 
-    public sealed record CompiledAssembly(Assembly Assembly, CollectibleContext LoadContext, byte[] PeBytes);
+    public sealed record CompiledAssembly(Assembly Assembly, CollectibleContext LoadContext, byte[] PeBytes)
+    {
+        /// <summary>The debug information, when compiled for a debugger (else it is in PeBytes).</summary>
+        internal byte[]? PdbBytes { get; init; }
+    }
 
     public sealed record CompilerDiagnostic(string Id, string Message, string FilePath, int Line, int Column);
 
@@ -50,12 +54,13 @@ public static class RoslynCompiler
     public static CompiledAssembly Compile(
         string assemblyName,
         IReadOnlyList<(string FileName, string SourceCode)> sources,
-        Dictionary<string, FileCompiler.CompiledFile> byClassName)
+        Dictionary<string, FileCompiler.CompiledFile> byClassName,
+        bool forDebugger = false)
     {
         EnsureRoslyn();
         if (_codeAnalysisAsm is not null && _csharpAsm is not null)
         {
-            return CompileInProcess(assemblyName, sources, byClassName);
+            return CompileInProcess(assemblyName, sources, byClassName, forDebugger);
         }
         if (!string.IsNullOrEmpty(_roslynBinCoreDir))
         {
@@ -216,7 +221,8 @@ public static class RoslynCompiler
     private static CompiledAssembly CompileInProcess(
         string assemblyName,
         IReadOnlyList<(string FileName, string SourceCode)> sources,
-        Dictionary<string, FileCompiler.CompiledFile> byClassName)
+        Dictionary<string, FileCompiler.CompiledFile> byClassName,
+        bool forDebugger)
     {
         var ca = _codeAnalysisAsm!;
         var cs = _csharpAsm!;
@@ -289,8 +295,8 @@ public static class RoslynCompiler
             .First(m => m.Name == "Create" && m.GetParameters().Length == 4);
         object compilation = createComp.Invoke(null, new object?[] { assemblyName, treesList, refsArray, compOpts })!;
 
-        // EmitOptions with DebugInformationFormat.Embedded
-        object embeddedPdb = Enum.Parse(debugFmtType, "Embedded");
+        // Debug information in the assembly; for a debugger beside it, which the runtime then hands to the debugger as it loads
+        object embeddedPdb = Enum.Parse(debugFmtType, forDebugger ? "PortablePdb" : "Embedded");
         ConstructorInfo emitCtor = emitOptsType.GetConstructors(BindingFlags.Public | BindingFlags.Instance)
             .First(c => c.GetParameters().Any(p => p.ParameterType == debugFmtType));
         var emitParams = emitCtor.GetParameters();
@@ -311,8 +317,10 @@ public static class RoslynCompiler
         var emParams = emitMethod.GetParameters();
         var emArgs = new object?[emParams.Length];
         emArgs[0] = peStream;
+        using var pdbStream = forDebugger ? new MemoryStream() : null;
         for (int pi = 1; pi < emParams.Length; pi++)
         {
+            if (pdbStream is not null && emParams[pi].Name == "pdbStream") { emArgs[pi] = pdbStream; continue; }
             if (emParams[pi].ParameterType == emitOptsType) emArgs[pi] = emitOpts;
             else emArgs[pi] = emParams[pi].HasDefaultValue ? emParams[pi].DefaultValue : null;
         }
@@ -362,8 +370,9 @@ public static class RoslynCompiler
         byte[] peBytes = peStream.ToArray();
         var ctx = new CollectibleContext(assemblyName);
         peStream.Position = 0;
-        Assembly loaded = ctx.LoadFromStream(peStream);
-        return new CompiledAssembly(loaded, ctx, peBytes);
+        if (pdbStream is not null) pdbStream.Position = 0;
+        Assembly loaded = ctx.LoadFromStream(peStream, pdbStream);
+        return new CompiledAssembly(loaded, ctx, peBytes) { PdbBytes = pdbStream?.ToArray() };
     }
 
     private static readonly Regex CscErrRe = new(@"^(.+?)\((\d+),(\d+)\):\s*error\s+(CS\d+):\s*(.+)$", RegexOptions.Compiled);

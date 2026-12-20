@@ -79,6 +79,7 @@ public static class ConditionsTests
     public static void Run()
     {
         Suite("Conditions: values assigned in if, else and switch", Values);
+        Suite("Conditions: state() variables the body computes", ComputedStates);
         Suite("Conditions: returns", Returns);
         Suite("Conditions: Page.title, Page.head, Page.redirect", PageCalls);
         Suite("Conditions: what the server decides isn't sent", NotSent);
@@ -218,6 +219,107 @@ public static class ConditionsTests
             string source = Page("int n = state(0);\nstring label = \"a\";\nif (n > 0)\n    label = \"b\";\nelse\n{\n    label = missing_thing;\n}\n" + end);
             var e = AssertThrows<LynErrors.CompileError>(() => LynApp.FromDir(NewApp(source)));
             AssertEqual(10, e.Line, e.Message);
+        });
+    }
+
+    private static void ComputedStates()
+    {
+        string end = $"return <div><p class=\"l\">{{level}}</p>{Inc}</div>;";
+
+        // The body with state(...) declarations, and the same one with plain locals
+        static void Same(string body, string signature = "", params string[] queries)
+        {
+            string plain = System.Text.RegularExpressions.Regex.Replace(body, @"(level|next) = state\((.*)\);", "$1 = $2;");
+            AssertTrue(plain != body, "a plain form");
+            AssertEqual(Js(plain, signature), Js(body, signature), "the browser's code: " + body);
+            // (each app has its own nonces, file versions and source maps, which name its folder)
+            string Page(string b, string q) { string h = BodyOf(b, signature, q); int at = h.IndexOf("<body", StringComparison.Ordinal); return System.Text.RegularExpressions.Regex.Replace(h[Math.Max(at, 0)..], @"(nonce=""|\?v=|data-csrf="")[^""&]*|(//# source\w+=).*", "$1$2"); }
+            foreach (string q in queries.Prepend("")) AssertEqual(Page(plain, q), Page(body, q), "the page: " + body);
+        }
+
+        Test("if, else if and else: the server's value, then what state makes of it, as with a plain local", () =>
+        {
+            string body = "int n = state(start);\nstring level = state(\"none\");\nif (n > 1) level = \"high\"; else if (n > 0) { level = \"low\"; }\n" + end;
+            AssertContains(BodyOf(body, "int start = 0", "start=2"), "high");
+            Run(body, "for (const l of ['none', 'low', 'high', 'high']) { assert.strictEqual(T('.l'), l); await click('.inc'); }", "int start = 0");
+            Run(body, "assert.strictEqual(T('.l'), 'high');", "int start = 0", "start=2");
+            Same(body, "int start = 0", "start=1", "start=2");
+        });
+
+        Test("an unconditional assignment, +=, a switch, and a chain of computed values", () =>
+        {
+            string body = "int n = state(0);\nint level = state(1);\nlevel = n * 10;\nlevel += 1;\nstring next = state(\"-\");\nif (level > 10) next = $\"over {level}\";\nreturn <div><p class=\"l\">{level} {next}</p>" + Inc + "</div>;";
+            Shows(body, "1 -", "11 over 11", "21 over 21");
+            Same(body);
+            string cases = "int n = state(0);\nstring level = state(\"\");\nswitch (n) { case 0: level = \"zero\"; break; default: level = \"more\"; break; }\n" + end;
+            Shows(cases, "zero", "more");
+            Same(cases);
+        });
+
+        Test("one that depends on nothing reactive is computed once, on the server", () =>
+        {
+            string body = "string level = state(\"user\");\nif (admin) level = \"admin\";\nreturn <p class=\"l\">{level}</p>;";
+            AssertContains(BodyOf(body, "bool admin = false", "admin=1"), "admin");
+            AssertEqual("", Js(body, "bool admin = false"));
+            Same(body, "bool admin = false", "admin=1");
+            Run("int n = state(0);\nstring level = state(\"user\");\nif (admin) level = \"admin\";\n" + end, "await click('.inc'); assert.strictEqual(T('.l'), 'admin');", "bool admin = false", "admin=1");
+        });
+
+        Test("its declared type stays: var, null, target-typed new(), nullable types, state()", () => Shows("""
+            int n = state(0);
+            var none = state(null);
+            var empty = state();
+            var text = state("x");
+            int? count = state(null);
+            List<int> rows = state(new());
+            if (n > 0) { none = "some"; empty = "full"; text = "y"; count = n; rows = new List<int> { n, n }; }
+            return <div><p class="l">{none}{empty}{text}{count}{rows.Count}</p>
+            """ + Inc + "</div>;", "x0", "somefully12", "somefully22"));
+
+        Test("a secret that only an admin's branch reads isn't sent to a guest", () =>
+        {
+            Guarded("bool isOpen = state(open);\nstring secret = load_secret();\nstring label = state(\"none\");\nif (admin) { if (isOpen) label = secret; }\nreturn <p onClick={() => { isOpen = !isOpen; }}>{label}</p>;");
+            Guarded("bool isOpen = state(open);\nstring secret = load_secret();\nstring label = state(\"none\");\nif (isOpen && admin) label = secret;\nreturn <p onClick={() => { isOpen = !isOpen; }}>{label}</p>;");
+            Guarded("bool isOpen = state(open);\nstring secret = load_secret();\nbool show = state(false);\nif (admin) show = isOpen;\nif (show) return <p>{secret}</p>;\nreturn <button onClick={() => { isOpen = true; }}>x</button>;");
+        });
+
+        Test("assigned in the body and changed in browser code: an error on the body's line", () =>
+        {
+            string[] words = { "state variable \"level\" is computed in the component body and also changed in an event handler", "Change it in one place: compute it in the body, or let handlers change it and compute a second variable from it" };
+            foreach (string change in new[] { "level = 5", "level++", "--level", "level += 2", "if (n > 1) { level = 5; }" })
+                Fails(4, $"int n = state(0);\nint level = state(1);\n\nif (n > 2) level = 3;\nreturn <p onClick={{() => {{ {change}; }}}}>{{level}}</p>;", words);
+            foreach (string change in new[] { "level.Add(1)", "level[0] = 2", "level[0]++" })
+                Fails(3, $"int n = state(0);\nList<int> level = state(new List<int> {{ 1 }});\nif (n > 2) level = new List<int>();\nreturn <p onClick={{() => {{ {change}; }}}}>{{level.Count}}</p>;", words);
+            Fails(4, "int n = state(0);\nint level = state(1);\nif (n > 2)\n    level = 3;\nreturn <div>{n > 0 ? <p onClick={() => { level = 0; }}>{level}</p> : null}" + Inc + "</div>;", words);
+            Fails(2, "string level = state(\"a\");\nif (word == \"x\") level = \"b\";\nreturn <p onClick={() => { level = \"c\"; }}>{level}</p>;", words);
+        });
+
+        Test("the example of docs/components.md", () =>
+        {
+            string level = DocChallengeTests.DocSnippet("components.md", "// ui/components/Level.lyncs");
+            var page = PageOf(LynApp.FromDir(NewApp(level)), "/");
+            if (!HasNode()) return;
+            InBrowser(new() { ["/"] = page }, "for (const t of ['low 0', 'low 1', 'low 2', 'high 3']) { assert.strictEqual($('button').textContent, t); $('button').dispatchEvent({ type: 'click' }); await settle(); }");
+        });
+
+        Test("a handler's own variable of that name, and one that only reads it", () =>
+        {
+            Shows("int n = state(0);\nstring level = state(\"a\");\nList<int> rows = new List<int> { 1 };\nif (n > 0) level = \"b\";\nreturn <div><p class=\"l\">{level}</p><button class=\"inc\" onClick={() => { n = n + count(rows, level => { level = 1; return true; }); }}>+</button></div>;", "a", "b");
+            Run("int n = state(0);\nstring log = state(\"\");\nstring level = state(\"a\");\nif (n > 0) level = \"b\";\nreturn <div><p class=\"l\">{log}</p><button class=\"inc\" onClick={() => { n = n + 1; }}>+</button><button class=\"log\" onClick={() => { log = log + level; }}>log</button></div>;",
+                "await click('.log'); await click('.inc'); await click('.log'); assert.strictEqual(T('.l'), 'ab');");
+        });
+
+        Test("context(), live() and call() variables can still only be changed in handlers", () =>
+        {
+            foreach (string decl in new[] { "int m = context(\"m\", 0);", "int m = live(2);", "var m = call(() => 5);" })
+                Fails(3, "int n = state(0);\n" + decl + "\nif (n > 0) m = 5;\nreturn <p>{m}" + Inc + "</p>;", "`m` is state", "event handlers");
+        });
+
+        Test("the server's own lines keep their numbers", () =>
+        {
+            string source = Page("int n = state(0);\nvar level = state(\n    null\n);\nif (n > 0)\n    level = missing_thing;\n" + end);
+            var e = AssertThrows<LynErrors.CompileError>(() => LynApp.FromDir(NewApp(source)));
+            AssertEqual(9, e.Line, e.Message);
         });
     }
 
@@ -766,7 +868,7 @@ public static class ConditionsTests
         {
             Fails(3, "int n = state(0);\nif (n > 0) {\n    int m = state(1);\n}\nreturn <p>" + Inc + "</p>;", "state()", "top level");
             Fails(3, "int n = state(0);\nif (n > 0) return <p>" + Inc + "</p>;\nint m = state(1);\nreturn <p>{m}</p>;", "state(", "before the first `if`");
-            Fails(3, "int n = state(0);\nint m = state(0);\nif (n > 0) m = 5;\nreturn <p>{m}" + Inc + "</p>;", "`m` is state", "event handlers");
+            Fails(3, "int n = state(0);\nint m = context(\"m\", 0);\nif (n > 0) m = 5;\nreturn <p>{m}" + Inc + "</p>;", "`m` is state", "event handlers");
         });
 
         Test("a handler that assigns to a computed value; a component, children or <body> where the browser renders", () =>

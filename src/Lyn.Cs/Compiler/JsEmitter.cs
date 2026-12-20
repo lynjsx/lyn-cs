@@ -17,6 +17,7 @@ public sealed class JsEmitter
     private readonly Analyzer.Analysis _analysis;
     private readonly Dictionary<string, CSharpEmitter.BindingPlan> _plans;
     private readonly IReadOnlySet<string>? _projectServerFns;
+    private Dictionary<string, List<JsxAttr.Place>>? _marked;
     private readonly HashSet<string> _serverCalls = new(StringComparer.Ordinal);
 
     /// <param name="projectServerFns">The public server functions of the project's other files (RPC names are global)</param>
@@ -30,6 +31,13 @@ public sealed class JsEmitter
     /// <summary>The functions of a file that browser code calls over RPC: public ones that are no [Route] endpoint.</summary>
     public static IEnumerable<string> RpcFunctions(Analyzer.Analysis analysis) =>
         analysis.Functions.Where(f => !f.IsPrivate && f.Route is null).Select(f => f.Name);
+
+    /// <summary>Emit() with marks for a source map in the code of the handlers (see JsSourceMap), and where they stand, by component.</summary>
+    internal (JsResult Js, Dictionary<string, List<JsxAttr.Place>> Handlers) EmitMarked()
+    {
+        _marked = new Dictionary<string, List<JsxAttr.Place>>(StringComparer.Ordinal);
+        return (Emit(), _marked);
+    }
 
     public JsResult Emit()
     {
@@ -99,6 +107,7 @@ public sealed class JsEmitter
             serverFns,
             serverOnlyFns);
         c2j.UseFlow(flow);
+        if (_marked is not null) c2j.MarkedHandlers = _marked[comp.Name] = new List<JsxAttr.Place>();
 
         var modules = new SortedSet<string>(StringComparer.Ordinal);
         var defParts = new List<string>();
@@ -155,7 +164,7 @@ public sealed class JsEmitter
         {
             var evs = plan.Events.Select(ev =>
             {
-                var h = c2j.Bound(ev.Code, ev.Exit, ev.Mark, () => c2j.EmitHandler(ev.Code.Text, ev.Event == "mount" ? "el" : "e"));
+                var h = c2j.Bound(ev.Code, ev.Exit, ev.Mark, () => c2j.EmitHandler(ev.Code.Text, ev.Event == "mount" ? "el" : "e", ev.At));
                 return $"{{ el: {ev.El}, event: {LynJson.Quote(ev.Event)}, fn: {h.Code} }}";
             });
             defParts.Add($"events: [ {string.Join(", ", evs)} ]");

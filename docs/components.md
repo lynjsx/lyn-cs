@@ -13,7 +13,7 @@ You only need basic C# (variables, methods, `if`/`else`, lists, dictionaries) an
 | **Component** | A capitalized C# method returning `LynNode` (e.g. `public LynNode TodoList()`). Rendered like an HTML tag: `<TodoList />`. |
 | **JSX** | HTML-like markup written directly inside C# methods: `<p>Hello {name}</p>`. Lyn parses and compiles it into fast HTML rendering. |
 | **Prop** | An input parameter passed to a component, written like an HTML attribute: `<Badge label="New" tone="ok" />`. |
-| **State** | A variable created with `state(initialValue)`. When reassigned in an event handler, Lyn updates only the DOM nodes that depend on it. |
+| **State** | A variable created with `state(initialValue)`. When reassigned in an event handler, Lyn updates only the DOM nodes that depend on it. One that the component's body assigns is a derived local instead. |
 | **Derived local** | A plain variable computed from state (`int doubled = count * 2;`). Recomputed automatically in the browser whenever its input state changes. |
 | **Event handler** | A C# lambda attached to a camelCase event prop (`onClick={() => { ... }}`) that compiles to browser JavaScript. |
 | **Server function (RPC)** | A lowercase `public` C# method called from an event handler. Runs on the .NET server; the browser posts to `/_lyn/rpc` and awaits the result automatically. |
@@ -135,8 +135,33 @@ public LynNode Counter(int start = 0) {
 - **JSON-serializable values**: State is embedded as JSON for hydration, so use `int`, `long`, `double`, `bool`, `string`, `null`, `List<T>`, and `Dict` (`Dictionary<string, object?>`). Never put a `DbConnection` or `Stream` in state.
 - **Reassign to trigger updates**: Update state with assignment (`count = count + 1`, `items = concat(items, newItem)`, `item = withKey(item, "done", true)`). Never mutate a list in-place (`items.Add(...)`) inside a browser handler.
 - **Derived locals update automatically**: a local that reads state (`doubled`, `label`), or that an `if`, `else` or `switch` on state assigns, is computed again in the browser whenever that state changes (see [Conditions: `if`](#conditions-if)). A value the browser can't follow, such as one a loop on state builds up, is a compile error where browser code reads it.
+- **One place changes a variable**: event handlers change it, or the component's body computes it (see [State the Body Computes](#state-the-body-computes)).
 - **Keyed rows keep their elements**: give list rows a `key={...}` (`<li key={get(item, "id")}>`) and a row that moves keeps its element, and the focus and caret of an input inside it, when the list is reordered.
 - **Automatic server-local forwarding**: If a non-reactive server local (e.g. `int taxRate = LoadTaxRate();`) is referenced by browser code, Lyn automatically copies only that referenced variable into the island's props (`__pMap`). Unused server locals and parameters never leave the server, nor do values that only a branch the server ruled out reads.
+
+### State the Body Computes
+
+You may declare a computed value with `state(...)`, to show readers that it changes on the page:
+
+```csharp
+// ui/components/Level.lyncs
+public LynNode Level() {
+    int count = state(0);
+    string level = state("low");
+    if (count > 2) {
+        level = "high";
+    } else {
+        level = "low";
+    }
+    return <button onClick={() => { count = count + 1; }}>{level} {count}</button>;
+}
+```
+
+`level` starts at `"low"` and follows `count`. Because the body assigns it, it is a derived local and works exactly like `string level = "low";`. If nothing it reads is state, it is computed once, on the server.
+
+The next state change would overwrite what a handler set, so assigning a variable in the body and in an event handler is a compile error: `state variable "level" is computed in the component body and also changed in an event handler`. Let handlers change one variable, and compute a second one from it. That also goes for a first value that depends on the visitor: write it into `state(...)` (`string tab = state(isAdmin ? "all" : "mine");`).
+
+`context()`, `live()` and `call()` variables can't be computed by an `if` on state: change them in event handlers.
 
 ### Conditions: `if`
 
@@ -474,7 +499,7 @@ public LynNode AvatarUploader() {
 | --- | --- | --- |
 | Static component (no state, no events) | Server SSR only | Finished HTML only (**0 bytes** of component JS) |
 | `state(...)` initial expression | Server SSR once | Initial value serialized as JSON inside `data-pe-state` |
-| Derived local reading state, or assigned in an `if` on state | Server SSR + Browser JS | Compiled expression shipped in `__lyn.register(...)` |
+| Derived local reading state, or assigned in an `if` on state (also one declared with `state(...)`) | Server SSR + Browser JS | Compiled expression shipped in `__lyn.register(...)` |
 | Condition that reads no state | Server SSR only | Only `true` or `false`, and no value that only the ruled-out branch reads |
 | Plain server local NOT read by browser | Server SSR only | **Never sent** to the browser |
 | Plain server local read by handler/reactive JSX | Server SSR -> Props | Serialized into `data-pe-state` `props` |

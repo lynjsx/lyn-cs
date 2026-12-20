@@ -249,8 +249,13 @@ public sealed partial class CSharpToJs
     // ---------------------------------------------------------------------------------------------------------
     // Handlers and statements
 
-    public HandlerOut EmitHandler(string? rawCode, string defaultParam)
+    /// <summary>Set to mark the statements of handlers for a source map; gets where the handlers stand.</summary>
+    internal List<JsxAttr.Place>? MarkedHandlers { get; set; }
+
+    internal HandlerOut EmitHandler(string? rawCode, string defaultParam, JsxAttr.Place? at = null)
     {
+        bool marks = MarkedHandlers is not null && at is not null;
+        if (marks) MarkedHandlers!.Add(at!);
         string code = StripComments(rawCode ?? "").Trim();
         bool prevAsync = _needsAsync;
         bool prevInHandler = _inHandler;
@@ -294,14 +299,18 @@ public sealed partial class CSharpToJs
 
             if (bodyRaw.StartsWith('{') && Analyzer.FindMatchingBrace(bodyRaw, 0) == bodyRaw.Length - 1)
             {
-                bodyJs = Block(bodyRaw[1..^1], defaultParam == "el");
+                string inner = bodyRaw[1..^1];
+                if (marks) inner = JsSourceMap.Mark(inner, at!.Line + JsSourceMap.Newlines(code, code.Length - bodyRaw.Length));
+                bodyJs = Block(inner, defaultParam == "el");
             }
             else
             {
                 string exprJs = Expr(bodyRaw);
                 // A ref callback's value, and a call() callback's (`call(() => save())`: the call's data), is returned
                 bodyJs = defaultParam is "el" or "...__args" ? $"return {exprJs};" : $"{exprJs};";
+                if (marks) bodyJs = JsSourceMap.LineMark(at!.Line + JsSourceMap.Newlines(code, code.Length - bodyRaw.Length)) + bodyJs;
             }
+            if (marks) bodyJs += JsSourceMap.End;
         }
         finally
         {
@@ -327,10 +336,18 @@ public sealed partial class CSharpToJs
     private string Statements(List<string> stmts, int from, bool returnLast)
     {
         var outSb = new StringBuilder();
+        int marks = 0;
         for (int i = from; i < stmts.Count; i++)
         {
             string st = stmts[i].Trim();
-            if (outSb.Length > 0) outSb.Append(' ');
+            if (JsSourceMap.IsMark(st))
+            {
+                string mark = JsSourceMap.Translated(st);
+                outSb.Append(mark);
+                marks += mark.Length;
+                continue;
+            }
+            if (outSb.Length > marks) outSb.Append(' ');
             if (Follows && Followed(stmts, i, returnLast, out bool rest) is string js)
             {
                 outSb.Append(js);
@@ -2091,7 +2108,7 @@ public sealed partial class CSharpToJs
         {
             if (a.Name == "permission") continue;
             string v;
-            if (EventAttrRe.IsMatch(a.Name)) v = a.Kind == "expr" ? EmitHandler(a.Value, a.Name == "onMount" ? "el" : "e").Code : "null";
+            if (EventAttrRe.IsMatch(a.Name)) v = a.Kind == "expr" ? EmitHandler(a.Value, a.Name == "onMount" ? "el" : "e", a.At).Code : "null";
             else if (a.Kind == "string") v = LynJson.Quote(a.Value);
             else if (a.Kind == "bool") v = "true";
             else v = Expr(a.Value);

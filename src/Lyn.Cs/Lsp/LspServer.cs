@@ -13,7 +13,7 @@ public sealed class LspServer
 {
     private static readonly (string Name, string Detail, string Doc)[] BuiltinSymbols =
     {
-        ("state", "T state(T initial)", "Declare reactive component state at top level of a component."),
+        ("state", "T state(T initial)", "Declare reactive component state at top level of a component. Change it in event handlers, or compute it in the body."),
         ("context", "T context(string key, T fallback)", "Read and subscribe to shared cross-island context."),
         ("live", "T live(string channel, T initial)", "Subscribe to realtime LiveHub updates with automatic SSR + browser re-fetch."),
         ("call", "LynCall call(string urlOrCallback, Dict? opts)", "Reactive async fetch / multipart upload wrapper with .data, .status, .error, .errorData, .code, .loading, .progress, .run()."),

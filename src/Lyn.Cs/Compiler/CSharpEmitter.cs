@@ -25,7 +25,7 @@ public sealed class CSharpEmitter
 
     /// <summary>Something in the markup of a return that the browser runs or computes: its code, as of that return.</summary>
     internal abstract record Bind(Code Code, BodyFlow.Exit Exit, string Mark);
-    internal sealed record EventBind(int El, string Event, Code Code, BodyFlow.Exit Exit) : Bind(Code, Exit, $"e{El}");
+    internal sealed record EventBind(int El, string Event, Code Code, BodyFlow.Exit Exit, JsxAttr.Place? At) : Bind(Code, Exit, $"e{El}");
     internal sealed record TextBind(int Slot, Code Code, BodyFlow.Exit Exit) : Bind(Code, Exit, $"t{Slot}");
     internal sealed record AttrBind(int El, string Attr, Code Code, BodyFlow.Exit Exit) : Bind(Code, Exit, $"e{El}");
     internal sealed record BlockBind(int Slot, Code Code, BodyFlow.Exit Exit) : Bind(Code, Exit, $"b{Slot}");
@@ -653,7 +653,7 @@ public sealed class CSharpEmitter
                     foreach (var ea in evAttrs)
                     {
                         string evName = ea.Name[2..].ToLowerInvariant();
-                        plan.Events.Add(new EventBind(elId, evName, code with { Text = ea.Kind == "expr" ? ea.Value : "" }, exit));
+                        plan.Events.Add(new EventBind(elId, evName, code with { Text = ea.Kind == "expr" ? ea.Value : "" }, exit, ea.At));
                     }
                     foreach (var ra in reactAttrs)
                     {

@@ -15,6 +15,9 @@ public static class LynSourceMap
         public string DisplayPath { get; }
         public int[] LineMap { get; }
 
+        /// <summary>The class was compiled with #line directives: a stack frame's line is the .lyncs line already.</summary>
+        internal bool LineDirectives { get; init; }
+
         public Entry(string fullClassName, string absoluteFile, string displayPath, int[] lineMap)
         {
             FullClassName = fullClassName;
@@ -24,14 +27,17 @@ public static class LynSourceMap
         }
 
         public int MapLine(int generatedLine) =>
-            generatedLine > 0 && generatedLine < LineMap.Length ? LineMap[generatedLine] : 0;
+            LineDirectives ? generatedLine : generatedLine > 0 && generatedLine < LineMap.Length ? LineMap[generatedLine] : 0;
     }
 
     private static readonly ConcurrentDictionary<string, Entry> Entries = new(StringComparer.Ordinal);
 
-    public static void Register(string fullClassName, string absoluteFile, string displayPath, int[] lineMap)
+    public static void Register(string fullClassName, string absoluteFile, string displayPath, int[] lineMap) =>
+        Register(fullClassName, absoluteFile, displayPath, lineMap, false);
+
+    internal static void Register(string fullClassName, string absoluteFile, string displayPath, int[] lineMap, bool lineDirectives)
     {
-        Entries[fullClassName] = new Entry(fullClassName, absoluteFile, displayPath, lineMap);
+        Entries[fullClassName] = new Entry(fullClassName, absoluteFile, displayPath, lineMap) { LineDirectives = lineDirectives };
     }
 
     public static void Unregister(string fullClassName) => Entries.TryRemove(fullClassName, out _);
