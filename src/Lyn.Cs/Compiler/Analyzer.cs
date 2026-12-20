@@ -350,7 +350,7 @@ public sealed class Analyzer
 
                     if (char.IsUpper(name[0]))
                     {
-                        var cd = AnalyzeComponent(name, parameters, body, line, pendingRoute, pendingAuth, pendingRate, pendingPerms, pendingMws, jsx);
+                        var cd = AnalyzeComponent(name, parameters, body, line, bodyLine, pendingRoute, pendingAuth, pendingRate, pendingPerms, pendingMws, jsx);
                         cd.BodyLine = bodyLine;
                         components.Add(cd);
                     }
@@ -413,10 +413,11 @@ public sealed class Analyzer
     }
 
     private CompDef AnalyzeComponent(
-        string name, List<Param> parameters, string body, int line,
+        string name, List<Param> parameters, string body, int line, int bodyLine,
         RouteAnn? route, AuthAnn? auth, RateLimitAnn? rate,
         List<PermissionAnn> perms, List<MiddlewareAnn> mws, List<JsxNode> jsx)
     {
+        body = ComputedState.AsLocals(name, body, _file, bodyLine, jsx);
         var stmts = SplitTopStatements(body);
         var cd = new CompDef(name, parameters, body, line, route, auth, rate, perms, mws);
 
