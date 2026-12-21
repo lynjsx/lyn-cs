@@ -225,6 +225,9 @@ public sealed class LynStudio
                 ("GET", "/api/impersonation") => LynResponse.Json(ImpersonationPayload(req)),
                 ("POST", "/api/impersonation/start") => ApiImpersonateStart(req),
                 ("POST", "/api/impersonation/stop") => ApiImpersonateStop(req),
+                // A secret's full value: a POST from Studio's own page only (LynApp checks X-Lyn-Studio and the site)
+                ("POST", "/api/env/reveal") => ApiEnvReveal(req),
+                (_, "/api/env/reveal") => LynResponse.Json(new Dictionary<string, object?> { ["error"] = "Use POST" }, 405, new Dictionary<string, string> { ["Allow"] = "POST" }),
                 ("GET", "/api/db/tables") => LynResponse.Json(DbTablesPayload()),
                 ("GET", "/api/database") => LynResponse.Json(DbTablesPayload()),
                 ("GET", "/api/db/rows") => ApiDbRows(req),
@@ -267,23 +270,59 @@ public sealed class LynStudio
     public static string RedactValue(string? v) =>
         v is null ? "" : UrlCredsRe.Replace(v, "$1••••••••@");
 
-    private Dictionary<string, string> RedactedEnv()
+    /// <summary>
+    /// The variables for Studio's .env view: every one loaded from a .env file, and the process environment's
+    /// <c>LYN_*</c>, <c>ASPNETCORE_*</c>, <c>DOTNET_*</c>, <c>PORT</c>, <c>HOST</c> and <c>APP_ENV</c>. A secret's
+    /// value has its middle hidden (<c>sk_l••••••••3f9a</c>) and <c>masked</c> says so; so does a URL whose
+    /// credentials were hidden. The full value is only sent when asked for, through <c>POST api/env/reveal</c>,
+    /// and only for values from a .env file (<c>file</c> is true for those).
+    /// </summary>
+    internal static List<Dictionary<string, object?>> EnvRows()
     {
+        var loaded = LynEnv.AllLoaded();
         var all = new SortedDictionary<string, string>(StringComparer.Ordinal);
         foreach (DictionaryEntry e in Environment.GetEnvironmentVariables())
-            if (e.Key is string k && e.Value is string v) all[k] = v;
-        foreach (var kv in LynEnv.AllLoaded()) all[kv.Key] = kv.Value;
-
-        var outMap = new Dictionary<string, string>(StringComparer.Ordinal);
-        foreach (var kv in all)
         {
-            string k = kv.Key;
-            if (!(k.StartsWith("LYN_", StringComparison.Ordinal) || k.StartsWith("ASPNETCORE_", StringComparison.Ordinal)
-                || k.StartsWith("DOTNET_", StringComparison.Ordinal) || k is "PORT" or "HOST" or "APP_ENV"))
-                continue;
-            outMap[k] = SecretKeyRe.IsMatch(k) ? "•••••••• (redacted)" : RedactValue(kv.Value);
+            if (e.Key is not string k || e.Value is not string v) continue;
+            if (k.StartsWith("LYN_", StringComparison.Ordinal) || k.StartsWith("ASPNETCORE_", StringComparison.Ordinal)
+                || k.StartsWith("DOTNET_", StringComparison.Ordinal) || k is "PORT" or "HOST" or "APP_ENV")
+                all[k] = v;
         }
-        return outMap;
+        foreach (var kv in loaded) all[kv.Key] = kv.Value;
+
+        var rows = new List<Dictionary<string, object?>>();
+        foreach (var (key, value) in all)
+        {
+            string shown;
+            bool masked;
+            if (SecretKeyRe.IsMatch(key))
+            {
+                shown = value.Length == 0 ? "•••••••• (redacted)" : LynEnv.MaskMiddle(value);
+                masked = true;
+            }
+            else
+            {
+                shown = RedactValue(value);
+                masked = shown != value;
+            }
+            rows.Add(new Dictionary<string, object?>
+            {
+                ["key"] = key,
+                ["value"] = shown,
+                ["masked"] = masked,
+                ["file"] = loaded.ContainsKey(key)
+            });
+        }
+        return rows;
+    }
+
+    private static LynResponse ApiEnvReveal(LynRequest req)
+    {
+        string key = req.JsonMap().GetValueOrDefault("key") as string ?? "";
+        string? value = key.Length == 0 ? null : LynEnv.LoadedValue(key);
+        if (value is null)
+            return LynResponse.Json(new Dictionary<string, object?> { ["error"] = "Unknown .env variable" }, 404);
+        return LynResponse.Json(new Dictionary<string, object?> { ["key"] = key, ["value"] = value });
     }
 
     private Dictionary<string, object?> OverviewPayload()
@@ -330,7 +369,7 @@ public sealed class LynStudio
             ["refreshMs"] = refreshMs,
             ["liveChannelsCount"] = (hub["channels"] as ICollection)?.Count ?? 0,
             ["liveCursor"] = hub["cursor"],
-            ["env"] = RedactedEnv()
+            ["env"] = EnvRows()
         };
     }
 
