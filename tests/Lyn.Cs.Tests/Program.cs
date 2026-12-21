@@ -21,6 +21,7 @@ foreach (var (name, run) in new (string, Action)[]
     ("DocChallengeTests", DocChallengeTests.Run),
     ("ConditionsTests", ConditionsTests.Run),
     ("AlignTests", AlignTests.Run),
+    ("StudioGraphTests", StudioGraphTests.Run),
 })
 {
     if (!Only(name)) continue;

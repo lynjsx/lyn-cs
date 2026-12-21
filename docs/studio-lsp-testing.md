@@ -14,11 +14,22 @@ Whenever `Config.Dev == true` and `Config.Studio == true` (the default with `./b
 | --- | --- |
 | **Overview** | .NET version, `lyn-cs` version, root path, SPA/MPA mode, static vs. interactive component counts, `LiveHub` cursor, recent error count, and `.env` variables with secrets automatically redacted |
 | **Routes & RPC Playground** | Every discovered page route, `[Route]` endpoint, and server RPC (with typed parameter signatures and attributes) — plus interactive RPC execution |
+| **Components** | The component graph: every component with its props, what it renders, the pages and their layouts, and who reads or writes each context (see below) |
 | **Auth & Middleware** | Global middleware list, route-by-route protection matrix (`[Auth]`, `[Permission]`, `[RateLimit]`, `[Admin]`), and one-click **Account Impersonation** (`start`/`stop`) for testing roles |
 | **Database & Queue** | Connected table browser with paginated row previews, safe read-only SQL runner (explicitly requires enabling **"Allow write queries"** for mutations), migration status, and live `LynQueue` stats with **Work** and **Retry** buttons |
 | **UI Kit & CRUD Generator** | Browse built-in UI Kit components, install them with one click, generate a ready-to-run `CrudPanel` page for any model, and export/import JSON component bundles |
 | **Request Profiler** | Rolling log of the last 100 requests showing method, path, status, duration (ms), memory usage, query params, and redacted JSON headers/bodies |
 | **Diagnostics** | Live compile diagnostics (`lyncs check` inside the browser) and `LiveHub` event history + test broadcast trigger |
+
+### Components: the component graph
+
+- Every component of the project as a box: pages (with their route), layouts and components, in columns from the pages to what they render.
+- **Renders**: an arrow from a component to each component it uses, labelled with the props it passes (`title, count, children`). Tags inside `{...}` count too (`{map(rows, r => <Row item={r} />)}`). A layout's dashed arrow points to the pages it wraps.
+- **Contexts**: shared browser state (`List<Dict> cart = context("cart", new List<Dict>())`) and values that stay on the server as round boxes. An orange arrow goes from each component that writes a context (a handler assigns to the variable: `cart = concat(cart, item)`), a dotted one to each component that only reads it.
+- A key is server context when `ContextStore.Define("key", ..., serverOnly: true)` keeps it out of the browser, or when code only uses it through the store (`ComponentContext.Current.ContextStore.Get("key")` reads, `.Set(...)` writes). `ContextStore.Define` in your startup class (`src/LynStartup.cs`) counts as a writer, with its default value.
+- Click a box for its details: the props with their types and defaults, what it renders and with which props, who renders it (and a required prop they leave out), the layouts around it, and its contexts. Clicking a context lists who writes and who reads it.
+- The list on the left filters by name, route or file; scroll to zoom and drag to move. Components that nothing renders, and files that don't compile, are listed when nothing is selected (the rest of the graph is still drawn).
+- `GET /_lyn/studio/api/graph` answers the same data as JSON: `{components: [{id, name, file, line, kind, route, layouts, props: [{name, type, required, default}], renders: [{component, tag, props, line}], contexts: [{id, key, kind, access, variable}]}], contexts: [{id, key, kind, default, readers, writers}], problems: [{file, line, message}]}`. A component's `id` is its name (component names are unique in a Lyn C# app). Every Lyn port answers it in this shape and draws it with the same view.
 
 ### Studio Security Defaults
 
