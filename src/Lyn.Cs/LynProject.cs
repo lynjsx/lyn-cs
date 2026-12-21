@@ -12,7 +12,7 @@ namespace Lyn;
 /// Discovers, compiles (in-process via .NET SDK Roslyn into collectible AssemblyLoadContext),
 /// loads, hot-reloads, and routes all .lyncs files in a project.
 /// </summary>
-public sealed class LynProject : IDisposable
+public sealed partial class LynProject : IDisposable
 {
     private static readonly AsyncLocal<LynProject?> ActiveLocal = new();
     private static int _buildSeq;
@@ -217,18 +217,7 @@ public sealed class LynProject : IDisposable
             _currentLoadContext = compiled.LoadContext;
             _currentAssembly = compiled.Assembly;
 
-            var layoutsByDir = new Dictionary<string, string>(StringComparer.Ordinal);
-            foreach (var kv in _compiledFiles)
-            {
-                string path = kv.Key;
-                var cf = kv.Value;
-                string stem = Path.GetFileNameWithoutExtension(path);
-                if (stem.Equals("layout", StringComparison.OrdinalIgnoreCase) && cf.Analysis.Components.Count > 0)
-                {
-                    string dir = Path.GetFullPath(Path.GetDirectoryName(path)!);
-                    layoutsByDir[dir] = cf.Analysis.Components[0].Name;
-                }
-            }
+            var layoutsByDir = LayoutsByDir(_compiledFiles.Select(kv => (kv.Key, kv.Value.Analysis)));
 
             foreach (var kv in _compiledFiles)
             {
@@ -246,34 +235,14 @@ public sealed class LynProject : IDisposable
                         cd.Name, instance, method, js ?? "", meta, path, cd.Line,
                         cd.Route, cd.Auth, cd.Permissions, cd.Params, cd.RateLimit,
                         CreateMiddlewares(type, cd.Name, cd.Line, cd.Middlewares, path));
-
-                    if (cd.Route is not null)
-                    {
-                        var pat = CompilePattern(cd.Route.Path);
-                        _pageRoutes.Add(new PageRoute(
-                            cd.Route.Path, pat.Regex, pat.Names, cd.Name, LayoutsForFile(path, layoutsByDir), path, true));
-                    }
                 }
 
-                // File-based page routing under `ui/pages/`
-                string pagesDir = Path.GetFullPath(Path.Combine(Config.UiDir, "pages"));
-                if (path.StartsWith(pagesDir + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)
-                    && cf.Analysis.Components.Count > 0)
+                foreach (var page in PagesOf(path, cf.Analysis))
                 {
-                    var mainComp = cf.Analysis.Components[^1];
-                    string stem = Path.GetFileNameWithoutExtension(path);
-                    if (stem.Equals("not_found", StringComparison.OrdinalIgnoreCase) || stem.Equals("NotFound", StringComparison.Ordinal))
-                    {
-                        var pat = CompilePattern("/*path");
-                        NotFoundRoute = new PageRoute("/*path", pat.Regex, pat.Names, mainComp.Name, LayoutsForFile(path, layoutsByDir), path, false);
-                    }
-                    else if (!stem.Equals("layout", StringComparison.OrdinalIgnoreCase) && mainComp.Route is null)
-                    {
-                        string routePath = FilePathToRoute(pagesDir, path);
-                        var pat = CompilePattern(routePath);
-                        _pageRoutes.Add(new PageRoute(
-                            routePath, pat.Regex, pat.Names, mainComp.Name, LayoutsForFile(path, layoutsByDir), path, false));
-                    }
+                    var pat = CompilePattern(page.Pattern);
+                    var route = new PageRoute(page.Pattern, pat.Regex, pat.Names, page.Comp, LayoutsForFile(path, layoutsByDir), path, page.Explicit);
+                    if (page.NotFound) NotFoundRoute = route;
+                    else _pageRoutes.Add(route);
                 }
 
                 foreach (var fn in cf.Analysis.Functions)
@@ -810,6 +779,40 @@ public sealed class LynProject : IDisposable
             return new RouteMatch<EndpointRoute>(ep, p);
         }
         return null;
+    }
+
+    /// <summary>The layout of each folder under ui/pages/: the first component of its layout.lyncs.</summary>
+    private static Dictionary<string, string> LayoutsByDir(IEnumerable<(string Path, Analyzer.Analysis Analysis)> files)
+    {
+        var layoutsByDir = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var (path, analysis) in files)
+        {
+            string stem = Path.GetFileNameWithoutExtension(path);
+            if (stem.Equals("layout", StringComparison.OrdinalIgnoreCase) && analysis.Components.Count > 0)
+                layoutsByDir[Path.GetFullPath(Path.GetDirectoryName(path)!)] = analysis.Components[0].Name;
+        }
+        return layoutsByDir;
+    }
+
+    /// <summary>
+    /// The pages a file declares: each [Route] component, and under ui/pages/ the file's last component (its route
+    /// from the file's path; not_found.lyncs is the page for paths nothing else serves).
+    /// </summary>
+    private IEnumerable<(string Pattern, string Comp, bool Explicit, bool NotFound)> PagesOf(string path, Analyzer.Analysis analysis)
+    {
+        foreach (var cd in analysis.Components)
+            if (cd.Route is not null) yield return (cd.Route.Path, cd.Name, true, false);
+
+        // File-based page routing under `ui/pages/`
+        string pagesDir = Path.GetFullPath(Path.Combine(Config.UiDir, "pages"));
+        if (!path.StartsWith(pagesDir + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) || analysis.Components.Count == 0)
+            yield break;
+        var mainComp = analysis.Components[^1];
+        string stem = Path.GetFileNameWithoutExtension(path);
+        if (stem.Equals("not_found", StringComparison.OrdinalIgnoreCase) || stem.Equals("NotFound", StringComparison.Ordinal))
+            yield return ("/*path", mainComp.Name, false, true);
+        else if (!stem.Equals("layout", StringComparison.OrdinalIgnoreCase) && mainComp.Route is null)
+            yield return (FilePathToRoute(pagesDir, path), mainComp.Name, false, false);
     }
 
     private List<string> LayoutsForFile(string filePath, Dictionary<string, string> layoutsByDir)
