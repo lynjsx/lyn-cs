@@ -16,7 +16,7 @@ namespace Lyn;
 
 /// <summary>
 /// Built-in Developer Management UI at /_lyn/studio — 100% matching Lyn PHP Studio's layout,
-/// theme, sidebar, and tabs (Overview, Routes &amp; RPC, Auth &amp; Middleware, Database &amp; Queue,
+/// theme, sidebar, and tabs (Overview, Routes &amp; RPC, Components, Auth &amp; Middleware, Database &amp; Queue,
 /// UI Kit &amp; CRUD Generator, Request Profiler, and Diagnostics).
 /// </summary>
 public sealed class LynStudio
@@ -220,6 +220,7 @@ public sealed class LynStudio
             {
                 ("GET", "/api/overview") => LynResponse.Json(OverviewPayload()),
                 ("GET", "/api/routes") => LynResponse.Json(RoutesPayload()),
+                ("GET", "/api/graph") => LynResponse.Json(_project.Graph()),
                 ("GET", "/api/services") => LynResponse.Json(ServicesPayload()),
                 ("GET", "/api/middlewares") => LynResponse.Json(MiddlewaresPayload()),
                 ("GET", "/api/impersonation") => LynResponse.Json(ImpersonationPayload(req)),
@@ -897,9 +898,18 @@ public sealed class LynStudio
 
     private static string LoadStudioHtml()
     {
+        // The component graph view is one file shared by every Lyn port
+        string page = LoadResource("studio.html");
+        int end = page.LastIndexOf("</body>", StringComparison.Ordinal);
+        string graph = "<script>\n" + LoadResource("studio-graph.js") + "</script>\n";
+        return end < 0 ? page + graph : page.Insert(end, graph);
+    }
+
+    private static string LoadResource(string name)
+    {
         Assembly asm = typeof(LynStudio).Assembly;
-        using var stream = asm.GetManifestResourceStream("Lyn.Studio.Resources.studio.html")
-            ?? throw new FileNotFoundException("Embedded Studio resource 'studio.html' not found");
+        using var stream = asm.GetManifestResourceStream("Lyn.Studio.Resources." + name)
+            ?? throw new FileNotFoundException($"Embedded Studio resource '{name}' not found");
         using var reader = new StreamReader(stream, Encoding.UTF8);
         return reader.ReadToEnd();
     }
