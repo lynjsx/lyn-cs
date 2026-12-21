@@ -12,11 +12,11 @@ Whenever `Config.Dev == true` and `Config.Studio == true` (the default with `./b
 
 | Studio Tab | What You Can Inspect & Run |
 | --- | --- |
-| **Overview** | .NET version, `lyn-cs` version, root path, SPA/MPA mode, static vs. interactive component counts, `LiveHub` cursor, recent error count, and `.env` variables with secrets automatically redacted |
+| **Overview** | .NET version, `lyn-cs` version, root path, SPA/MPA mode, static vs. interactive component counts, `LiveHub` cursor, recent error count, and the **Environment** view: every variable loaded from a `.env` file, plus the process's `LYN_*`, `ASPNETCORE_*`, `DOTNET_*`, `PORT`, `HOST` and `APP_ENV`. A secret's value arrives with its middle hidden (`sk_l••••••••3f9a`; values under 8 characters are hidden whole). **Unmask** shows the full value and **Copy** copies it; both fetch it then from `POST /_lyn/studio/api/env/reveal`, which only Studio's own page can call and which only gives values loaded from `.env` files, not the process environment |
 | **Routes & RPC Playground** | Every discovered page route, `[Route]` endpoint, and server RPC (with typed parameter signatures and attributes) — plus interactive RPC execution |
 | **Components** | The component graph: every component with its props, what it renders, the pages and their layouts, and who reads or writes each context (see below) |
 | **Auth & Middleware** | Global middleware list, route-by-route protection matrix (`[Auth]`, `[Permission]`, `[RateLimit]`, `[Admin]`), and one-click **Account Impersonation** (`start`/`stop`) for testing roles |
-| **Database & Queue** | Connected table browser with paginated row previews, safe read-only SQL runner (explicitly requires enabling **"Allow write queries"** for mutations), migration status, and live `LynQueue` stats with **Work** and **Retry** buttons |
+| **Database & Queue** | Connected table browser with paginated row previews, safe read-only SQL runner (explicitly requires enabling **"Allow write queries"** for mutations) whose results show as a table, one column per field (the first 200 rows; `NULL` marked, JSON values shown inline; switch to **JSON** to see the raw response), migration status, and live `LynQueue` stats with **Work** and **Retry** buttons |
 | **UI Kit & CRUD Generator** | Browse built-in UI Kit components, install them with one click, generate a ready-to-run `CrudPanel` page for any model, and export/import JSON component bundles |
 | **Request Profiler** | Rolling log of the last 100 requests showing method, path, status, duration (ms), memory usage, query params, and redacted JSON headers/bodies |
 | **Diagnostics** | Live compile diagnostics (`lyncs check` inside the browser) and `LiveHub` event history + test broadcast trigger |
@@ -37,8 +37,8 @@ Whenever `Config.Dev == true` and `Config.Studio == true` (the default with `./b
 - **Loopback-only by default**: Studio rejects non-loopback client IPs (`127.0.0.1` / `::1`) and refuses requests carrying proxy headers (`Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Real-IP`) unless `"studio_remote": true` is explicitly configured. It checks the address that actually connected, not one reported by a proxy, even when `trusted_proxies` is set.
 - **No requests from other sites**: Studio refuses any request (GETs included) marked `Sec-Fetch-Site: cross-site` or carrying an `Origin` that isn't a local host, so a web page you visit can't read or drive Studio. `Access-Control-*` headers added by your app's CORS middleware are removed from Studio responses.
 - **Impersonation stays in your browser**: it is kept in a signed cookie for one hour and applies only to the browser that started it, not to everyone using the dev server.
-- **CSRF header guard**: All `POST` Studio API calls require `X-Lyn-Studio: 1` from the same site.
-- **Automatic secret redaction**: Environment keys and JSON body fields matching `SECRET`, `TOKEN`, `PASS`, `PWD`, `KEY`, `CREDENTIAL`, `AUTH`, `PRIVATE`, `DSN`, `DATABASE_URL`, `CONNECTION`, `SALT`, `SIGN`, `COOKIE`, `SESSION`, or `CERT` — plus credentials inside `scheme://user:pass@host` URLs — are masked with `••••••••`.
+- **CSRF header guard**: All `POST` Studio API calls (`db/query`, `env/reveal`, `queue/*`, `impersonation/*`, `ui/*`, `profiler/clear`, `live/notify`) require `X-Lyn-Studio: 1` from the same site.
+- **Automatic secret redaction**: Environment keys and JSON body fields matching `SECRET`, `TOKEN`, `PASS`, `PWD`, `KEY`, `CREDENTIAL`, `AUTH`, `PRIVATE`, `DSN`, `DATABASE_URL`, `CONNECTION`, `SALT`, `SIGN`, `COOKIE`, `SESSION`, or `CERT` — plus credentials inside `scheme://user:pass@host` URLs — are masked with `••••••••` (in the Environment view, only the middle of a secret is hidden; see above).
 
 ### `.lyncs`-Line-Mapped Dev Error Page (`DevErrorPage`)
 

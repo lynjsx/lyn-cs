@@ -259,6 +259,50 @@ public Dict uploadFile(UploadedFile? file) {
                     tester.PostJson("/_lyn/studio/api/profiler/clear", new Dictionary<string, object?>()).AssertStatus(403);
                     tester.StudioPost("/api/profiler/clear", new Dictionary<string, object?>()).AssertOk();
                 });
+
+                Test("Studio .env view hides the middle of secrets; env/reveal gives the full .env value to Studio's page only", () =>
+                {
+                    AssertEqual("sk_l••••••••3f9a", Lyn.Env.LynEnv.MaskMiddle("sk_live_0123456789abcdef3f9a"), "long value keeps 4 at each end");
+                    AssertEqual("ab••••••••yz", Lyn.Env.LynEnv.MaskMiddle("abcdefxyzyz"), "medium value keeps 2 at each end");
+                    AssertEqual("••••••••", Lyn.Env.LynEnv.MaskMiddle("short"), "short value hidden whole");
+                    AssertEqual("éé••••••••üü", Lyn.Env.LynEnv.MaskMiddle("ééabcdefüü"), "multibyte characters are not cut");
+                    AssertEqual("😀😀••••••••😀😀", Lyn.Env.LynEnv.MaskMiddle("😀😀abcdef😀😀"), "a character outside the BMP counts once");
+
+                    const string secret = "sk_live_0123456789abcdef3f9a";
+                    string envFile = Path.Combine(dir, ".env.studio-test");
+                    File.WriteAllText(envFile, $"STRIPE_SECRET={secret}\nAPP_NAME=Studio Test\nDB_URL=postgres://ada:pw-in-url@db/app\n");
+                    try
+                    {
+                        Lyn.Env.LynEnv.Load(envFile, overrideExisting: true);
+                        var ov = tester.StudioGet("/api/overview").AssertOk();
+                        AssertNotContains(ov.Body, secret, "the overview never carries the full secret");
+                        AssertNotContains(ov.Body, "pw-in-url", "the overview never carries a URL's password");
+                        var rows = ((List<object?>)ov.Json()["env"]!).Cast<Dictionary<string, object?>>()
+                            .ToDictionary(r => (string)r["key"]!, r => r);
+                        AssertEqual(true, rows["STRIPE_SECRET"]["masked"], "STRIPE_SECRET marked masked");
+                        AssertEqual("sk_l••••••••3f9a", rows["STRIPE_SECRET"]["value"], "STRIPE_SECRET has its middle hidden");
+                        AssertEqual(false, rows["APP_NAME"]["masked"], "APP_NAME not masked");
+                        AssertEqual("Studio Test", rows["APP_NAME"]["value"], "APP_NAME shown as is");
+                        AssertEqual(true, rows["DB_URL"]["masked"], "a URL with credentials is marked masked");
+
+                        var json = new Dictionary<string, string> { ["X-Lyn-Studio"] = "1" };
+                        var shown = tester.PostJson("/_lyn/studio/api/env/reveal", new Dictionary<string, object?> { ["key"] = "STRIPE_SECRET" }, json).AssertOk();
+                        AssertEqual(secret, shown.Json()["value"], "the revealed value is the full one");
+                        AssertEqual("postgres://ada:pw-in-url@db/app",
+                            tester.StudioPost("/api/env/reveal", new Dictionary<string, object?> { ["key"] = "DB_URL" }).AssertOk().Json()["value"]);
+                        tester.Get("/_lyn/studio/api/env/reveal", json).AssertStatus(405);
+                        tester.PostJson("/_lyn/studio/api/env/reveal", new Dictionary<string, object?> { ["key"] = "STRIPE_SECRET" }).AssertStatus(403);
+                        // Another site never reaches Studio at all (H-01): LynApp answers as if it were not there
+                        var crossSite = tester.PostJson("/_lyn/studio/api/env/reveal", new Dictionary<string, object?> { ["key"] = "STRIPE_SECRET" },
+                            new Dictionary<string, string> { ["X-Lyn-Studio"] = "1", ["Sec-Fetch-Site"] = "cross-site" });
+                        AssertTrue(crossSite.Status is 403 or 404, $"reveal from another site: {crossSite.Status}");
+                        AssertNotContains(crossSite.Body, secret, "another site never gets the secret");
+                        AssertTrue(!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("PATH")), "PATH is set in the process environment");
+                        tester.StudioPost("/api/env/reveal", new Dictionary<string, object?> { ["key"] = "PATH" }).AssertStatus(404);
+                        tester.StudioPost("/api/env/reveal", new Dictionary<string, object?>()).AssertStatus(404);
+                    }
+                    finally { Lyn.Env.LynEnv.Reset(); }
+                });
             }
             finally
             {

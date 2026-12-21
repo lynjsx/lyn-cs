@@ -84,5 +84,21 @@ public static class LynEnv
 
     public static Dictionary<string, string> AllLoaded() => new(Loaded, StringComparer.Ordinal);
 
+    /// <summary>A value loaded from a .env file (not the process environment), or null.</summary>
+    public static string? LoadedValue(string key) => Loaded.TryGetValue(key, out string? v) ? v : null;
+
+    /// <summary>
+    /// Hides the middle of a value, keeping a few characters at each end so two values can be told apart
+    /// (<c>sk_l••••••••3f9a</c>). Values under 8 characters are hidden whole, so the ends never give most of them away.
+    /// Counts characters (code points), so a multibyte character is never cut in half.
+    /// </summary>
+    public static string MaskMiddle(string value)
+    {
+        var chars = value.EnumerateRunes().Select(r => r.ToString()).ToList();
+        if (chars.Count < 8) return "••••••••";
+        int keep = chars.Count >= 16 ? 4 : 2;
+        return string.Concat(chars.Take(keep)) + "••••••••" + string.Concat(chars.Skip(chars.Count - keep));
+    }
+
     public static void Reset() => Loaded.Clear();
 }
