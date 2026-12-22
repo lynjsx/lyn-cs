@@ -3,6 +3,7 @@
 !/bin/
 /bin/*
 !/bin/lyncs
+!/bin/coverage
 .lyn-cache/
 node_modules/
 *.sqlite

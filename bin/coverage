@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Runs the full test suite with coverlet and reports the line coverage of the library (src/Lyn.Cs). Fails when it is
+# under MIN_LINE. CI runs it on every push.
+#
+#   bin/coverage           tests, report (coverage/coverage.cobertura.xml) and check
+#
+# coverlet.console is a tool for this script only, pinned in .config/dotnet-tools.json (dotnet tool restore); it is no
+# dependency of Lyn C#. The minimum is just under what the tests reach: when a change brings it down, test the new code;
+# raise it when the number goes up.
+set -euo pipefail
+
+MIN_LINE=83 # the whole library, in percent of lines
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+OUT="$ROOT/coverage"
+TESTS="$ROOT/tests/Lyn.Cs.Tests"
+# Debug: a Release build maps its source paths away (PathMap in Lyn.Cs.csproj), and coverlet needs them
+DLL="$TESTS/bin/Debug/net11.0/Lyn.Cs.Tests.dll"
+
+dotnet tool restore >/dev/null
+dotnet build "$TESTS/Lyn.Cs.Tests.csproj" -c Debug -nologo -v quiet
+rm -rf "$OUT"
+mkdir -p "$OUT"
+# From the repository root, as CI runs the suite (dotnet run --project tests/Lyn.Cs.Tests)
+dotnet coverlet "$DLL" --target dotnet --targetargs "$DLL" \
+  --include '[Lyn.Cs]*' --exclude-by-file '**/obj/**' \
+  --format cobertura --output "$OUT/coverage.cobertura.xml" \
+  --threshold "$MIN_LINE" --threshold-type line --threshold-stat total
