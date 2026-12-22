@@ -301,7 +301,7 @@ The browser runtime files Lyn C# shares with Lyn PHP (`call.js`, `components.js`
 
 ---
 
-## 13. Upgrading: Development Tools Only at This Computer (unreleased)
+## 13. Upgrading: Development Tools Only at This Computer (v0.8.1)
 
 A security fix for development servers that others can reach (`--host 0.0.0.0`, a tunnel, a proxy). See [Who Counts as This Computer](studio-lsp-testing.md#who-counts-as-this-computer).
 

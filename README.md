@@ -7,7 +7,7 @@ Write reactive UI components as typed C# methods with JSX-style markup (`.lyncs`
 - **LynJSX Ecosystem Umbrella**: https://lynjsx.com (Lyn PHP, Lyn Ruby, Lyn Go, Lyn Perl, Lyn Python, Lyn Java, **Lyn C#**)
 - **Website & Docs**: https://lynjsx.com/cs · https://lynjsx.com/cs/docs · https://lynjsx.com/cs/docs/snippets · [llms.txt](llms.txt) (https://lynjsx.com/cs/llms.txt)
 - **Repository**: https://github.com/lynjsx/lyn-cs
-- **NuGet / CLI**: `Lyn.Cs` & `Lyn.Cs.Cli` (`lyncs`)
+- **Library / CLI**: `Lyn.Cs` & `Lyn.Cs.Cli` (`lyncs`), from this repository; not on NuGet
 
 ```csharp
 // ui/pages/index.lyncs
