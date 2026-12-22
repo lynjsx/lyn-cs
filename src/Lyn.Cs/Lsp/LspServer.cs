@@ -36,6 +36,8 @@ public sealed class LspServer
     public const int ChangeDebounceMs = 300;
     /// <summary>A C# check that takes longer is given up: the page then shows Lyn's own findings only.</summary>
     public const int HostCheckTimeoutMs = 20000;
+    /// <summary>The timeout in use (tests shorten it).</summary>
+    internal static int HostCheckTimeout = HostCheckTimeoutMs;
 
     // While Run serves a stream, C# checks run off the request path and publish when they finish; without it
     // (HandleMessage called directly) they run inline, so the result is in what HandleMessage returns.
@@ -241,12 +243,12 @@ public sealed class LspServer
                     var work = Task.Run(() => HostDiagnostics(compiled, text, root, cts.Token));
                     try
                     {
-                        found = await work.WaitAsync(TimeSpan.FromMilliseconds(HostCheckTimeoutMs), cts.Token).ConfigureAwait(false);
+                        found = await work.WaitAsync(TimeSpan.FromMilliseconds(HostCheckTimeout), cts.Token).ConfigureAwait(false);
                     }
                     catch (TimeoutException)
                     {
                         cts.Cancel();
-                        Console.Error.WriteLine($"lyn-cs lsp: the C# check took over {HostCheckTimeoutMs} ms on {uri}; showing Lyn's own diagnostics only");
+                        Console.Error.WriteLine($"lyn-cs lsp: the C# check took over {HostCheckTimeout} ms on {uri}; showing Lyn's own diagnostics only");
                         found = new List<Dictionary<string, object?>>();
                     }
                 }
@@ -288,6 +290,11 @@ public sealed class LspServer
                 list.Add(Diagnostic(p.Line - 1, p.Column - 1, p.EndColumn - 1, p.IsError ? 1 : 2, p.Message, "csharp"));
         }
         catch (OperationCanceledException) { throw; }
+        // Roslyn is called through reflection: a cancelled check (a newer edit, a close, the timeout) arrives wrapped
+        catch (System.Reflection.TargetInvocationException ex) when (ex.InnerException is OperationCanceledException oce)
+        {
+            throw new OperationCanceledException(oce.Message, oce, oce.CancellationToken);
+        }
         catch (Exception ex)
         {
             Console.Error.WriteLine("lyn-cs lsp: C# check failed: " + ex.Message);

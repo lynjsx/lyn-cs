@@ -23,6 +23,7 @@ foreach (var (name, run) in new (string, Action)[]
     ("AlignTests", AlignTests.Run),
     ("StudioGraphTests", StudioGraphTests.Run),
     ("LspHostCheckTests", LspHostCheckTests.Run),
+    ("LspHostCheckEdgeTests", LspHostCheckEdgeTests.Run),
 })
 {
     if (!Only(name)) continue;
