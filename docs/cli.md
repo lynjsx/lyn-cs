@@ -126,7 +126,7 @@ Starts `Lyn.Http.DevServer` (zero-dependency HTTP/1.1 + SSE server built on `Tcp
 | Flag | Default | Description |
 | --- | --- | --- |
 | `[dir]` or `--dir <path>` | `.` | Project root containing `lyn.json` |
-| `--host <ip>` | `127.0.0.1` | Bind IP address (use `0.0.0.0` inside containers) |
+| `--host <ip>` | `127.0.0.1` | Bind IP address (use `0.0.0.0` inside containers). Others can then open the app; Studio, hot reload and the Admin Console without a sign-in stay [on this computer](studio-lsp-testing.md#who-counts-as-this-computer) |
 | `--port <num>` | `8085` | HTTP port number |
 | `--prod` | `false` | Marks environment production (disables hot reload and Studio; requires a `LYN_APP_SECRET` of at least 32 bytes and fail-closed Admin) |
 | `--admin` | `false` | Forces `/_lyn/admin` enabled (also enabled automatically in dev when `[Admin]` routes exist) |

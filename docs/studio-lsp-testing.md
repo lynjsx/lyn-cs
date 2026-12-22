@@ -34,11 +34,36 @@ Whenever `Config.Dev == true` and `Config.Studio == true` (the default with `./b
 ### Studio Security Defaults
 
 - **Strictly development-only**: `Config.StudioEnabled()` evaluates `Dev && Studio && !IsProductionEnv()`. Setting `LYN_ENV=production` or passing `--prod` removes `/_lyn/studio` completely.
-- **Loopback-only by default**: Studio rejects non-loopback client IPs (`127.0.0.1` / `::1`) and refuses requests carrying proxy headers (`Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Real-IP`) unless `"studio_remote": true` is explicitly configured. It checks the address that actually connected, not one reported by a proxy, even when `trusted_proxies` is set.
+- **Only for you, at this computer**: Studio answers only a visitor [at this computer](#who-counts-as-this-computer) who opens it at `localhost`, `*.localhost`, a loopback address or a name in `"studio_hosts"`, unless `"studio_remote": true` is explicitly configured. Anyone else gets a `404`.
 - **No requests from other sites**: Studio refuses any request (GETs included) marked `Sec-Fetch-Site: cross-site` or carrying an `Origin` that isn't a local host, so a web page you visit can't read or drive Studio. `Access-Control-*` headers added by your app's CORS middleware are removed from Studio responses.
 - **Impersonation stays in your browser**: it is kept in a signed cookie for one hour and applies only to the browser that started it, not to everyone using the dev server.
 - **CSRF header guard**: All `POST` Studio API calls (`db/query`, `env/reveal`, `queue/*`, `impersonation/*`, `ui/*`, `profiler/clear`, `live/notify`) require `X-Lyn-Studio: 1` from the same site.
 - **Automatic secret redaction**: Environment keys and JSON body fields matching `SECRET`, `TOKEN`, `PASS`, `PWD`, `KEY`, `CREDENTIAL`, `AUTH`, `PRIVATE`, `DSN`, `DATABASE_URL`, `CONNECTION`, `SALT`, `SIGN`, `COOKIE`, `SESSION`, or `CERT` — plus credentials inside `scheme://user:pass@host` URLs — are masked with `••••••••` (in the Environment view, only the middle of a secret is hidden; see above).
+
+### Who Counts as This Computer
+
+Studio, hot reload (`/_lyn/hmr`), the Admin Console without a sign-in and its quick sign-in answer only a visitor at this computer:
+
+- the connection comes from `127.x.x.x` or `::1`, **and**
+- every address in the headers that tunnels and proxies send is this computer's too: `X-Forwarded-For`, `X-Real-IP`, `CF-Connecting-IP`, `True-Client-IP`, `X-Client-IP`, `X-Cluster-Client-IP`, `Fly-Client-IP`, `Forwarded`, and other names that end like these. A value that isn't an address counts as someone else. `X-Forwarded-Host`, if sent, must be a local name or the same as `Host`.
+
+A tunnel such as ngrok or cloudflared connects from `127.0.0.1` for visitors anywhere, and these headers tell. A header never makes a visitor local, and `trusted_proxies` plays no part in this.
+
+**What Lyn can't detect:** something that passes on no address looks just like your own browser, and opens these tools to its visitors. Don't put one of these in front of a development server that others can reach:
+
+- raw TCP forwards: `ssh -R`, `ngrok tcp`, or a router's port forward that ends at such a relay on this computer;
+- a proxy that isn't set to pass the address on, such as nginx with only `proxy_pass`.
+
+**A proxy of your own on this computer** has to send the visitor's address and keep the `Host`. In nginx:
+
+```nginx
+proxy_set_header Host $host;
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+```
+
+Apache sends the address by itself, and needs `ProxyPreserveHost On`. Add a name other than `localhost` to `"studio_hosts"`.
+
+**In an ASP.NET Core app**, leave `app.UseForwardedHeaders(...)` off in development: see [ASP.NET Core](aspnetcore.md#common-mistakes--troubleshooting).
 
 ### `.lyncs`-Line-Mapped Dev Error Page (`DevErrorPage`)
 
@@ -54,7 +79,7 @@ Saving a `.lyncs` file during `./bin/lyncs serve` updates your running server an
 
 1. **Change detection**: `LynProject.ReloadIfChanged()` compares file modification timestamps across `ui/**/*.lyncs`.
 2. **In-process Roslyn compilation**: `RoslynCompiler.Compile(...)` compiles all `.lyncs` files (plus `src/*.cs`) in memory using the .NET SDK's `Microsoft.CodeAnalysis.CSharp.dll` into a fresh `CollectibleContext` (`AssemblyLoadContext(isCollectible: true)`).
-3. **Zero-leak unload**: The previous `AssemblyLoadContext` is unloaded cleanly (`prev.Unload()`), freeing old compiled types, and `Project.VersionHash` updates (exposed at `GET /_lyn/hmr` as `{ "version": "..." }`).
+3. **Zero-leak unload**: The previous `AssemblyLoadContext` is unloaded cleanly (`prev.Unload()`), freeing old compiled types, and `Project.VersionHash` updates (exposed at `GET /_lyn/hmr` as `{ "version": "..." }`, in development and [at this computer](#who-counts-as-this-computer) only).
 4. **In-place browser swap (`hmr.js`)**: In development (`Config.Dev == true`), `BrowserRuntime` automatically loads `nav.js` and `hmr.js`. When a change arrives:
    - **Island state is preserved**: Each interactive island's current state is captured by component name and page position. Any state variable whose key still exists and kept the same JSON shape (e.g. counter value, typed draft text, open tab) is restored automatically; brand-new state variables start at their new initial values.
    - **Shared `context()` and scroll position stay intact**: Your dark mode toggle, open drawer, and scroll offset (`scrollX`, `scrollY`) remain right where you left them.
@@ -203,7 +228,7 @@ dotnet run --project tests/Lyn.Cs.Tests/Lyn.Cs.Tests.csproj -c Release
 ## Common Mistakes & Troubleshooting
 
 **`/_lyn/studio` returns `404` when running inside Docker or behind Nginx**
-Studio blocks non-loopback IPs and requests containing `X-Forwarded-For` / `X-Real-IP` by default for security. Keep Studio for local development (`127.0.0.1`), or only set `"studio_remote": true` on an isolated private dev environment.
+Studio answers only a visitor [at this computer](#who-counts-as-this-computer): a container sees your browser's address on Docker's network, and a proxy may say that the visitor is elsewhere. Keep Studio for local development (`127.0.0.1`), or only set `"studio_remote": true` on an isolated private dev environment.
 
 **`BrowserSession` throws `node executable not found in PATH`**
 `LynAppTester` runs 100% in .NET with zero external tools, whereas `BrowserSession` executes Lyn's JS runtime inside Node.js 20+. Install Node.js 20+ when running `BrowserSession` E2E tests.

@@ -17,7 +17,7 @@ Almost every real web app eventually needs an internal back-office panel so oper
 
 ## 1. Enabling `/_lyn/admin` (Fail-Closed in Production)
 
-In development (`lyncs serve --admin`, or automatically in dev whenever `[Admin]` items exist), `/_lyn/admin` is accessible on loopback (`127.0.0.1` / `::1`).
+In development (`lyncs serve --admin`, or automatically in dev whenever `[Admin]` items exist), `/_lyn/admin` is open without a sign-in to you, [at this computer](studio-lsp-testing.md#who-counts-as-this-computer), until you set `LYN_ADMIN_PASSWORD` or another rule below. Anyone else is asked to sign in.
 
 In C# startup code, configure `app.Admin(...)` with `AdminPanel.Config`:
 
@@ -59,7 +59,7 @@ app.Admin(new AdminPanel.Config {
 | `RequireLogin` | `bool?` | `null` | Force login in dev (`true`) or allow loopback without login (`false`); `null` auto-enables when auth is configured |
 | `AutoDiscover` | `bool` | `true` | Auto-discover convention endpoints/RPCs (`/api/admin/*`, `admin_*`) |
 | `IncludeAll` | `bool` | `false` | Surface every endpoint and public RPC (except `Hidden = true`) |
-| `AllowLoopbackDev` | `bool` | `false` | Allow loopback dev access without login when no explicit auth is set |
+| `AllowLoopbackDev` | `bool` | `false` | Let a visitor [at this computer](studio-lsp-testing.md#who-counts-as-this-computer) in without login in development. Not once `LYN_ADMIN_PASSWORD(_HASH)` is set (unless `RequireLogin = false`) |
 | `AllowedHosts` | `List<string>` | empty | Host allowlist merged with comma-separated `LYN_ADMIN_HOSTS` |
 
 ---
@@ -269,7 +269,15 @@ Credentials are verified in this priority order:
 
 ### Localhost Dev Quick Admin Sign-In
 
-Strictly on loopback (`127.0.0.1` / `::1`) with no proxy headers and `Dev == true` (`!IsProductionEnv()`), `/_lyn/admin/login` displays a **Localhost Dev — Quick Admin Sign-In** picker for accounts whose `role` is `admin`, `super`, `superadmin`, `super_admin`, or `owner` (via `POST /_lyn/admin/api/dev-login`). It is strictly refused with HTTP `403` in production or behind reverse proxies.
+In development, `/_lyn/admin/login` displays a **Localhost Dev — Quick Admin Sign-In** picker for accounts whose `role` is `admin`, `super`, `superadmin`, `super_admin`, or `owner` (via `POST /_lyn/admin/api/dev-login`). It is there only when all of these hold, and answers HTTP `403` otherwise:
+
+- the visitor is [at this computer](studio-lsp-testing.md#who-counts-as-this-computer), so not behind a tunnel;
+- the console is opened at `localhost`, `*.localhost`, `127.x.x.x` or `[::1]` (a name in `studio_hosts` or `LYN_ADMIN_HOSTS` isn't enough);
+- no `LYN_ADMIN_PASSWORD`, `LYN_ADMIN_PASSWORD_HASH`, `Guard`, `Ability` or `Authenticate` is set.
+
+A session made this way works only while all of these still hold: not from another computer, and not once a password is set. In a test, send a `Host`: `t.PostJson("/_lyn/admin/api/dev-login", ..., new() { ["Host"] = "localhost", ["X-Lyn-Admin"] = "1" })`.
+
+**To show the console to someone else** in development, use an HTTP tunnel (ngrok, cloudflared) and set `LYN_ADMIN_PASSWORD`. Raw TCP forwards (`ssh -R`, `ngrok tcp`) and proxies that pass on no address [can't be detected](studio-lsp-testing.md#who-counts-as-this-computer).
 
 ### Enforced Admin Security Headers & Checks
 
