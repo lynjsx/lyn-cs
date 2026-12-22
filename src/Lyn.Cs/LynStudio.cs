@@ -1,916 +1,753 @@
 using System.Collections;
 using System.Diagnostics;
-using System.Reflection;
-using System.Text;
+using System.Globalization;
 using System.Text.RegularExpressions;
 using Lyn.Auth;
+using Lyn.Cache;
+using Lyn.Compiler;
 using Lyn.Db;
 using Lyn.Env;
 using Lyn.Http;
 using Lyn.Json;
 using Lyn.Queue;
 using Lyn.Service;
+using Lyn.Studio;
 using Lyn.Ui;
 
 namespace Lyn;
 
 /// <summary>
-/// Built-in Developer Management UI at /_lyn/studio — 100% matching Lyn PHP Studio's layout,
-/// theme, sidebar, and tabs (Overview, Routes &amp; RPC, Components, Auth &amp; Middleware, Database &amp; Queue,
-/// UI Kit &amp; CRUD Generator, Request Profiler, and Diagnostics).
+/// Lyn Studio at <c>/_lyn/studio</c>: the page every Lyn port serves and the API behind it, which reads the project and can
+/// run SQL, sign in as another user and write files. So it answers only the developer at this computer: see
+/// <see cref="Refusal"/>. LynApp serves it in development, or where the app asks for it with <see cref="LynApp.UseStudio"/>.
 /// </summary>
 public sealed class LynStudio
 {
-    private static readonly Regex SecretKeyRe = new(
+    public const string Prefix = "/_lyn/studio";
+    /// <summary>Environment variable (or .env): more host names Studio answers to, separated by commas.</summary>
+    public const string HostsEnv = "LYN_STUDIO_HOSTS";
+
+    private static readonly Regex SecretRe = new(
         "(?:SECRET|TOKEN|PASS|PWD|KEY|CREDENTIAL|AUTH|PRIVATE|DSN|DATABASE_URL|CONNECTION|SALT|SIGN|COOKIE|SESSION|CERT)",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
-    private static readonly Regex UrlCredsRe = new(@"(?i)([a-z][a-z0-9+.-]*://)[^/\s@]*@", RegexOptions.Compiled);
-    private static readonly Regex ReadOnlySqlRe = new(@"^\s*(SELECT|PRAGMA|EXPLAIN(?!\s+(QUERY\s+PLAN\s+)?ANALY[SZ]E)|SHOW|DESCRIBE)\b(?!.*\bINTO\b)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Singleline | RegexOptions.Compiled);
-    // PRAGMA name(value) sets a value just as PRAGMA name = value does: only these are known to read
-    private static readonly Regex ReadPragmaRe = new(
-        @"^\s*PRAGMA\s+(\w+\s*\.\s*)?((table_info|table_xinfo|table_list|index_list|index_info|index_xinfo|foreign_key_list|foreign_key_check|integrity_check|quick_check)\s*(\([^()=]*\))?"
-        + @"|(database_list|collation_list|function_list|module_list|pragma_list|compile_options|user_version|application_id|schema_version|data_version|journal_mode|synchronous|foreign_keys|page_count|page_size|freelist_count|cache_size|encoding|auto_vacuum|busy_timeout))\s*\z",
-        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
-
-    public sealed class RequestProfiler
-    {
-        private readonly LinkedList<Dictionary<string, object?>> _entries = new();
-        private readonly object _lock = new();
-        private const int MaxEntries = 100;
-        private long _seq;
-        private Dictionary<string, object?>? _lastCompile;
-
-        public void RecordCompile(double durationMs, int compiledFiles, int totalFiles)
-        {
-            lock (_lock)
-            {
-                _lastCompile = new Dictionary<string, object?>(StringComparer.Ordinal)
-                {
-                    ["durationMs"] = Math.Round(durationMs, 2),
-                    ["compiledFiles"] = compiledFiles,
-                    ["totalFiles"] = totalFiles,
-                    ["time"] = DateTime.Now.ToString("HH:mm:ss")
-                };
-            }
-        }
-
-        public Dictionary<string, object?>? LastCompile()
-        {
-            lock (_lock) return _lastCompile is null ? null : new Dictionary<string, object?>(_lastCompile, StringComparer.Ordinal);
-        }
-
-        public void Record(string method, string path, int status, double ms)
-        {
-            RecordDetailed(method, path, path, status, ms, "127.0.0.1", null, null, null, null, 0, null);
-        }
-
-        public void RecordRequest(LynRequest req, LynResponse res, double ms)
-        {
-            var reqHeaders = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
-            foreach (var kv in req.Headers)
-                reqHeaders[kv.Key] = SecretKeyRe.IsMatch(kv.Key) ? "•••••••• (redacted)" : kv.Value;
-
-            var resHeaders = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
-            foreach (var kv in res.Headers)
-                resHeaders[kv.Key] = kv.Value;
-
-            object? bodyPreview = null;
-            if (req.RawBytes.Length > 0 && req.RawBytes.Length <= 8192)
-            {
-                string ct = req.Header("content-type") ?? "";
-                if (ct.Contains("json", StringComparison.OrdinalIgnoreCase))
-                {
-                    string rawText = Encoding.UTF8.GetString(req.RawBytes);
-                    try { bodyPreview = RedactObj(LynJson.Parse(rawText)); }
-                    catch { bodyPreview = rawText; }
-                }
-            }
-
-            string? respPreview = null;
-            if (res.BodyBytes.Length > 0 && res.BodyBytes.Length <= 4096)
-            {
-                string ct = res.Header("content-type") ?? "";
-                if (ct.Contains("json", StringComparison.OrdinalIgnoreCase) || ct.Contains("text/plain", StringComparison.OrdinalIgnoreCase))
-                    respPreview = res.Body();
-            }
-
-            string? err = res.Status >= 500 ? $"HTTP {res.Status}" : null;
-            string uri = string.IsNullOrEmpty(req.QueryString) ? req.Path : $"{req.Path}?{req.QueryString}";
-            var queryDict = new Dictionary<string, object?>(StringComparer.Ordinal);
-            foreach (var kv in req.Query()) queryDict[kv.Key] = kv.Value;
-
-            RecordDetailed(
-                req.Method, uri, req.Path, res.Status, ms, req.RemoteAddr,
-                req.User ?? LynAuth.User(),
-                queryDict, bodyPreview, reqHeaders, res.BodyBytes.Length, resHeaders, respPreview, err);
-        }
-
-        private void RecordDetailed(
-            string method, string uri, string path, int status, double ms, string ip,
-            object? user,
-            Dictionary<string, object?>? queryParams,
-            object? bodyPreview,
-            Dictionary<string, object?>? reqHeaders,
-            int responseBytes,
-            Dictionary<string, object?>? resHeaders,
-            string? respPreview = null,
-            string? error = null)
-        {
-            lock (_lock)
-            {
-                string id = "r" + (++_seq);
-                double memMb = Math.Round(GC.GetTotalMemory(false) / (1024.0 * 1024.0), 1);
-                string kind = path.StartsWith("/_lyn/rpc", StringComparison.Ordinal) ? "rpc"
-                    : path.StartsWith("/api/", StringComparison.Ordinal) ? "endpoint" : "page";
-
-                _entries.AddFirst(new Dictionary<string, object?>(StringComparer.Ordinal)
-                {
-                    ["id"] = id,
-                    ["time"] = DateTime.Now.ToString("HH:mm:ss"),
-                    ["method"] = method,
-                    ["uri"] = uri,
-                    ["path"] = path,
-                    ["status"] = status,
-                    ["durationMs"] = Math.Round(ms, 2),
-                    ["ms"] = Math.Round(ms, 2),
-                    ["ip"] = ip,
-                    ["queryCount"] = 0,
-                    ["totalSqlMs"] = 0,
-                    ["queries"] = new List<object?>(),
-                    ["memoryMb"] = memMb,
-                    ["error"] = error,
-                    ["route"] = new Dictionary<string, object?> { ["kind"] = kind, ["pattern"] = path, ["handler"] = kind == "rpc" ? "POST /_lyn/rpc" : path },
-                    ["context"] = new Dictionary<string, object?> { ["user"] = user, ["isImpersonating"] = false, ["values"] = new Dictionary<string, object?>() },
-                    ["params"] = new Dictionary<string, object?> { ["route"] = new Dictionary<string, object?>(), ["query"] = queryParams ?? new Dictionary<string, object?>(), ["body"] = bodyPreview },
-                    ["headers"] = reqHeaders ?? new Dictionary<string, object?>(),
-                    ["response"] = new Dictionary<string, object?> { ["size"] = responseBytes, ["headers"] = resHeaders ?? new Dictionary<string, object?>(), ["preview"] = respPreview }
-                });
-                while (_entries.Count > MaxEntries) _entries.RemoveLast();
-            }
-        }
-
-        private static object? RedactObj(object? v)
-        {
-            if (v is Dictionary<string, object?> d)
-            {
-                var outMap = new Dictionary<string, object?>(StringComparer.Ordinal);
-                foreach (var kv in d)
-                    outMap[kv.Key] = SecretKeyRe.IsMatch(kv.Key) ? "••••••••" : RedactObj(kv.Value);
-                return outMap;
-            }
-            if (v is List<object?> list) return list.Select(RedactObj).ToList();
-            return v;
-        }
-
-        public List<Dictionary<string, object?>> Entries()
-        {
-            lock (_lock) return new List<Dictionary<string, object?>>(_entries);
-        }
-
-        public void Clear() { lock (_lock) _entries.Clear(); }
-    }
+    // scheme://user:password@host: credentials in any value that looks like a URL
+    private static readonly Regex UrlCredentials = new(@"([a-z][a-z0-9+.-]*://)[^/\s@]*@", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
+    private static readonly Regex Commit = new(@"\A(?:[0-9a-f]{40}|[0-9a-f]{64})\z", RegexOptions.CultureInvariant);
 
     private readonly LynProject _project;
-    private readonly RequestProfiler _profiler;
-    private readonly Func<List<string>>? _globalMiddlewareNames;
+    private readonly Profiler _profiler;
 
-    /// <summary>Who Studio's "impersonate" browses as, for the browser that started it only: a signed cookie, read
-    /// while Studio itself may be used (development, this machine).</summary>
-    internal const string ImpersonationCookie = "lyn_studio_as";
-    private const string ImpersonationPurpose = "studio-impersonation";
-    private const int ImpersonationSeconds = 3600;
+    /// <summary>Opens Studio to the requests it returns true for, instead of to this computer only.</summary>
+    internal Func<LynRequest, bool>? Guard { get; set; }
+    /// <summary>Host names Studio answers to besides localhost, as LYN_STUDIO_HOSTS and lyn.json's "studio_hosts".</summary>
+    internal List<string> AllowedHosts { get; set; } = new();
+    /// <summary>What the app's Use() middlewares are called.</summary>
+    internal Func<List<string>> GlobalMiddlewares { get; set; } = () => new();
+    /// <summary>Who is signed in to the app.</summary>
+    internal Func<LynRequest, object?> CurrentUser { get; set; } = req => req.User ?? LynAuth.User();
+    /// <summary>Signs the browser out of the Admin Console, adding its cookie to the answer.</summary>
+    internal Action<LynRequest, LynResponse> SignOutAdmin { get; set; } = (_, _) => { };
 
-    /// <summary>Kept for callers: an impersonation belongs to the browser that started it, so nothing is left here.</summary>
-    public static void ResetImpersonation() { }
-
-    internal static Dictionary<string, object?>? ImpersonatedUser(LynRequest req)
-    {
-        string? token = req.Cookie(ImpersonationCookie);
-        return string.IsNullOrEmpty(token) ? null : LynAuth.VerifyToken(ImpersonationPurpose, token);
-    }
-
-    public LynStudio(LynProject project, RequestProfiler profiler, Func<List<string>>? globalMiddlewareNames = null)
+    public LynStudio(LynProject project, Profiler profiler)
     {
         _project = project;
         _profiler = profiler;
-        _globalMiddlewareNames = globalMiddlewareNames;
     }
 
-    public LynResponse Handle(LynRequest req)
+    private static readonly Dictionary<string, string> PageHeaders = new()
     {
-        const string basePath = "/_lyn/studio";
-        string sub = req.Path.StartsWith(basePath, StringComparison.Ordinal) ? req.Path[basePath.Length..] : "/";
-        if (sub.Length == 0) sub = "/";
-        string m = req.Method;
+        ["Cache-Control"] = "no-store", ["X-Content-Type-Options"] = "nosniff", ["X-Frame-Options"] = "DENY", ["Referrer-Policy"] = "no-referrer"
+    };
 
-        if (m == "GET" && sub == "/")
-        {
-            return LynResponse.Html(LoadStudioHtml(), 200, new Dictionary<string, string>
-            {
-                ["Cache-Control"] = "no-store",
-                ["X-Content-Type-Options"] = "nosniff",
-                ["X-Frame-Options"] = "DENY",
-                ["Referrer-Policy"] = "no-referrer"
-            });
-        }
+    public LynResponse Handle(LynRequest req) => Refusal(req) ?? Answer(req);
 
-        try
+    /// <summary>The answer to a request that <see cref="Refusal"/> had nothing against.</summary>
+    internal LynResponse Answer(LynRequest req)
+    {
+        string sub = req.Path.StartsWith(Prefix, StringComparison.Ordinal) ? req.Path[Prefix.Length..] : "";
+        LynResponse res;
+        if (sub is "" or "/") res = LynResponse.Html(SharedUi.StudioPage());
+        else if (!sub.StartsWith("/api/", StringComparison.Ordinal)) res = LynResponse.Text("Not Found", 404);
+        else
         {
-            return (m, sub) switch
-            {
-                ("GET", "/api/overview") => LynResponse.Json(OverviewPayload()),
-                ("GET", "/api/routes") => LynResponse.Json(RoutesPayload()),
-                ("GET", "/api/graph") => LynResponse.Json(_project.Graph()),
-                ("GET", "/api/services") => LynResponse.Json(ServicesPayload()),
-                ("GET", "/api/middlewares") => LynResponse.Json(MiddlewaresPayload()),
-                ("GET", "/api/impersonation") => LynResponse.Json(ImpersonationPayload(req)),
-                ("POST", "/api/impersonation/start") => ApiImpersonateStart(req),
-                ("POST", "/api/impersonation/stop") => ApiImpersonateStop(req),
-                // A secret's full value: a POST from Studio's own page only (LynApp checks X-Lyn-Studio and the site)
-                ("POST", "/api/env/reveal") => ApiEnvReveal(req),
-                (_, "/api/env/reveal") => LynResponse.Json(new Dictionary<string, object?> { ["error"] = "Use POST" }, 405, new Dictionary<string, string> { ["Allow"] = "POST" }),
-                ("GET", "/api/db/tables") => LynResponse.Json(DbTablesPayload()),
-                ("GET", "/api/database") => LynResponse.Json(DbTablesPayload()),
-                ("GET", "/api/db/rows") => ApiDbRows(req),
-                ("POST", "/api/db/query") => ApiDbQuery(req),
-                ("GET", "/api/migrations") => LynResponse.Json(MigrationsPayload()),
-                ("POST", "/api/migrations/run") => LynResponse.Json(new Dictionary<string, object?> { ["ok"] = true, ["applied"] = new List<string>(), ["migrations"] = new List<object?>() }),
-                ("POST", "/api/migrations/rollback") => LynResponse.Json(new Dictionary<string, object?> { ["ok"] = true, ["rolledBack"] = new List<string>(), ["migrations"] = new List<object?>() }),
-                ("GET", "/api/queue") => LynResponse.Json(QueuePayload()),
-                ("POST", "/api/queue/work") => ApiQueueWork(),
-                ("POST", "/api/queue/retry") => ApiQueueRetry(req),
-                ("POST", "/api/queue/forget") => ApiQueueForget(req),
-                ("GET", "/api/profiler") => LynResponse.Json(new Dictionary<string, object?> { ["entries"] = _profiler.Entries() }),
-                ("POST", "/api/profiler/clear") => ApiProfilerClear(),
-                ("GET", "/api/ui/catalog") => LynResponse.Json(UiCatalogPayload()),
-                ("GET", "/api/ui/remote") => LynResponse.Json(new Dictionary<string, object?>
-                {
-                    ["repo"] = req.Query().GetValueOrDefault("repo") ?? "lynjsx/cs-components",
-                    ["branch"] = req.Query().GetValueOrDefault("branch") ?? "main",
-                    ["empty"] = true,
-                    ["items"] = new List<object?>(),
-                    ["categories"] = new List<string>(),
-                    ["tags"] = new List<string>()
-                }),
-                ("POST", "/api/ui/add") => ApiUiAdd(req),
-                ("POST", "/api/ui/crud") => ApiUiCrud(req),
-                ("POST", "/api/ui/export") => ApiUiExport(req),
-                ("POST", "/api/ui/install") => ApiUiInstall(req),
-                ("GET", "/api/diagnostics") => LynResponse.Json(DiagnosticsPayload()),
-                ("GET", "/api/live") => LynResponse.Json(_project.LiveHub.Stats()),
-                ("POST", "/api/live/notify") => ApiLiveNotify(req),
-                _ => LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = "Unknown studio endpoint" }, 404)
-            };
+            try { res = Api(sub[5..], req); }
+            catch (LynErrors.HttpError e) { res = Error(e.Message, e.Status); }
+            catch (Exception e) { res = Error(e.Message, 500); }
         }
-        catch (Exception ex)
-        {
-            return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = ex.Message }, 500);
-        }
+        foreach (var kv in PageHeaders) res.HeaderIfAbsent(kv.Key, kv.Value);
+        return res;
     }
 
-    public static string RedactValue(string? v) =>
-        v is null ? "" : UrlCredsRe.Replace(v, "$1••••••••@");
+    // -----------------------------------------------------------------------------------------------------------------
+    // Who may use it
+
+    private static Dictionary<string, object?> Map(params (string Key, object? Value)[] fields) => fields.ToDictionary(f => f.Key, f => f.Value, StringComparer.Ordinal);
+
+    private static LynResponse Ok(params (string Key, object? Value)[] fields) => LynResponse.Json(Map(fields));
+
+    private static LynResponse Error(string message, int status)
+    {
+        var res = LynResponse.Json(Map(("error", message)), status);
+        foreach (var kv in PageHeaders) res.HeaderIfAbsent(kv.Key, kv.Value);
+        return res;
+    }
 
     /// <summary>
-    /// The variables for Studio's .env view: every one loaded from a .env file, and the process environment's
-    /// <c>LYN_*</c>, <c>ASPNETCORE_*</c>, <c>DOTNET_*</c>, <c>PORT</c>, <c>HOST</c> and <c>APP_ENV</c>. A secret's
-    /// value has its middle hidden (<c>sk_l••••••••3f9a</c>) and <c>masked</c> says so; so does a URL whose
-    /// credentials were hidden. The full value is only sent when asked for, through <c>POST api/env/reveal</c>,
-    /// and only for values from a .env file (<c>file</c> is true for those).
+    /// Why a request isn't answered, or null. In order: a Host name that DNS rebinding could use (only localhost,
+    /// *.localhost, 127.x, [::1] and the allowed names are answered), a request that another site's page sent, and a visitor
+    /// who isn't at this computer (<see cref="LocalVisitor"/>). A <see cref="Guard"/>, or lyn.json's "studio_remote", replaces
+    /// the rules about this computer.
     /// </summary>
-    internal static List<Dictionary<string, object?>> EnvRows()
+    internal LynResponse? Refusal(LynRequest req)
     {
-        var loaded = LynEnv.AllLoaded();
-        var all = new SortedDictionary<string, string>(StringComparer.Ordinal);
-        foreach (DictionaryEntry e in Environment.GetEnvironmentVariables())
+        var names = AllowedNames();
+        string host = (req.Header("host") ?? "").Trim();
+        bool local = Guard is null && !_project.Config.StudioRemote;
+        if (host.Length > 0 && !names.Contains(LocalVisitor.HostName(host)) && (local || names.Count > 0) && (Guard is not null || !LocalVisitor.IsLocalHost(host)))
         {
-            if (e.Key is not string k || e.Value is not string v) continue;
-            if (k.StartsWith("LYN_", StringComparison.Ordinal) || k.StartsWith("ASPNETCORE_", StringComparison.Ordinal)
-                || k.StartsWith("DOTNET_", StringComparison.Ordinal) || k is "PORT" or "HOST" or "APP_ENV")
-                all[k] = v;
+            string shown = LocalVisitor.HostName(host);
+            return Error($"Lyn Studio doesn't answer to the host name '{shown}': only to localhost, *.localhost and the names you allow, so that a page on another site"
+                + $" can't reach it through DNS rebinding. To open Studio at this name, add {HostsEnv}={shown} to .env.", 403);
         }
-        foreach (var kv in loaded) all[kv.Key] = kv.Value;
-
-        var rows = new List<Dictionary<string, object?>>();
-        foreach (var (key, value) in all)
-        {
-            string shown;
-            bool masked;
-            if (SecretKeyRe.IsMatch(key))
-            {
-                shown = value.Length == 0 ? "•••••••• (redacted)" : LynEnv.MaskMiddle(value);
-                masked = true;
-            }
-            else
-            {
-                shown = RedactValue(value);
-                masked = shown != value;
-            }
-            rows.Add(new Dictionary<string, object?>
-            {
-                ["key"] = key,
-                ["value"] = shown,
-                ["masked"] = masked,
-                ["file"] = loaded.ContainsKey(key)
-            });
-        }
-        return rows;
+        // cross-site, or what no browser sends
+        if (req.Header("sec-fetch-site") is { } site && site.Trim().ToLowerInvariant() is not ("same-origin" or "same-site" or "none"))
+            return Error("Lyn dev tools do not answer requests from other sites. Open the URL directly.", 403);
+        if (ForeignOrigin(req)) return Error("Cross-origin requests to Lyn Studio are not allowed", 403);
+        if (Guard is { } guard) return LynAuth.WithUser(CurrentUser(req), () => guard(req)) ? null : Error("Forbidden", 403);
+        if (!local || LocalVisitor.IsLocal(req)) return null;
+        return Error("Lyn Studio is restricted to localhost unless an explicit guard is configured" + LocalVisitor.Reason(req), 403);
     }
 
-    private static LynResponse ApiEnvReveal(LynRequest req)
+    private HashSet<string> AllowedNames() =>
+        AllowedHosts.Concat(_project.Config.StudioHosts).Concat((LynEnv.Get(HostsEnv) ?? "").Split(','))
+            .Where(h => !string.IsNullOrWhiteSpace(h)).Select(LocalVisitor.HostName).ToHashSet(StringComparer.Ordinal);
+
+    /// <summary>
+    /// An Origin that isn't this host. A browser may send "null" for Studio's own POST (its page has the referrer policy
+    /// no-referrer); that is accepted only with the X-Lyn-Studio header, which another site can't send without a preflight
+    /// Lyn never answers.
+    /// </summary>
+    internal static bool ForeignOrigin(LynRequest req, string header = "x-lyn-studio")
     {
-        string key = req.JsonMap().GetValueOrDefault("key") as string ?? "";
-        string? value = key.Length == 0 ? null : LynEnv.LoadedValue(key);
-        if (value is null)
-            return LynResponse.Json(new Dictionary<string, object?> { ["error"] = "Unknown .env variable" }, 404);
-        return LynResponse.Json(new Dictionary<string, object?> { ["key"] = key, ["value"] = value });
+        if (req.Header("origin")?.Trim() is not { } origin || (origin == "null" && req.Header(header) == "1")) return false;
+        return !Uri.TryCreate(origin, UriKind.Absolute, out var o) || o.Host.Length == 0
+            || !Uri.TryCreate($"{o.Scheme}://{(req.Header("host") ?? "").Trim()}", UriKind.Absolute, out var here)
+            || o.Port != here.Port || !o.IdnHost.TrimEnd('.').Equals(here.IdnHost.TrimEnd('.'), StringComparison.OrdinalIgnoreCase);
     }
 
-    private Dictionary<string, object?> OverviewPayload()
-    {
-        var sw = Stopwatch.StartNew();
-        bool changed = _project.Config.Dev && _project.ReloadIfChanged();
-        sw.Stop();
-        double refreshMs = Math.Round(sw.Elapsed.TotalMilliseconds, 2);
-        if (changed || _profiler.LastCompile() is null)
-            _profiler.RecordCompile(refreshMs, changed ? _project.CompiledFiles.Count : 0, _project.CompiledFiles.Count);
+    /// <summary>What changes something or answers with a secret: a POST, made by Studio's own page.</summary>
+    private static LynResponse Mutation(LynRequest req, Func<LynResponse> action) =>
+        req.Method != "POST" ? LynResponse.Json(Map(("error", "Method Not Allowed")), 405, new Dictionary<string, string> { ["Allow"] = "POST" }) : StudioCall(req, action);
 
+    /// <summary>A request of Studio's own page: it has the X-Lyn-Studio header, and nothing says that another site sent it.</summary>
+    private static LynResponse StudioCall(LynRequest req, Func<LynResponse> action)
+    {
+        if (req.Header("x-lyn-studio") != "1") return Error("Missing X-Lyn-Studio header", 403);
+        if (req.Header("sec-fetch-site") is { } site && site.Trim().ToLowerInvariant() is not ("same-origin" or "none"))
+            return Error("Cross-site requests to Lyn Studio are not allowed", 403);
+        return action();
+    }
+
+    /// <summary>A page Studio shows in a frame, which can't send a header: the browser must say the request is Studio's own.</summary>
+    private static LynResponse Frame(LynRequest req, Func<LynResponse> action) =>
+        req.Header("sec-fetch-site")?.Trim().Equals("same-origin", StringComparison.OrdinalIgnoreCase) == true ? action()
+            : LynResponse.Text("Lyn Studio only shows this page inside Studio itself (it needs a browser that sends Sec-Fetch-Site: same-origin).", 403);
+
+    // -----------------------------------------------------------------------------------------------------------------
+    // The API
+
+    private LynResponse Api(string action, LynRequest req) => action switch
+    {
+        "overview" => LynResponse.Json(Overview()),
+        "routes" => LynResponse.Json(Routes()),
+        "graph" => LynResponse.Json(_project.Graph()),
+        "services" => LynResponse.Json(Services()),
+        "middlewares" => LynResponse.Json(Middlewares()),
+        "impersonation" => LynResponse.Json(Accounts(req)),
+        "impersonation/start" => Mutation(req, () => Impersonate(req)),
+        "impersonation/stop" => Mutation(req, () => StopImpersonating(req)),
+        "env/reveal" => Mutation(req, () => RevealEnv(req)),
+        "db/tables" => LynResponse.Json(DbTables()),
+        "db/rows" => DbRows(req),
+        "db/query" => Mutation(req, () => DbQuery(req)),
+        "migrations" => LynResponse.Json(Migrations()),
+        "migrations/run" => Mutation(req, () => Migrate("applied", m => m.Up())),
+        "migrations/rollback" => Mutation(req, () => Migrate("rolledBack", m => m.DownBatch())),
+        "queue" => LynResponse.Json(Queue()),
+        "queue/work" => Mutation(req, () => QueueWork(req)),
+        "queue/retry" => Mutation(req, () => QueueRetry(req)),
+        "queue/forget" => Mutation(req, () => QueueForget(req)),
+        "cache" => LynResponse.Json(Cache()),
+        "cache/forget" => Mutation(req, () => CacheForget(req)),
+        "cache/flush" => Mutation(req, () =>
+        {
+            LynCache.Flush();
+            return Ok(("ok", true));
+        }),
+        "profiler" => Ok(("entries", _profiler.Entries())),
+        "profiler/clear" => Mutation(req, () =>
+        {
+            _profiler.Clear();
+            return Ok(("ok", true));
+        }),
+        "ui/catalog" => LynResponse.Json(UiCatalog()),
+        // These fetch code from GitHub (and the demo runs it): another site's <img> or <script> must not start one
+        "ui/remote" => StudioCall(req, () => UiRemote(req)),
+        "ui/remote/preview" => StudioCall(req, () => UiPreview(req)),
+        "ui/remote/demo" => Frame(req, () => UiDemo(req)),
+        "ui/remote/install" => Mutation(req, () => UiRemoteInstall(req)),
+        "ui/add" => Mutation(req, () => UiAdd(req)),
+        "ui/crud" => Mutation(req, () => UiCrud(req)),
+        "ui/export" => Mutation(req, () => UiExport(req)),
+        "ui/install" => Mutation(req, () => UiInstall(req)),
+        "diagnostics" => LynResponse.Json(Diagnostics()),
+        // Lyn C#'s own: the live channels (Studio's page doesn't show them)
+        "live" => LynResponse.Json(_project.LiveHub.Stats()),
+        "live/notify" => Mutation(req, () => LiveNotify(req)),
+        _ => Error("Unknown studio endpoint", 404)
+    };
+
+    /// <summary>The JSON object a call sends; an empty body has no fields.</summary>
+    internal static Dictionary<string, object?> Body(LynRequest req)
+    {
+        if (string.IsNullOrWhiteSpace(req.RawBody())) return new();
+        try { return LynJson.Parse(req.RawBody()) as Dictionary<string, object?> ?? throw new LynErrors.HttpError("Send a JSON object", 400); }
+        catch (System.Text.Json.JsonException) { throw new LynErrors.HttpError("Send a JSON object", 400); }
+    }
+
+    /// <summary>A text field of a JSON body, trimmed; "" when it isn't there. A list, an object or a boolean isn't converted: 422.</summary>
+    internal static string Text(Dictionary<string, object?> body, string key) => body.GetValueOrDefault(key) switch
+    {
+        null => "",
+        string s => s.Trim(),
+        (int or long or double or decimal) and var n => LynJson.NumberText(n) ?? Convert.ToString(n, CultureInfo.InvariantCulture)!,
+        _ => throw new LynErrors.HttpError($"\"{key}\" must be text", 422)
+    };
+
+    /// <summary>On only for true, or 1: what switches something on (overwriting a file) must not do so by its type.</summary>
+    internal static bool Flag(Dictionary<string, object?> body, string key) => body.GetValueOrDefault(key) switch
+    {
+        true or 1 or "1" => true,
+        null or false or 0 or "" or "0" => false,
+        _ => throw new LynErrors.HttpError($"\"{key}\" must be true or false", 422)
+    };
+
+    private static int WholeNumber(Dictionary<string, object?> body, string key, int def, int min, int max)
+    {
+        if (body.GetValueOrDefault(key) is null) return def;
+        return long.TryParse(Text(body, key), NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out long n) ? (int)Math.Clamp(n, min, max)
+            : throw new LynErrors.HttpError($"\"{key}\" must be a whole number", 422);
+    }
+
+    private static int Number(string? v, int def, int min, int max) =>
+        double.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out double n) && !double.IsNaN(n) ? (int)Math.Clamp(n, min, max) : def;
+
+    private string RelPath(string? file) => string.IsNullOrEmpty(file) ? "" : _project.DisplayPath(file);
+
+    /// <summary>Compiles the project again when a file changed. Its errors go to the caller.</summary>
+    private double Refresh()
+    {
+        var clock = Stopwatch.StartNew();
+        if (_project.ReloadIfChanged()) RecordCompile();
+        return clock.Elapsed.TotalMilliseconds;
+    }
+
+    private void RecordCompile() => _profiler.RecordCompile(_project.LastBuildMs, _project.CompiledFiles.Count, _project.CompiledFiles.Count);
+
+    private Dictionary<string, object?> Overview()
+    {
+        double refreshMs = 0;
+        // The page needs this answer to start: what doesn't compile is under Diagnostics
+        try { refreshMs = Refresh(); } catch (LynErrors.CompileError) { /* the last good build is described */ }
         var comps = _project.Components.Values.ToList();
         int interactive = comps.Count(c => c.Meta?.Interactive == true);
         var entries = _profiler.Entries();
-        int recentErrors = entries.Count(e => Convert.ToInt32(e.GetValueOrDefault("status") ?? 200) >= 500 || e.GetValueOrDefault("error") is not null);
-        bool dbConnected = LynDb.HasConnection();
-        int tablesCount = dbConnected ? LynDb.Connection().Tables().Count : 0;
-        var hub = _project.LiveHub.Stats();
-
+        var tables = Tables();
         return new Dictionary<string, object?>(StringComparer.Ordinal)
         {
-            ["framework"] = "lyn-cs",
-            ["version"] = LynConfig.Version,
-            ["dotnetVersion"] = Environment.Version.ToString(),
-            ["phpVersion"] = Environment.Version.ToString(),
             ["root"] = _project.Config.Root,
             ["navigation"] = _project.Config.Navigation,
-            ["hotReload"] = _project.Config.Dev,
-            ["rpcPath"] = _project.Config.RpcPath,
-            ["livePath"] = _project.Config.LivePath,
-            ["filesCount"] = _project.CompiledFiles.Count,
+            ["filesCount"] = _project.Config.SourceFiles().Count,
             ["componentsCount"] = comps.Count,
             ["interactiveComponentsCount"] = interactive,
             ["staticComponentsCount"] = comps.Count - interactive,
             ["pagesCount"] = _project.PageRoutes.Count,
             ["endpointsCount"] = _project.Endpoints.Count,
-            ["serverFunctionsCount"] = _project.ServerRegistry.All().Count,
-            ["dbConnected"] = dbConnected,
-            ["dbDriver"] = dbConnected ? "sqlite" : null,
-            ["tablesCount"] = tablesCount,
+            ["serverFunctionsCount"] = Functions().Count,
+            ["dbConnected"] = tables is not null,
+            ["dbDriver"] = tables is null ? null : Driver(),
+            ["tablesCount"] = tables?.Count ?? 0,
             ["recentRequests"] = entries.Count,
-            ["recentErrors"] = recentErrors,
+            ["recentErrors"] = entries.Count(e => (int)e["status"]! >= 500 || e["error"] is not null),
             ["lastCompile"] = _profiler.LastCompile(),
-            ["refreshMs"] = refreshMs,
-            ["liveChannelsCount"] = (hub["channels"] as ICollection)?.Count ?? 0,
-            ["liveCursor"] = hub["cursor"],
-            ["env"] = EnvRows()
+            ["refreshMs"] = Profiler.Round(refreshMs),
+            ["env"] = EnvRows(),
+            ["framework"] = PortInfo.Framework(),
+            ["features"] = PortInfo.StudioFeatures,
+            ["text"] = PortInfo.StudioText()
         };
     }
 
-    private Dictionary<string, object?> RoutesPayload()
+    /// <summary>The server functions that a browser can call, by name.</summary>
+    private List<Runtime.ServerRegistry.Entry> Functions() => _project.ServerRegistry.All().Where(f => f.CalledFromBrowser).OrderBy(f => f.Name, StringComparer.Ordinal).ToList();
+
+    /// <summary>The database's tables; null without a database, or when it doesn't answer (the Database tab says why).</summary>
+    private static List<string>? Tables()
     {
-        var pages = _project.PageRoutes.Select(r =>
-        {
-            _project.Components.TryGetValue(r.Comp, out var ce);
-            var attrs = DescribeAttrs(ce?.Route, ce?.Auth, null, ce?.Permissions, null);
-            return new Dictionary<string, object?>(StringComparer.Ordinal)
-            {
-                ["method"] = "GET",
-                ["path"] = r.Pattern,
-                ["pattern"] = r.Pattern,
-                ["component"] = r.Comp,
-                ["layouts"] = r.Layouts,
-                ["interactive"] = ce?.Meta?.Interactive == true,
-                ["attributes"] = attrs,
-                ["file"] = _project.DisplayPath(r.File),
-                ["line"] = ce?.Line ?? 1
-            };
-        }).ToList();
-
-        var eps = _project.Endpoints.Select(ep =>
-        {
-            var attrs = DescribeAttrs(null, ep.Auth, ep.RateLimit, ep.Permissions, ep.Admin);
-            return new Dictionary<string, object?>(StringComparer.Ordinal)
-            {
-                ["method"] = string.Join(", ", ep.Methods),
-                ["methods"] = ep.Methods,
-                ["path"] = ep.Pattern,
-                ["pattern"] = ep.Pattern,
-                ["function"] = ep.Name,
-                ["fn"] = ep.Name,
-                ["params"] = ep.FnParams.Select(p => p.Name).ToList(),
-                ["attributes"] = attrs,
-                ["auth"] = ep.Auth is not null ? (ep.Auth.Ability ?? "authenticated") : null,
-                ["file"] = _project.DisplayPath(ep.File),
-                ["line"] = ep.Line
-            };
-        }).ToList();
-
-        var rpcs = _project.ServerRegistry.All().Select(fn =>
-        {
-            var attrs = DescribeAttrs(null, fn.Auth, fn.RateLimit, fn.Permissions, null);
-            return new Dictionary<string, object?>(StringComparer.Ordinal)
-            {
-                ["function"] = fn.Name,
-                ["name"] = fn.Name,
-                ["path"] = _project.DisplayPath(fn.File),
-                ["file"] = _project.DisplayPath(fn.File),
-                ["line"] = fn.Line,
-                ["params"] = fn.Params.Select(p => new Dictionary<string, object?>
-                {
-                    ["name"] = p.Name,
-                    ["type"] = p.Type,
-                    ["optional"] = p.DefaultExpr is not null
-                }).ToList(),
-                ["attributes"] = attrs,
-                ["auth"] = fn.Auth is not null ? (fn.Auth.Ability ?? "authenticated") : null,
-                ["rateLimit"] = fn.RateLimit is not null ? $"{fn.RateLimit.Max}/{fn.RateLimit.PerSeconds}s" : null
-            };
-        }).ToList();
-
-        return new Dictionary<string, object?>(StringComparer.Ordinal)
-        {
-            ["pages"] = pages,
-            ["endpoints"] = eps,
-            ["serverFunctions"] = rpcs,
-            ["rpcs"] = rpcs
-        };
+        try { return LynDb.HasConnection() ? LynDb.Connection().TableNames() : null; }
+        catch (Exception) { return null; }
     }
 
-    private static List<string> DescribeAttrs(
-        Compiler.Analyzer.RouteAnn? route,
-        Compiler.Analyzer.AuthAnn? auth,
-        Compiler.Analyzer.RateLimitAnn? rate,
-        List<Compiler.Analyzer.PermissionAnn>? perms,
-        AdminMeta? admin)
+    private static string Driver() => LynDb.Connection().Dialect.ToString().ToLowerInvariant();
+
+    // Environment
+
+    /// <summary>
+    /// What .env gave the app, by name. A secret's value has its middle hidden (<see cref="LynEnv.MaskMiddle"/>); a URL's
+    /// password in another value is hidden as in <see cref="RedactValue"/>. The full value of a masked one is never here, only
+    /// in <c>env/reveal</c>.
+    /// </summary>
+    internal static List<Dictionary<string, object?>> EnvRows() => LynEnv.FromFiles().Select(kv =>
     {
-        var list = new List<string>();
-        if (route is not null) list.Add($"[Route(\"{route.Path}\")]");
-        if (auth is not null) list.Add(string.IsNullOrEmpty(auth.Ability) ? "[Auth]" : $"[Auth(\"{auth.Ability}\")]");
-        if (rate is not null) list.Add($"[RateLimit({rate.Max}/{rate.PerSeconds}s)]");
-        if (perms is not null)
-            foreach (var p in perms) list.Add($"[Permission(\"{p.Key}\")]");
-        if (admin is not null) list.Add($"[Admin({admin.Group} · {admin.Type})]");
-        return list;
+        bool secret = SecretRe.IsMatch(kv.Key);
+        string shown = secret ? LynEnv.MaskMiddle(kv.Value) : RedactValue(kv.Value);
+        return Map(("key", kv.Key), ("value", shown), ("masked", secret || shown != kv.Value));
+    }).ToList();
+
+    private static LynResponse RevealEnv(LynRequest req)
+    {
+        string key = Text(Body(req), "key");
+        return LynEnv.LoadedValue(key) is { } value ? Ok(("key", key), ("value", value)) : Error("Unknown .env variable", 404);
     }
 
-    private static Dictionary<string, object?> ServicesPayload()
-    {
-        var list = LynService.Services().Select(kv => new Dictionary<string, object?>
-        {
-            ["name"] = kv.Key,
-            ["url"] = kv.Value,
-            ["prefixes"] = new List<string> { kv.Key },
-            ["timeoutSeconds"] = 10,
-            ["retries"] = 1,
-            ["signed"] = LynService.ServiceSecret() is not null
-        }).ToList();
+    /// <summary>Masks a URL's credentials in a value whose name looks harmless (MIRROR=postgres://u:p@db/x).</summary>
+    public static string RedactValue(string? v) => v is null ? "" : UrlCredentials.Replace(v, "$1••••••••@");
 
-        return new Dictionary<string, object?>(StringComparer.Ordinal)
-        {
-            ["self"] = LynEnv.Get("LYN_SERVICE") ?? "app",
-            ["services"] = list
-        };
+    // Routes, services, middleware
+
+    private Dictionary<string, object?> Routes()
+    {
+        Refresh();
+        return Map(
+            ("pages", _project.PageRoutes.Select(r => Map(("method", "GET"), ("path", r.Pattern), ("component", r.Comp), ("layouts", r.Layouts),
+                ("attributes", Attributes.Of(_project.Components.GetValueOrDefault(r.Comp))))).ToList()),
+            ("endpoints", _project.Endpoints.Select(ep => Map(("method", string.Join("|", ep.Methods)), ("path", ep.Pattern), ("function", ep.Name),
+                ("params", Params(ep.FnParams)), ("attributes", Attributes.Of(ep)))).ToList()),
+            ("serverFunctions", Functions().Select(fn => Map(("function", fn.Name), ("path", RelPath(fn.File)), ("line", fn.Line),
+                ("callers", _project.CompiledFiles.Where(f => f.Value.BrowserCalls.Contains(fn.Name)).Select(f => _project.DisplayPath(f.Key)).ToList()),
+                ("params", Params(fn.Params)), ("signature", Attributes.Signature(fn.Name, fn.Params)), ("attributes", Attributes.Of(fn)))).ToList()));
     }
 
-    private Dictionary<string, object?> MiddlewaresPayload()
+    private static List<Dictionary<string, object?>> Params(IEnumerable<Analyzer.Param> of) =>
+        of.Select(p => Map(("name", p.Name), ("type", p.Type), ("optional", p.DefaultExpr is not null))).ToList();
+
+    private static Dictionary<string, object?> Services() => Map(("self", LynService.SelfName()), ("services", LynService.Describe().Select(s =>
     {
+        var urls = s.Urls.Select(RedactValue).ToList();
+        return Map(("name", s.Name), ("url", urls.FirstOrDefault() ?? ""), ("urls", urls), ("replicas", urls.Count), ("prefixes", new[] { s.Name }),
+            ("timeoutSeconds", s.TimeoutSeconds), ("retries", Math.Max(0, urls.Count - 1)), ("signed", s.Signed));
+    }).ToList()));
+
+    private Dictionary<string, object?> Middlewares()
+    {
+        Refresh();
         var matrix = new List<Dictionary<string, object?>>();
-        foreach (var p in _project.PageRoutes)
+        void Row(string kind, string method, string target, string symbol, List<string> names, bool guarded) =>
+            matrix.Add(Map(("kind", kind), ("method", method), ("target", target), ("symbol", symbol), ("middlewares", names), ("protected", guarded)));
+        foreach (var r in _project.PageRoutes)
         {
-            _project.Components.TryGetValue(p.Comp, out var ce);
-            var attrs = DescribeAttrs(ce?.Route, ce?.Auth, null, ce?.Permissions, null);
-            matrix.Add(new Dictionary<string, object?>
+            var c = _project.Components.GetValueOrDefault(r.Comp);
+            // A layout's guards cover the pages in it
+            var names = new List<string>();
+            bool guarded = c is not null && Attributes.IsProtected(c.Auth, c.Permissions);
+            foreach (string layout in r.Layouts)
             {
-                ["kind"] = "page", ["method"] = "GET", ["target"] = p.Pattern, ["symbol"] = p.Comp,
-                ["middlewares"] = attrs, ["protected"] = ce?.Auth is not null || (ce?.Permissions.Count > 0)
-            });
+                if (_project.Components.GetValueOrDefault(layout) is not { } l) continue;
+                names.AddRange(Attributes.Of(l).Select(a => $"{a} on {layout}"));
+                guarded |= Attributes.IsProtected(l.Auth, l.Permissions);
+            }
+            names.AddRange(Attributes.Of(c));
+            Row("page", "GET", r.Pattern, r.Comp, names, guarded);
         }
-        foreach (var ep in _project.Endpoints)
-        {
-            var attrs = DescribeAttrs(null, ep.Auth, ep.RateLimit, ep.Permissions, ep.Admin);
-            matrix.Add(new Dictionary<string, object?>
-            {
-                ["kind"] = "endpoint", ["method"] = string.Join(", ", ep.Methods), ["target"] = ep.Pattern, ["symbol"] = ep.Name,
-                ["middlewares"] = attrs, ["protected"] = ep.Auth is not null || ep.Permissions.Count > 0
-            });
-        }
-        foreach (var fn in _project.ServerRegistry.All())
-        {
-            var attrs = DescribeAttrs(null, fn.Auth, fn.RateLimit, fn.Permissions, null);
-            matrix.Add(new Dictionary<string, object?>
-            {
-                ["kind"] = "rpc", ["method"] = "RPC", ["target"] = fn.Name + "()", ["symbol"] = fn.Name,
-                ["middlewares"] = attrs, ["protected"] = fn.Auth is not null || fn.Permissions.Count > 0
-            });
-        }
-
-        var builtin = new List<Dictionary<string, object?>>
-        {
-            new() { ["name"] = "Lyn.Http.SecurityHeadersMiddleware", ["usage"] = "app.Use(new SecurityHeadersMiddleware())", ["description"] = "Adds X-Content-Type-Options, X-Frame-Options, Referrer-Policy, Permissions-Policy" },
-            new() { ["name"] = "Lyn.Http.CorsMiddleware", ["usage"] = "app.Use(new CorsMiddleware(allowedOrigins: ...))", ["description"] = "Configurable CORS headers & OPTIONS preflight" },
-            new() { ["name"] = "[Auth]", ["usage"] = "[Auth] or [Auth(\"admin\")]", ["description"] = "Requires signed-in user & optional authorization gate (401/403)" },
-            new() { ["name"] = "[Permission]", ["usage"] = "[Permission(\"tasks.delete\")]", ["description"] = "Granular RBAC permission enforcement + auto-discovery in /_lyn/admin" },
-            new() { ["name"] = "[RateLimit]", ["usage"] = "[RateLimit(Max = 60, Per = 60)]", ["description"] = "Per-IP rate limiter returning HTTP 429" },
-            new() { ["name"] = "[Middleware]", ["usage"] = "[Middleware(typeof(MyMiddleware))]", ["description"] = "Attaches custom middleware to any page, endpoint, or server RPC" }
-        };
-
-        return new Dictionary<string, object?>(StringComparer.Ordinal)
-        {
-            ["global"] = _globalMiddlewareNames?.Invoke() ?? new List<string>(),
-            ["builtin"] = builtin,
-            ["routes"] = matrix
-        };
+        foreach (var ep in _project.Endpoints) Row("endpoint", string.Join("|", ep.Methods), ep.Pattern, ep.Name, Attributes.Of(ep), Attributes.IsProtected(ep.Auth, ep.Permissions));
+        foreach (var fn in Functions()) Row("rpc", "RPC", fn.Name + "()", fn.Name, Attributes.Of(fn), Attributes.IsProtected(fn.Auth, fn.Permissions));
+        return Map(("global", GlobalMiddlewares()), ("builtin", PortInfo.BuiltinMiddlewares()), ("routes", matrix));
     }
 
-    private static Dictionary<string, object?> ImpersonationPayload(LynRequest req) => new(StringComparer.Ordinal)
+    // Sign in as
+
+    private Dictionary<string, object?> Accounts(LynRequest req)
     {
-        ["currentUser"] = ImpersonatedUser(req) ?? req.User ?? LynAuth.User(),
-        ["isImpersonating"] = ImpersonatedUser(req) is not null,
-        ["impersonatorId"] = null,
-        ["accounts"] = LynAuth.ImpersonatableAccounts(50)
+        var shown = Who(req);
+        // The page sends an account back by its "id", whatever the table calls that column
+        shown["accounts"] = LynAuth.ImpersonatableAccounts(50).Select(a =>
+        {
+            a["id"] = a.GetValueOrDefault(LynAuth.IdColumn) ?? a.GetValueOrDefault("id") ?? "";
+            return a;
+        }).ToList();
+        return shown;
+    }
+
+    private Dictionary<string, object?> Who(LynRequest req)
+    {
+        object? user = req.Impersonated ?? CurrentUser(req);
+        return Map(
+            ("currentUser", user is null ? null : LynAuth.StripPassword(user as Dictionary<string, object?> ?? Map((LynAuth.IdColumn, user.ToString())))),
+            ("isImpersonating", req.Impersonated is not null),
+            ("impersonatorId", req.Impersonated is null ? null : IdOf(req.OwnUser)));
+    }
+
+    private static object? IdOf(object? user) => (user is Dictionary<string, object?> u ? u.GetValueOrDefault(LynAuth.IdColumn) : user) switch
+    {
+        null => null,
+        (int or long) and var n => n,
+        var id => Convert.ToString(id, CultureInfo.InvariantCulture)
     };
 
-    private static LynResponse ApiImpersonateStart(LynRequest req)
+    private LynResponse Impersonate(LynRequest req)
     {
-        var body = req.JsonMap();
-        string? id = body.GetValueOrDefault("id")?.ToString()?.Trim();
-        string? email = body.GetValueOrDefault("email")?.ToString()?.Trim();
-        var accounts = LynAuth.ImpersonatableAccounts(100);
-        Dictionary<string, object?>? target = null;
-        foreach (var a in accounts)
+        string id = Text(Body(req), "id"), email = Text(Body(req), "email");
+        if (id.Length == 0 && email.Length == 0) return Error("Specify an account id or email to impersonate", 400);
+        // Ids are compared as texts; an account past the listed ones is looked up by its id
+        var account = id.Length > 0 ? LynAuth.FindAccount(id)
+            : LynAuth.ImpersonatableAccounts(1000).FirstOrDefault(a => string.Equals(a.GetValueOrDefault("email")?.ToString(), email, StringComparison.OrdinalIgnoreCase));
+        if (account?.GetValueOrDefault(LynAuth.IdColumn) is not { } of) return Error($"No account has this {(id.Length == 0 ? "email" : "id")}", 404);
+        object? own = req.Impersonated is null ? CurrentUser(req) : req.OwnUser;
+        req.Impersonated = account;
+        req.User = own;
+        return Impersonation.Start(req, SignedInAs(req), Convert.ToString(of, CultureInfo.InvariantCulture)!);
+    }
+
+    /// <summary>Gives the browser its own user back. Without a "sign in as" to stop, the button is a sign-out.</summary>
+    private LynResponse StopImpersonating(LynRequest req)
+    {
+        if (req.Impersonated is not null)
         {
-            if (!string.IsNullOrEmpty(id) && a.GetValueOrDefault("id")?.ToString() == id) { target = a; break; }
-            if (!string.IsNullOrEmpty(email) && string.Equals(a.GetValueOrDefault("email")?.ToString(), email, StringComparison.OrdinalIgnoreCase)) { target = a; break; }
+            req.Impersonated = null;
+            return LynAuth.WithUser(req.OwnUser, () => Impersonation.End(req, SignedInAs(req)));
         }
-        if (target is null)
+        req.User = null;
+        var res = LynAuth.WithUser(null, () => Impersonation.End(req, Ok(("ok", true), ("currentUser", null), ("isImpersonating", false), ("impersonatorId", null))));
+        Impersonation.SignOut(req, res);
+        SignOutAdmin(req, res);
+        return res;
+    }
+
+    private LynResponse SignedInAs(LynRequest req)
+    {
+        var shown = Map(("ok", true));
+        foreach (var kv in Who(req)) shown[kv.Key] = kv.Value;
+        return LynResponse.Json(shown);
+    }
+
+    // Database
+
+    private const string NotConnected = "Database is not connected";
+
+    private static List<Dictionary<string, object?>> Columns(IEnumerable<LynDb.Conn.ColumnInfo> of) =>
+        of.Select(c => Map(("name", c.Name), ("type", c.Type), ("nullable", c.Nullable), ("default", c.Default), ("pk", c.PrimaryKey))).ToList();
+
+    private static Dictionary<string, object?> DbTables()
+    {
+        if (!LynDb.HasConnection()) return Map(("connected", false), ("tables", Array.Empty<object>()));
+        var db = LynDb.Connection();
+        return Map(("connected", true), ("driver", Driver()), ("tables", db.TableNames().Select(table =>
         {
-            if (string.IsNullOrEmpty(id) && string.IsNullOrEmpty(email))
-                return LynResponse.Json(new Dictionary<string, object?> { ["error"] = "Specify an account id or email to impersonate" }, 400);
-            target = new Dictionary<string, object?>
+            try { return Map(("name", table), ("rows", db.RowCount(table)), ("columns", Columns(db.ColumnDetails(table)))); }
+            catch (Exception e) // no permission, a missing extension: the other tables are still shown
             {
-                ["id"] = !string.IsNullOrEmpty(id) ? id : email!,
-                ["name"] = !string.IsNullOrEmpty(email) ? email : "User #" + id,
-                ["email"] = email ?? (id + "@local"),
-                ["role"] = "user"
-            };
+                return Map(("name", table), ("rows", null), ("columns", Array.Empty<object>()), ("error", e.Message));
+            }
+        }).ToList()));
+    }
+
+    private static LynResponse DbRows(LynRequest req)
+    {
+        if (!LynDb.HasConnection()) return Error(NotConnected, 400);
+        var db = LynDb.Connection();
+        if (req.Query("table") is not { } table || !db.TableNames().Contains(table)) return Error("Unknown table", 404);
+        int perPage = Number(req.Query("perPage"), 25, 1, 100);
+        long total = db.RowCount(table), last = Math.Max(1, (total + perPage - 1) / perPage);
+        long page = Math.Min(last, Number(req.Query("page"), 1, 1, int.MaxValue));
+        var columns = db.ColumnDetails(table);
+        return Ok(("items", Shown(db.PageOf(table, columns, page, perPage), false)), ("total", total), ("page", page), ("perPage", perPage), ("lastPage", last),
+            ("hasMore", page < last), ("columns", Columns(columns)));
+    }
+
+    private const long MaxSafe = 9007199254740991;
+
+    /// <summary>
+    /// Rows as the page can show them: a browser would round a whole number beyond 2^53, so it goes as text, and binary
+    /// values as a text that says so.
+    /// </summary>
+    /// <param name="untyped">The rows are the sqlite3 program's, whose columns have no type to ask for.</param>
+    private static List<Dictionary<string, object?>> Shown(List<Dictionary<string, object?>> rows, bool untyped) => rows.Select(row =>
+        row.ToDictionary(c => c.Key, c => c.Value switch
+        {
+            DBNull => null,
+            long n and (> MaxSafe or < -MaxSafe) => n.ToString(CultureInfo.InvariantCulture),
+            ulong n and > MaxSafe => n.ToString(CultureInfo.InvariantCulture),
+            decimal d => d.ToString(CultureInfo.InvariantCulture),
+            double d when LynJson.NumberText(d) is { } exact && (Math.Abs(d) > MaxSafe || !double.IsFinite(d)) => exact,
+            double d when !double.IsFinite(d) => d.ToString(CultureInfo.InvariantCulture),
+            float f when !float.IsFinite(f) => f.ToString(CultureInfo.InvariantCulture),
+            byte[] bytes => Binary(bytes),
+            string s when untyped => BinaryOrText(s),
+            null or bool or string or int or long or double or float or short or byte => c.Value,
+            DateTime d => d.ToString(d.TimeOfDay == TimeSpan.Zero ? "yyyy-MM-dd" : "yyyy-MM-dd HH:mm:ss.FFFFFF", CultureInfo.InvariantCulture),
+            IEnumerable list => LynJson.Stringify(Profiler.Sanitize(list)),
+            IFormattable v => v.ToString(null, CultureInfo.InvariantCulture),
+            var v => v.ToString()
+        }, StringComparer.Ordinal)).ToList();
+
+    private static string Binary(byte[] bytes) =>
+        string.Create(CultureInfo.InvariantCulture, $"binary, {bytes.Length} bytes: 0x{Convert.ToHexStringLower(bytes.AsSpan(0, Math.Min(32, bytes.Length)))}{(bytes.Length > 32 ? "..." : "")}");
+
+    /// <summary>
+    /// The sqlite3 program writes a BLOB as text. Text with control characters that no text has, or with characters that
+    /// weren't UTF-8, is taken for one.
+    /// </summary>
+    private static string BinaryOrText(string text) =>
+        text.Any(c => c < ' ' && c is not ('\t' or '\n' or '\r' or '\f' or '\u001b') || c is >= '\u007f' and < '\u00a0' or '\ufffd')
+            ? $"binary, about {text.Length} bytes (SELECT hex(...) shows them)" : text;
+
+    private static LynResponse DbQuery(LynRequest req)
+    {
+        if (!LynDb.HasConnection()) return Error(NotConnected, 400);
+        var body = Body(req);
+        string sql = Text(body, "sql");
+        if (sql.Length == 0) return Error("SQL query is required", 400);
+        if (body.GetValueOrDefault("allowWrite") is not (null or bool)) return Error("\"allowWrite\" must be true or false", 422);
+        var db = LynDb.Connection();
+        string? problem = SqlGuard.Problem(sql, db.Dialect);
+        if (problem is not null && body.GetValueOrDefault("allowWrite") is not true)
+            return Error($"Not run, because {problem}. To run it anyway, enable \"Allow write queries\"", 403);
+        var clock = Stopwatch.StartNew();
+        if (problem is not null) return Ok(("type", "statement"), ("affected", db.Statement(sql)), ("durationMs", Profiler.Round(clock.Elapsed.TotalMilliseconds)));
+        var (rows, count) = SqlGuard.Select(db, sql, 200);
+        return Ok(("type", "select"), ("rows", Shown(rows, !db.IsAdo)), ("count", count), ("durationMs", Profiler.Round(clock.Elapsed.TotalMilliseconds)));
+    }
+
+    private Dictionary<string, object?> Migrations() =>
+        !LynDb.HasConnection() ? Map(("connected", false), ("migrations", Array.Empty<object>()))
+            : Map(("connected", true), ("directory", _project.Config.MigrationsDir), ("migrations", new LynDb.Migrator().AddFrom(_project).History()));
+
+    private LynResponse Migrate(string what, Func<LynDb.Migrator, List<string>> run)
+    {
+        if (!LynDb.HasConnection()) return Error(NotConnected, 400);
+        Refresh(); // a migration written a moment ago
+        var migrator = new LynDb.Migrator().AddFrom(_project);
+        var done = run(migrator);
+        return Ok(("ok", true), (what, done), ("migrations", migrator.History()));
+    }
+
+    // Jobs
+
+    private static Dictionary<string, object?> Queue()
+    {
+        var q = LynQueue.Default;
+        // A job's payload may hold a password or a token: hidden here, as in the profiler
+        List<Dictionary<string, object?>> Readable(List<Dictionary<string, object?>> jobs, bool asText)
+        {
+            foreach (var j in jobs) j["payload"] = asText ? LynJson.Stringify(Profiler.Sanitize(j["payload"])) : Profiler.Sanitize(j["payload"]);
+            return jobs;
         }
-        return LynResponse.Json(new Dictionary<string, object?>
-        {
-            ["ok"] = true,
-            ["currentUser"] = target,
-            ["isImpersonating"] = true,
-            ["impersonatorId"] = null
-        }).WithCookie(ImpersonationCookie, LynAuth.SignToken(ImpersonationPurpose, target, ImpersonationSeconds), ImpersonationSeconds,
-            httpOnly: true, secure: req.IsHttps, sameSite: "Strict");
+        return Map(("connected", true), ("initialized", true), ("stats", q.Counts()), ("jobs", Readable(q.OpenJobs(50), false)),
+            ("failed", Readable(q.FailedJobs(50), true)), ("progress", q.RecentProgress(25)));
     }
 
-    private static LynResponse ApiImpersonateStop(LynRequest req)
+    private static LynResponse QueueWork(LynRequest req)
     {
-        LynAuth.RevokeToken(req.Cookie(ImpersonationCookie));
-        return LynResponse.Json(new Dictionary<string, object?>
-        {
-            ["ok"] = true,
-            ["currentUser"] = null,
-            ["isImpersonating"] = false,
-            ["impersonatorId"] = null
-        }).WithCookie(ImpersonationCookie, "", 0, httpOnly: true, secure: req.IsHttps, sameSite: "Strict");
+        var q = LynQueue.Default;
+        string queue = Text(Body(req), "queue");
+        int most = WholeNumber(Body(req), "maxJobs", 25, 1, 100), processed = 0;
+        // Lyn C# has one queue, "default"
+        if (queue.Length == 0 || queue.Split(',', StringSplitOptions.TrimEntries).Contains("default"))
+            while (processed < most && q.WorkNext() is not null) processed++;
+        return Ok(("ok", true), ("processed", processed), ("stats", q.Counts()));
     }
 
-    private static Dictionary<string, object?> DbTablesPayload()
+    private const string WhichJob = "Specify a failed job id or all=true";
+
+    private static LynResponse QueueRetry(LynRequest req)
     {
-        if (!LynDb.HasConnection())
-            return new Dictionary<string, object?> { ["connected"] = false, ["driver"] = null, ["tables"] = new List<object?>() };
-        var conn = LynDb.Connection();
-        var tables = conn.Tables().Select(t => new Dictionary<string, object?>
-        {
-            ["name"] = t,
-            ["rows"] = conn.Table(t).Count(),
-            ["columns"] = conn.Columns(t).Select(c => new Dictionary<string, object?> { ["name"] = c }).ToList()
-        }).ToList();
-        return new Dictionary<string, object?> { ["connected"] = true, ["driver"] = "sqlite", ["path"] = conn.PathSpec, ["tables"] = tables };
+        var q = LynQueue.Default;
+        if (Flag(Body(req), "all")) return Ok(("ok", true), ("retried", q.RetryAll()), ("stats", q.Counts()));
+        string id = Text(Body(req), "id");
+        if (id is "" or "0") return Error(WhichJob, 400);
+        return q.Retry(id) ? Ok(("ok", true), ("retried", 1), ("jobId", id), ("stats", q.Counts())) : Error($"No failed job has the id {id}", 404);
     }
 
-    private static LynResponse ApiDbRows(LynRequest req)
+    private static LynResponse QueueForget(LynRequest req)
     {
-        if (!LynDb.HasConnection())
-            return LynResponse.Json(new Dictionary<string, object?> { ["error"] = "Database is not connected" }, 400);
-        string table = req.Query().GetValueOrDefault("table") ?? "";
-        var conn = LynDb.Connection();
-        if (string.IsNullOrEmpty(table) || !conn.HasTable(table))
-            return LynResponse.Json(new Dictionary<string, object?> { ["error"] = "Unknown table" }, 404);
-        int page = Math.Max(1, int.TryParse(req.Query().GetValueOrDefault("page"), out int p) ? p : 1);
-        int perPage = Math.Clamp(int.TryParse(req.Query().GetValueOrDefault("perPage"), out int pp) ? pp : 25, 1, 100);
-        long total = conn.Table(table).Count();
-        var items = conn.Table(table).Limit(perPage).Offset((page - 1) * perPage).Get();
-        var cols = conn.Columns(table).Select(c => new Dictionary<string, object?> { ["name"] = c }).ToList();
-        return LynResponse.Json(new Dictionary<string, object?>
-        {
-            ["items"] = items,
-            ["total"] = total,
-            ["page"] = page,
-            ["perPage"] = perPage,
-            ["columns"] = cols
-        });
+        var q = LynQueue.Default;
+        if (Flag(Body(req), "all")) return Ok(("ok", true), ("removed", q.ForgetAll()), ("stats", q.Counts()));
+        string id = Text(Body(req), "id");
+        if (id is "" or "0") return Error(WhichJob, 400);
+        return q.Forget(id) ? Ok(("ok", true), ("removed", 1), ("stats", q.Counts())) : Error($"No failed job has the id {id}", 404);
     }
 
-    private static LynResponse ApiDbQuery(LynRequest req)
+    // Cache
+
+    /// <summary>The keys, never the values: those may be what one visitor saw.</summary>
+    private static Dictionary<string, object?> Cache()
     {
-        if (!LynDb.HasConnection())
-            return LynResponse.Json(new Dictionary<string, object?> { ["error"] = "Database is not connected" }, 400);
-        var body = req.JsonMap();
-        string sql = (body.GetValueOrDefault("sql")?.ToString() ?? "").Trim();
-        bool allowWrite = body.GetValueOrDefault("allowWrite") is true || string.Equals(body.GetValueOrDefault("allowWrite")?.ToString(), "true", StringComparison.OrdinalIgnoreCase);
-        if (sql.Length == 0)
-            return LynResponse.Json(new Dictionary<string, object?> { ["error"] = "SQL query is required" }, 400);
+        var entries = new List<Dictionary<string, object?>>();
+        string? problem = null;
+        try { entries.AddRange(((LynCache.Store as LynCache.IListing)?.Entries(200) ?? new()).Select(e => Map(("key", e.Key), ("bytes", e.Bytes), ("expiresAt", e.ExpiresAt)))); }
+        catch (Exception e) { problem = e.Message; }
+        return Map(("store", LynCache.Store.GetType().Name), ("listed", LynCache.Store is LynCache.IListing), ("entries", entries),
+            ("now", DateTimeOffset.UtcNow.ToUnixTimeSeconds()), ("error", problem));
+    }
 
-        string trimmed = sql.TrimEnd(' ', '\t', '\r', '\n', ';');
-        bool isReadOnly = IsReadOnlySql(trimmed);
-        if (!isReadOnly && !allowWrite)
-            return LynResponse.Json(new Dictionary<string, object?> { ["error"] = "Write or multi-statement queries require enabling \"Allow write queries\"" }, 403);
+    private static LynResponse CacheForget(LynRequest req)
+    {
+        // Not trimmed: the key is what the list showed
+        if (Body(req).GetValueOrDefault("key") is not (null or string)) return Error("\"key\" must be text", 422);
+        if (Body(req).GetValueOrDefault("key") is not string { Length: > 0 } key) return Error("Missing key", 422);
+        LynCache.Forget(key);
+        return Ok(("ok", true));
+    }
 
-        var conn = LynDb.Connection();
-        var sw = Stopwatch.StartNew();
-        if (isReadOnly)
+    // Components
+
+    private string ComponentsDir => _project.Config.ComponentsDir();
+
+    /// <summary>The C# namespace that .lyncs code compiles into, whatever folder a file is in.</summary>
+    private const string Namespace = "Lyn.Compiled";
+
+    /// <summary>The name may come from somebody's registry.json: only one that a component can have is looked up.</summary>
+    private bool Installed(string? name) => name is not null && Regex.IsMatch(name, @"\A[A-Za-z0-9_-]+\z") && File.Exists(Path.Combine(ComponentsDir, name + ".lyncs"));
+
+    private Dictionary<string, object?> UiCatalog() => Map(
+        ("catalog", UiKit.Catalog.Select(c => Map(("name", c.Name), ("version", c.Version), ("category", c.Category), ("description", c.Summary), ("tags", c.Tags),
+            ("installed", Installed(c.Name)))).ToList()),
+        ("componentsDir", _project.DisplayPath(ComponentsDir)), ("componentsNamespace", Namespace),
+        ("tables", (Tables() ?? new()).Where(t => !t.StartsWith("lyn_", StringComparison.Ordinal)).ToList()),
+        ("files", _project.Config.SourceFiles().Select(_project.DisplayPath).ToList()));
+
+    private static string Repo(string? v) => string.IsNullOrWhiteSpace(v) ? RemoteRegistry.DefaultRepo : v.Trim();
+
+    private static string Branch(string? v) => string.IsNullOrWhiteSpace(v) ? RemoteRegistry.DefaultBranch : v.Trim();
+
+    private LynResponse UiRemote(LynRequest req)
+    {
+        var shown = new Dictionary<string, object?>(RemoteRegistry.List(Repo(req.Query("repo")), Branch(req.Query("branch")), _project.Config.CacheDir, req.Query("refresh") == "1"));
+        shown["items"] = ((IEnumerable)shown["items"]!).Cast<Dictionary<string, object?>>()
+            .Select(item => new Dictionary<string, object?>(item) { ["installed"] = Installed(item.GetValueOrDefault("name") as string) }).ToList();
+        shown["componentsDir"] = _project.DisplayPath(ComponentsDir);
+        shown["componentsNamespace"] = Namespace;
+        return LynResponse.Json(shown);
+    }
+
+    private static LynResponse UiPreview(LynRequest req) =>
+        string.IsNullOrWhiteSpace(req.Query("file")) ? Error("File parameter is required", 400)
+            : LynResponse.Json(RemoteRegistry.ReadFile(req.Query("file"), Repo(req.Query("repo")), Branch(req.Query("branch"))).ToMap());
+
+    /// <summary>
+    /// The demo of a component of the online registry, as a page. It is somebody else's code: <see cref="RemoteDemo"/> runs it
+    /// in a process of its own, and the browser keeps the page apart from Studio (its scripts don't have Studio's origin).
+    /// </summary>
+    private static LynResponse UiDemo(LynRequest req)
+    {
+        string file = (req.Query("file") ?? "").Trim(), demo = (req.Query("demo") ?? "").Trim();
+        LynResponse res;
+        try
         {
-            var rows = conn.QueryRows(sql);
-            sw.Stop();
-            return LynResponse.Json(new Dictionary<string, object?>
+            if (file.Length == 0 || demo.Length == 0) res = LynResponse.Text("Both file and demo parameters are required", 400);
+            else
             {
-                ["type"] = "select",
-                ["rows"] = rows.Take(200).ToList(),
-                ["count"] = rows.Count,
-                ["durationMs"] = Math.Round(sw.Elapsed.TotalMilliseconds, 2)
-            });
-        }
-        int affected = conn.Execute(sql);
-        sw.Stop();
-        return LynResponse.Json(new Dictionary<string, object?>
-        {
-            ["type"] = "statement",
-            ["affected"] = affected,
-            ["durationMs"] = Math.Round(sw.Elapsed.TotalMilliseconds, 2)
-        });
-    }
-
-    private Dictionary<string, object?> MigrationsPayload()
-    {
-        string dir = Path.Combine(_project.Config.Root, "database", "migrations");
-        if (!LynDb.HasConnection())
-            return new Dictionary<string, object?> { ["connected"] = false, ["directory"] = dir, ["migrations"] = new List<object?>() };
-        var m = new LynDb.Migrator();
-        return new Dictionary<string, object?> { ["connected"] = true, ["directory"] = dir, ["migrations"] = m.Status() };
-    }
-
-    private static Dictionary<string, object?> QueuePayload()
-    {
-        var rawStats = LynQueue.Stats();
-        var failed = LynQueue.Default.Failed();
-        var stats = new Dictionary<string, object?>(StringComparer.Ordinal)
-        {
-            ["pending"] = rawStats.GetValueOrDefault("pending") ?? rawStats.GetValueOrDefault("queued") ?? 0,
-            ["delayed"] = rawStats.GetValueOrDefault("delayed") ?? 0,
-            ["reserved"] = rawStats.GetValueOrDefault("running") ?? 0,
-            ["failed"] = failed.Count,
-            ["queues"] = new Dictionary<string, object?>()
-        };
-        return new Dictionary<string, object?>(StringComparer.Ordinal)
-        {
-            ["connected"] = true,
-            ["initialized"] = true,
-            ["stats"] = stats,
-            ["jobs"] = new List<object?>(),
-            ["failed"] = failed,
-            ["progress"] = new List<object?>()
-        };
-    }
-
-    private static LynResponse ApiQueueWork()
-    {
-        int processed = LynQueue.WorkAll();
-        return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = true, ["processed"] = processed, ["stats"] = QueuePayload()["stats"] });
-    }
-
-    private static LynResponse ApiQueueRetry(LynRequest req)
-    {
-        var body = req.JsonMap();
-        bool all = body.GetValueOrDefault("all") is true;
-        int retried = 0;
-        if (all)
-        {
-            foreach (var f in LynQueue.Default.Failed())
-            {
-                string? id = f.GetValueOrDefault("id")?.ToString();
-                if (!string.IsNullOrEmpty(id) && LynQueue.Default.Retry(id)) retried++;
+                string repo = Repo(req.Query("repo"));
+                var component = RemoteRegistry.ReadFile(file, repo, Branch(req.Query("branch")));
+                // The same commit, also when the branch moves between the two
+                var shown = RemoteRegistry.ReadFile(demo, repo, component.Commit);
+                res = LynResponse.Html(RemoteDemo.Page(Path.GetFileName(file).Split('.')[0] + " Demo", component.Source, shown.Source));
             }
         }
-        else
-        {
-            string id = body.GetValueOrDefault("id")?.ToString() ?? "";
-            if (LynQueue.Default.Retry(id)) retried = 1;
-        }
-        return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = true, ["retried"] = retried, ["stats"] = QueuePayload()["stats"] });
+        catch (Exception e) { res = LynResponse.Text(e.Message, 500); } // shown in the frame, as text
+        // An error too (it may repeat the demo's own words): also right when it is opened by itself
+        res.Headers["Cache-Control"] = "no-store";
+        res.Headers["Content-Security-Policy"] = "sandbox allow-scripts; frame-ancestors 'self'; form-action 'none'; base-uri 'none'";
+        res.Headers["X-Frame-Options"] = "SAMEORIGIN";
+        res.Headers["X-Content-Type-Options"] = "nosniff";
+        res.Headers["Referrer-Policy"] = "no-referrer";
+        return res;
     }
 
-    private static LynResponse ApiQueueForget(LynRequest req) =>
-        LynResponse.Json(new Dictionary<string, object?> { ["ok"] = true, ["removed"] = 0, ["stats"] = QueuePayload()["stats"] });
-
-    private LynResponse ApiProfilerClear()
+    /// <summary>After a file was written: a mistake in it is Diagnostics' business, not a failed installation.</summary>
+    private LynResponse Written(params (string Key, object? Value)[] fields)
     {
-        _profiler.Clear();
-        return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = true });
+        try { Refresh(); } catch (LynErrors.CompileError) { /* see Diagnostics */ }
+        return Ok(fields);
     }
 
-    private Dictionary<string, object?> UiCatalogPayload()
+    private LynResponse UiRemoteInstall(LynRequest req)
     {
-        string compDir = Path.Combine(_project.Config.UiDir, "components");
-        var catalog = UiKit.Catalog.Select(item => new Dictionary<string, object?>
+        var body = Body(req);
+        string file = Text(body, "file"), commit = Text(body, "commit");
+        if (file.Length == 0) return Error("Component file is required", 400);
+        // The commit the developer looked at, not what the branch points to by now
+        if (body.GetValueOrDefault("commit") is not null && !Commit.IsMatch(commit)) return Error("\"commit\" must be a full commit id (40 or 64 hex digits)", 422);
+        var done = RemoteRegistry.InstallPinned(file, ComponentsDir, Repo(Text(body, "repo")), Branch(Text(body, "branch")), commit.Length == 0 ? null : commit, Flag(body, "force"), _project);
+        return Written(("ok", true), ("path", _project.DisplayPath(done.Path)), ("namespace", Namespace), ("commit", done.Commit), ("sha256", done.Sha256));
+    }
+
+    private LynResponse UiAdd(LynRequest req)
+    {
+        string name = Text(Body(req), "name");
+        if (name.Length == 0) return Error("Component name is required", 400);
+        string path = UiKit.Add(name, ComponentsDir, Flag(Body(req), "force"), _project);
+        return Written(("ok", true), ("path", _project.DisplayPath(path)), ("namespace", Namespace));
+    }
+
+    private LynResponse UiCrud(LynRequest req)
+    {
+        var body = Body(req);
+        string model = Text(body, "model"), fields = Text(body, "fields");
+        if (model.Length == 0) return Error("Model or table name is required", 400);
+        var r = CrudScaffold.Generate(_project, model, fields.Length == 0 ? null : CrudScaffold.ParseFields(fields), Flag(body, "virtual"), Flag(body, "auth"), Flag(body, "force"));
+        var made = new List<(string, object?)>
         {
-            ["name"] = item.Name,
-            ["version"] = "0.8.1",
-            ["category"] = "UI Kit",
-            ["description"] = item.Summary,
-            ["tags"] = new List<string> { "zero-js", "lyncs", item.Name.ToLowerInvariant() },
-            ["installed"] = File.Exists(Path.Combine(compDir, item.Name + ".lyncs"))
-        }).ToList();
-
-        var tables = LynDb.HasConnection()
-            ? LynDb.Connection().Tables().Where(t => !t.StartsWith("_lyn_", StringComparison.Ordinal)).ToList()
-            : new List<string>();
-
-        var files = _project.CompiledFiles.Keys.Select(f => _project.DisplayPath(f)).OrderBy(x => x, StringComparer.Ordinal).ToList();
-
-        return new Dictionary<string, object?>(StringComparer.Ordinal)
-        {
-            ["catalog"] = catalog,
-            ["componentsDir"] = _project.DisplayPath(compDir),
-            ["componentsNamespace"] = "Lyn.Compiled",
-            ["tables"] = tables,
-            ["files"] = files
+            ("ok", true), ("path", _project.DisplayPath(r.Path)), ("component", r.Component), ("table", r.Table), ("route", r.Route), ("mode", r.Mode)
         };
+        if (r.Migration is not null) made.Add(("migration", _project.DisplayPath(r.Migration))); // the table isn't there yet: migrations/run makes it
+        return Written(made.ToArray());
     }
 
-    private LynResponse ApiUiAdd(LynRequest req)
+    /// <summary>A project file as a bundle. Only the project's own .lyncs files: the path comes from the page.</summary>
+    private LynResponse UiExport(LynRequest req)
     {
-        var body = req.JsonMap();
-        string name = (body.GetValueOrDefault("name")?.ToString() ?? "").Trim();
-        bool force = body.GetValueOrDefault("force") is true;
-        if (name.Length == 0) return LynResponse.Json(new Dictionary<string, object?> { ["error"] = "Component name is required" }, 400);
-        string path = UiKit.AddToProject(_project.Config.Root, name, force);
-        _project.ReloadIfChanged();
-        return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = true, ["path"] = _project.DisplayPath(path), ["namespace"] = "Lyn.Compiled" });
+        var body = Body(req);
+        string wanted = Text(body, "file");
+        if (wanted.Length == 0 || wanted.Contains("..", StringComparison.Ordinal)) return Error("Valid project .lyncs file is required", 400);
+        string? file = _project.Config.SourceFiles().FirstOrDefault(p => _project.DisplayPath(p) == wanted.TrimStart('/'));
+        if (file is null || new FileInfo(file).LinkTarget is not null) return Error("Only .lyncs files inside the project's sources can be exported", 404);
+        var meta = new[] { "name", "version", "author", "description" }.Where(k => Text(body, k).Length > 0).ToDictionary(k => k, k => (object?)Text(body, k));
+        return Ok(("ok", true), ("bundle", UiKit.Export(file, null, meta)));
     }
 
-    private LynResponse ApiUiCrud(LynRequest req)
+    private LynResponse UiInstall(LynRequest req)
     {
-        var body = req.JsonMap();
-        string model = (body.GetValueOrDefault("model")?.ToString() ?? "").Trim();
-        bool auth = body.GetValueOrDefault("auth") is true;
-        bool force = body.GetValueOrDefault("force") is true;
-        if (model.Length == 0) return LynResponse.Json(new Dictionary<string, object?> { ["error"] = "Model or table name is required" }, 400);
-
-        // The name goes into generated C#: letters, digits and spaces only
-        model = Regex.Replace(model, @"[^A-Za-z0-9_ -]+", " ").Trim();
-        string slug = Regex.Replace(model.ToLowerInvariant(), @"[^a-z0-9]+", "_").Trim('_');
-        if (slug.Length == 0 || !char.IsAsciiLetter(slug[0]))
-            return LynResponse.Json(new Dictionary<string, object?> { ["error"] = "The model or table name must start with a letter" }, 400);
-        string comp = string.Concat(slug.Split('_', StringSplitOptions.RemoveEmptyEntries).Select(w => char.ToUpperInvariant(w[0]) + w[1..])) + "Page";
-        string pagesDir = Path.Combine(_project.Config.UiDir, "pages");
-        Directory.CreateDirectory(pagesDir);
-        string outPath = Path.Combine(pagesDir, slug + ".lyncs");
-        if (File.Exists(outPath) && !force)
-            return LynResponse.Json(new Dictionary<string, object?> { ["error"] = $"File already exists: {_project.DisplayPath(outPath)} (enable Overwrite)" }, 409);
-
-        UiKit.AddToProject(_project.Config.Root, "CrudPanel", force: false);
-        string authAttr = auth ? "[Auth]\n" : "";
-        File.WriteAllText(outPath, $$"""
-{{authAttr}}public LynNode {{comp}}() {
-    Page.title("{{comp}}");
-    var rows = new List<Dict> {
-        dict("id", 1, "name", "Sample {{model}}")
-    };
-    return (
-        <main style="max-width:860px;margin:2rem auto;padding:0 1rem">
-            <CrudPanel initialRows={rows} title="{{model}}" />
-        </main>
-    );
-}
-""");
-        _project.ReloadIfChanged();
-        return LynResponse.Json(new Dictionary<string, object?>
-        {
-            ["ok"] = true,
-            ["path"] = _project.DisplayPath(outPath),
-            ["component"] = comp,
-            ["table"] = slug,
-            ["route"] = "/" + slug
-        });
+        string bundle = Text(Body(req), "bundle");
+        if (bundle.Length == 0) return Error("Paste a .lyn-ui.json bundle to install", 400);
+        string path = UiKit.InstallText(bundle, ComponentsDir, Flag(Body(req), "force"), _project);
+        return Written(("ok", true), ("path", _project.DisplayPath(path)), ("namespace", Namespace));
     }
 
-    private LynResponse ApiUiExport(LynRequest req)
-    {
-        return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = true, ["bundle"] = LynJson.Parse(UiKit.BundleJson(_project.Config.Root)) });
-    }
+    // Diagnostics, live channels
 
-    private LynResponse ApiUiInstall(LynRequest req)
-    {
-        var body = req.JsonMap();
-        string bundleJson = (body.GetValueOrDefault("bundle")?.ToString() ?? "").Trim();
-        bool force = body.GetValueOrDefault("force") is true;
-        if (bundleJson.Length == 0) return LynResponse.Json(new Dictionary<string, object?> { ["error"] = "Paste a JSON bundle to install" }, 400);
-        var installed = UiKit.InstallBundleJson(_project.Config.Root, bundleJson, force);
-        _project.ReloadIfChanged();
-        return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = true, ["installed"] = installed, ["namespace"] = "Lyn.Compiled" });
-    }
-
-    private LynResponse ApiLiveNotify(LynRequest req)
-    {
-        var body = req.JsonMap();
-        string ch = body.GetValueOrDefault("channel")?.ToString()?.Trim() ?? "";
-        if (ch.Length == 0) return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = "Channel required" }, 400);
-        var ev = _project.LiveHub.Notify(ch, body.GetValueOrDefault("payload"));
-        return LynResponse.Json(new Dictionary<string, object?>
-        {
-            ["ok"] = true,
-            ["event"] = new Dictionary<string, object?> { ["id"] = ev.Id, ["channel"] = ev.Channel, ["ts"] = ev.Timestamp }
-        });
-    }
-
-    private Dictionary<string, object?> DiagnosticsPayload()
+    private Dictionary<string, object?> Diagnostics()
     {
         var check = _project.CheckAll();
-        var problems = check.Diagnostics.Select(d => new Dictionary<string, object?>
-        {
-            ["file"] = d.GetValueOrDefault("file") ?? "",
-            ["line"] = d.GetValueOrDefault("line") ?? 0,
-            ["column"] = d.GetValueOrDefault("column") ?? 0,
-            ["message"] = d.GetValueOrDefault("message") ?? ""
-        }).ToList();
-
-        return new Dictionary<string, object?>(StringComparer.Ordinal)
-        {
-            ["ok"] = check.Ok,
-            ["files"] = check.Files,
-            ["problems"] = problems,
-            ["errors"] = problems
-        };
+        return Map(("files", check.Files), ("problems", check.Diagnostics.Select(d =>
+            Map(("message", d["message"]), ("file", d["file"]), ("line", d["line"]), ("column", d["col"]))).ToList()));
     }
 
-    /// <summary>One statement that only reads. Quoted text and comments are blanked first, the way the database reads
-    /// them: a quote inside a comment doesn't start a string, and a comment mark inside a string doesn't start a comment.</summary>
-    internal static bool IsReadOnlySql(string sql)
+    private LynResponse LiveNotify(LynRequest req)
     {
-        var plain = new StringBuilder(sql.Length);
-        int i = 0;
-        while (i < sql.Length)
-        {
-            char c = sql[i];
-            string? end = c switch
-            {
-                '\'' or '"' or '`' => c.ToString(),
-                '[' => "]",
-                '-' when i + 1 < sql.Length && sql[i + 1] == '-' => "\n",
-                '/' when i + 1 < sql.Length && sql[i + 1] == '*' => "*/",
-                _ => null
-            };
-            if (end is null) { plain.Append(c); i++; continue; }
-            bool comment = c is '-' or '/';
-            int close = sql.IndexOf(end, i + (comment ? 2 : 1), StringComparison.Ordinal);
-            if (close < 0)
-            {
-                if (c == '-') break; // a comment to the end of the text
-                return false;        // left open: nothing after it is known to be text or code
-            }
-            plain.Append(comment ? " " : "x");
-            i = close + end.Length;
-        }
-        string text = plain.ToString().TrimEnd(' ', '\t', '\r', '\n', ';');
-        if (text.Contains(';') || !ReadOnlySqlRe.IsMatch(text)) return false;
-        return !text.TrimStart().StartsWith("PRAGMA", StringComparison.OrdinalIgnoreCase) || ReadPragmaRe.IsMatch(text);
-    }
-
-    private static string LoadStudioHtml()
-    {
-        // The component graph view is one file shared by every Lyn port
-        string page = LoadResource("studio.html");
-        int end = page.LastIndexOf("</body>", StringComparison.Ordinal);
-        string graph = "<script>\n" + LoadResource("studio-graph.js") + "</script>\n";
-        return end < 0 ? page + graph : page.Insert(end, graph);
-    }
-
-    private static string LoadResource(string name)
-    {
-        Assembly asm = typeof(LynStudio).Assembly;
-        using var stream = asm.GetManifestResourceStream("Lyn.Studio.Resources." + name)
-            ?? throw new FileNotFoundException($"Embedded Studio resource '{name}' not found");
-        using var reader = new StreamReader(stream, Encoding.UTF8);
-        return reader.ReadToEnd();
+        string channel = Text(Body(req), "channel");
+        if (channel.Length == 0) return Error("Channel required", 400);
+        var ev = _project.LiveHub.Notify(channel, Body(req).GetValueOrDefault("payload"));
+        return Ok(("ok", true), ("event", Map(("id", ev.Id), ("channel", ev.Channel), ("ts", ev.Timestamp))));
     }
 }

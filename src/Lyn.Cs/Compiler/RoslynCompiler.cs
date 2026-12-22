@@ -50,20 +50,34 @@ public static class RoslynCompiler
     public static CompiledAssembly Compile(
         string assemblyName,
         IReadOnlyList<(string FileName, string SourceCode)> sources,
-        Dictionary<string, FileCompiler.CompiledFile> byClassName)
+        Dictionary<string, FileCompiler.CompiledFile> byClassName,
+        Action<byte[]>? inspect = null)
     {
         EnsureRoslyn();
         if (_codeAnalysisAsm is not null && _csharpAsm is not null)
         {
-            return CompileInProcess(assemblyName, sources, byClassName);
+            return Load(assemblyName, EmitInProcess(assemblyName, sources, byClassName), inspect);
         }
         if (!string.IsNullOrEmpty(_roslynBinCoreDir))
         {
-            return CompileViaCscProcess(assemblyName, sources, byClassName);
+            return Load(assemblyName, EmitViaCscProcess(assemblyName, sources, byClassName), inspect);
         }
         throw new InvalidOperationException(
             "Unable to locate .NET SDK Roslyn compiler (Microsoft.CodeAnalysis.CSharp.dll / csc.dll). Ensure the .NET SDK is installed and DOTNET_ROOT or PATH is set.");
     }
+
+    /// <param name="inspect">Sees the assembly before any of it is loaded, and throws to refuse it.</param>
+    private static CompiledAssembly Load(string assemblyName, byte[] peBytes, Action<byte[]>? inspect)
+    {
+        inspect?.Invoke(peBytes);
+        var ctx = new CollectibleContext(assemblyName);
+        using var ms = new MemoryStream(peBytes);
+        return new CompiledAssembly(ctx.LoadFromStream(ms), ctx, peBytes);
+    }
+
+    /// <summary>A console program from one source file (its bytes), or null when Roslyn can't load in-process.</summary>
+    internal static byte[]? CompileProgram(string assemblyName, string source) =>
+        CanCheck ? EmitInProcess(assemblyName, new[] { (assemblyName + ".cs", source) }, new(), "ConsoleApplication") : null;
 
     private static void EnsureRoslyn()
     {
@@ -213,10 +227,11 @@ public static class RoslynCompiler
         return null;
     }
 
-    private static CompiledAssembly CompileInProcess(
+    private static byte[] EmitInProcess(
         string assemblyName,
         IReadOnlyList<(string FileName, string SourceCode)> sources,
-        Dictionary<string, FileCompiler.CompiledFile> byClassName)
+        Dictionary<string, FileCompiler.CompiledFile> byClassName,
+        string outputKind = "DynamicallyLinkedLibrary")
     {
         var ca = _codeAnalysisAsm!;
         var cs = _csharpAsm!;
@@ -272,8 +287,8 @@ public static class RoslynCompiler
             refsArray.SetValue(createFromFile.Invoke(null, invokeArgs)!, i);
         }
 
-        // CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary)
-        object dllKind = Enum.Parse(outputKindType, "DynamicallyLinkedLibrary");
+        // CSharpCompilationOptions(OutputKind)
+        object dllKind = Enum.Parse(outputKindType, outputKind);
         ConstructorInfo optsCtor = compOptsType.GetConstructors(BindingFlags.Public | BindingFlags.Instance)
             .OrderBy(c => c.GetParameters().Length)
             .First(c => c.GetParameters().Length >= 1 && c.GetParameters()[0].ParameterType == outputKindType);
@@ -359,11 +374,7 @@ public static class RoslynCompiler
                 firstFile, firstLine, firstCol);
         }
 
-        byte[] peBytes = peStream.ToArray();
-        var ctx = new CollectibleContext(assemblyName);
-        peStream.Position = 0;
-        Assembly loaded = ctx.LoadFromStream(peStream);
-        return new CompiledAssembly(loaded, ctx, peBytes);
+        return peStream.ToArray();
     }
 
     /// <summary>A problem Roslyn found, in generated-code coordinates (0-based offsets, 1-based line and column).</summary>
@@ -489,7 +500,7 @@ public static class RoslynCompiler
 
     private static readonly Regex CscErrRe = new(@"^(.+?)\((\d+),(\d+)\):\s*error\s+(CS\d+):\s*(.+)$", RegexOptions.Compiled);
 
-    internal static CompiledAssembly CompileViaCscProcess(
+    internal static byte[] EmitViaCscProcess(
         string assemblyName,
         IReadOnlyList<(string FileName, string SourceCode)> sources,
         Dictionary<string, FileCompiler.CompiledFile> byClassName)
@@ -549,11 +560,7 @@ public static class RoslynCompiler
                 throw new LynErrors.CompileError("C# compilation failed:\n" + combined, "<lyncs>", 1, 1);
             }
 
-            byte[] peBytes = File.ReadAllBytes(outDll);
-            var ctx = new CollectibleContext(assemblyName);
-            using var ms = new MemoryStream(peBytes);
-            Assembly loaded = ctx.LoadFromStream(ms);
-            return new CompiledAssembly(loaded, ctx, peBytes);
+            return File.ReadAllBytes(outDll);
         }
         finally
         {

@@ -1,0 +1,285 @@
+using System.Diagnostics;
+using System.Text;
+using Lyn.Compiler;
+using Lyn.Json;
+using Lyn.Ui;
+using Lyn.Util;
+
+namespace Lyn.Studio;
+
+/// <summary>
+/// Runs the demo of a component from the online registry, which is somebody else's code: never in the dev server's own
+/// process, but in a .NET process of its own, which ends after it. What holds it back:
+///
+/// - what it may use is a list (<see cref="DemoCode"/>), checked before any of it is loaded: no files, network, programs,
+///   environment, reflection or native code;
+/// - the process gets no value of .env and no other setting of the app, only the few environment variables .NET needs, and a
+///   temporary folder of its own as home and working folder, deleted afterwards;
+/// - time, memory and output are limited, and it can write no file: its page comes through a pipe;
+/// - on macOS the system's sandbox takes network, other programs and the developer's files away as well.
+///
+/// These are layers, not a container: Studio asks before it runs the code of another repository. The page is shown in a
+/// sandboxed frame.
+/// </summary>
+internal static class RemoteDemo
+{
+    /// <summary>For the whole process, .NET's start and the compiler included; the demo's own code gets <see cref="OwnSeconds"/>.</summary>
+    private const int Seconds = 30, OwnSeconds = 10;
+    private const int MaxBytes = 4 * 1024 * 1024, HeapMb = 400, Kept = 16;
+    private const string MacSandbox = "/usr/bin/sandbox-exec", Failed = "[lyn-demo] ", Program = "LynDemo";
+    /// <summary>The environment variables passed on: what a .NET process needs, nothing that could hold a secret.</summary>
+    private static readonly string[] PassedOn = { "PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "SystemRoot", "SystemDrive", "windir", "PATHEXT", "ComSpec" };
+
+    private static readonly object OneAtATime = new();
+    /// <summary>The pages made last, so that opening a demo again (or twice at once) runs nothing.</summary>
+    private static readonly List<(string Key, string Page)> Pages = new();
+    private static byte[]? _program;
+
+    /// <summary>The HTML page that shows <paramref name="demo"/>, .lyncs code that uses the component in <paramref name="component"/>.</summary>
+    public static string Page(string title, string component, string demo)
+    {
+        string key = string.Join('\0', title, component, demo);
+        lock (OneAtATime)
+        {
+            int at = Pages.FindIndex(p => p.Key == key);
+            string page = at >= 0 ? Pages[at].Page : Run(title, component, demo, TimeSpan.FromSeconds(Seconds), MaxBytes);
+            if (at >= 0) Pages.RemoveAt(at);
+            Pages.Add((key, page));
+            if (Pages.Count > Kept) Pages.RemoveAt(0);
+            return page;
+        }
+    }
+
+    internal static string Run(string title, string component, string demo, TimeSpan limit, int maxBytes)
+    {
+        string framework = typeof(RemoteDemo).Assembly.Location;
+        _program ??= RoslynCompiler.CompileProgram(Program, $$"""
+            using System.Reflection;
+            [assembly: AssemblyVersion("1.0.0.0")]
+            internal static class Program
+            {
+                private static int Main(string[] args) =>
+                    (int)Assembly.Load("Lyn.Cs").GetType("{{typeof(RemoteDemo).FullName}}", true)!.GetMethod("{{nameof(Child)}}", BindingFlags.NonPublic | BindingFlags.Static)!.Invoke(null, new object[] { args[0] })!;
+            }
+            """);
+        if (_program is null || framework.Length == 0)
+            throw new InvalidOperationException("The demo can't run: it needs a process of its own, and this app has no .NET SDK or no Lyn.Cs.dll to start one with");
+
+        string dir = Directory.CreateTempSubdirectory("lyn-studio-demo-").FullName;
+        try
+        {
+            dir = RealPath(dir);
+            string ui = Directory.CreateDirectory(Path.Combine(dir, "ui")).FullName;
+            File.WriteAllText(Path.Combine(ui, "component.lyncs"), component);
+            File.WriteAllText(Path.Combine(ui, "demo.lyncs"), demo);
+            File.WriteAllText(Path.Combine(dir, "title.txt"), title);
+            string program = Path.Combine(dir, Program + ".dll");
+            File.WriteAllBytes(program, _program);
+            File.Copy(framework, Path.Combine(dir, "Lyn.Cs.dll"));
+            File.WriteAllText(Path.Combine(dir, Program + ".runtimeconfig.json"), LynJson.Stringify(new Dictionary<string, object?>
+            {
+                ["runtimeOptions"] = new Dictionary<string, object?>
+                {
+                    ["framework"] = new Dictionary<string, object?> { ["name"] = "Microsoft.NETCore.App", ["version"] = Environment.Version.ToString() },
+                    ["configProperties"] = new Dictionary<string, object?>
+                    {
+                        ["System.GC.HeapHardLimit"] = HeapMb * 1024 * 1024,
+                        ["System.GC.Concurrent"] = false,
+                        ["System.Runtime.TieredPGO"] = false
+                    }
+                }
+            }));
+
+            var psi = Command(dir, program);
+            var (code, page, said) = Watch(psi, limit, maxBytes);
+            if (code != 0) throw new InvalidOperationException("The demo doesn't run: " + Problem(said, dir));
+            if (page.Length == 0) throw new InvalidOperationException("The demo doesn't run: it ended without a page");
+            return page;
+        }
+        finally
+        {
+            try { Directory.Delete(dir, true); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { /* a temporary folder */ }
+        }
+    }
+
+    private static ProcessStartInfo Command(string dir, string program)
+    {
+        string dotnet = DotnetProgram();
+        var command = new List<string>();
+        if (!OperatingSystem.IsWindows())
+        {
+            // No core dump, and no file it could write to: what it makes comes through the pipe
+            command.AddRange(new[] { "/bin/sh", "-c", "ulimit -c 0; ulimit -f 0; exec \"$@\"", "sh" });
+            if (OperatingSystem.IsMacOS() && File.Exists(MacSandbox)) command.AddRange(new[] { MacSandbox, "-p", MacProfile(dir, dotnet) });
+        }
+        command.AddRange(new[] { dotnet, "exec", program, dir });
+        var psi = new ProcessStartInfo(command[0]) { WorkingDirectory = dir, UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true, RedirectStandardInput = true };
+        foreach (string arg in command.Skip(1)) psi.ArgumentList.Add(arg);
+        var pass = PassedOn.Select(n => (Name: n, Value: Environment.GetEnvironmentVariable(n))).Where(v => v.Value is not null).ToList();
+        psi.Environment.Clear();
+        foreach (var (name, value) in pass) psi.Environment[name] = value;
+        foreach (string name in new[] { "HOME", "TMPDIR", "TMP", "TEMP", "USERPROFILE", "DOTNET_CLI_HOME" }) psi.Environment[name] = dir;
+        psi.Environment["DOTNET_ROOT"] = Path.GetDirectoryName(dotnet);
+        psi.Environment["DOTNET_EnableDiagnostics"] = "0"; // its debugger and profiler ports are files in the temporary folder
+        psi.Environment["DOTNET_EnableWriteXorExecute"] = "0"; // which maps code through a file
+        psi.Environment["DOTNET_gcServer"] = "0";
+        return psi;
+    }
+
+    /// <summary>
+    /// The dotnet program that this process's own runtime belongs to (&lt;root&gt;/shared/Microsoft.NETCore.App/&lt;version&gt;/), or the
+    /// one it was started with.
+    /// </summary>
+    private static string DotnetProgram()
+    {
+        string name = OperatingSystem.IsWindows() ? "dotnet.exe" : "dotnet";
+        string root = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(typeof(object).Assembly.Location) ?? "/", "..", "..", ".."));
+        string own = Path.Combine(root, name);
+        if (File.Exists(own)) return RealPath(own);
+        return Environment.ProcessPath is { } p && Path.GetFileName(p).Equals(name, StringComparison.OrdinalIgnoreCase) ? RealPath(p)
+            : throw new InvalidOperationException("The demo can't run: no dotnet program was found in " + root);
+    }
+
+    /// <summary>Everything allowed but network, other programs, writing, and reading beyond .NET, the system and its own folder.</summary>
+    internal static string MacProfile(string dir, string dotnet)
+    {
+        static string Quote(string path) => "\"" + path.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"";
+        var read = new[] { "/System", "/usr", "/opt", "/Library/Apple", "/private/etc/localtime", "/private/var/db/timezone", "/dev", Path.GetDirectoryName(dotnet)!, dir };
+        return $"""
+            (version 1)
+            (allow default)
+            (deny network*)
+            (deny process-fork)
+            (deny process-exec*)
+            (allow process-exec* (literal {Quote(dotnet)}))
+            (deny file-write*)
+            (allow file-write* (literal "/dev/null"))
+            (deny file-read-data)
+            (allow file-read-data (literal "/") {string.Join(' ', read.Distinct().Select(p => $"(subpath {Quote(p)})"))})
+            """;
+    }
+
+    /// <summary>The path without symbolic links: macOS's temporary folder is one, and its sandbox compares real paths.</summary>
+    private static string RealPath(string path)
+    {
+        string full = Path.GetFullPath(path), real = Path.GetPathRoot(full)!;
+        foreach (string part in full[real.Length..].Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries))
+        {
+            real = Path.Combine(real, part);
+            FileSystemInfo at = Directory.Exists(real) ? new DirectoryInfo(real) : new FileInfo(real);
+            if (at.LinkTarget is not null && at.ResolveLinkTarget(true) is { } to) real = RealPath(to.FullName);
+        }
+        return real;
+    }
+
+    /// <summary>
+    /// Runs it to its end, or kills it and what it started when it goes over a limit. Nothing here waits longer than the
+    /// limit: not for output that never ends, nor for a process that left a pipe open behind it.
+    /// </summary>
+    internal static (int Code, string Out, string Err) Watch(ProcessStartInfo psi, TimeSpan limit, int maxBytes)
+    {
+        using var p = ChildProcess.Start(psi);
+        p.StandardInput.Close();
+        var clock = Stopwatch.StartNew();
+        using var tooMuch = new CancellationTokenSource();
+        Task<string> page = ReadUpTo(p.StandardOutput.BaseStream, maxBytes, tooMuch), said = ReadUpTo(p.StandardError.BaseStream, maxBytes, tooMuch);
+        string? stopped = null;
+        try
+        {
+            using var over = CancellationTokenSource.CreateLinkedTokenSource(tooMuch.Token);
+            over.CancelAfter(limit);
+            try
+            {
+                p.WaitForExitAsync(over.Token).GetAwaiter().GetResult();
+                Task.WaitAll(new Task[] { page, said }, TimeSpan.FromSeconds(2));
+            }
+            catch (OperationCanceledException) { /* below */ }
+            if (tooMuch.IsCancellationRequested) stopped = $"it wrote more than {maxBytes / 1024} KB";
+            else if (!p.HasExited) stopped = $"it took longer than {limit.TotalSeconds:0.#} seconds";
+        }
+        finally { ChildProcess.Kill(p); }
+        if (stopped is not null) throw new InvalidOperationException("The demo was stopped: " + stopped);
+        return (p.ExitCode, page.IsCompletedSuccessfully ? page.Result : "", said.IsCompletedSuccessfully ? said.Result : "");
+    }
+
+    private static async Task<string> ReadUpTo(Stream from, int most, CancellationTokenSource tooMuch)
+    {
+        using var all = new MemoryStream();
+        var part = new byte[64 * 1024];
+        for (int n; (n = await from.ReadAsync(part).ConfigureAwait(false)) > 0;)
+        {
+            all.Write(part, 0, n);
+            if (all.Length <= most) continue;
+            tooMuch.Cancel();
+            return "";
+        }
+        return Encoding.UTF8.GetString(all.ToArray());
+    }
+
+    /// <summary>What the process said last, without the temporary folder's name.</summary>
+    internal static string Problem(string said, string dir)
+    {
+        int from = said.LastIndexOf(Failed, StringComparison.Ordinal);
+        said = from >= 0 ? said[(from + Failed.Length)..] : said[Math.Max(0, said.Length - 2000)..];
+        said = said.Replace(dir + Path.DirectorySeparatorChar, "").Replace(dir, "").Trim();
+        return said.Length == 0 ? "it said nothing" : said.Length > 4000 ? said[..4000] + "…" : said;
+    }
+
+    // -----------------------------------------------------------------------------------------------------------------
+    // In the other process
+
+    /// <summary>What the program in the temporary folder calls: compiles, checks and renders the demo to standard output.</summary>
+    private static int Child(string dir)
+    {
+        Limit(Seconds); // the dev server that would have stopped it may be gone
+        try
+        {
+            using var output = Console.OpenStandardOutput();
+            output.Write(Encoding.UTF8.GetBytes(Render(dir, () => Limit(OwnSeconds))));
+            output.Flush();
+            return End(0);
+        }
+        catch (Exception e)
+        {
+            var why = e is System.Reflection.TargetInvocationException { InnerException: { } inner } ? inner : e;
+            Console.Error.WriteLine(Failed + why.Message);
+            return End(1);
+        }
+    }
+
+    private static int End(int code)
+    {
+        Environment.Exit(code); // threads of the demo must not keep it open
+        return code;
+    }
+
+    private static void Limit(int seconds) =>
+        new Thread(() =>
+        {
+            Thread.Sleep(TimeSpan.FromSeconds(seconds));
+            Console.Error.WriteLine($"{Failed}it was stopped after {seconds} seconds");
+            Environment.Exit(3);
+        }) { IsBackground = true, Name = "lyn-demo-limit" }.Start();
+
+    /// <summary>Compiles the two files in <paramref name="dir"/> as an app of their own and renders the demo's page.</summary>
+    /// <param name="starting">Called once the code is compiled and checked, before any of it runs.</param>
+    internal static string Render(string dir, Action starting)
+    {
+        using var project = new LynProject(new LynConfig(dir) { Navigation = "mpa", Dev = false, FilePages = false, Title = File.ReadAllText(Path.Combine(dir, "title.txt")) })
+        {
+            InspectAssembly = assembly =>
+            {
+                DemoCode.Check(assembly);
+                starting();
+            }
+        };
+        project.Load();
+        string name = "Demo";
+        if (!project.Components.ContainsKey(name))
+            name = UiKit.ComponentNames(File.ReadAllText(Path.Combine(dir, "ui", "demo.lyncs")), "demo.lyncs").FirstOrDefault()
+                ?? throw new ArgumentException("the demo's file defines no component");
+        var route = new LynProject.PageRoute("/", new System.Text.RegularExpressions.Regex(@"\A/\z"), new(), name, new(), "", true);
+        string html = project.RenderPage(route, new(), "/", new(), null).Html;
+        return html.Replace("<body>", "<body style=\"margin:0;padding:16px;background:#f8fafc;font-family:ui-sans-serif,system-ui,sans-serif\">");
+    }
+}

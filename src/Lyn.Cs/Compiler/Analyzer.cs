@@ -839,14 +839,7 @@ public sealed class Analyzer
                 case "step": spec["step"] = Unquote(v); break;
                 case "rows": if (int.TryParse(Unquote(v), out int r)) spec["rows"] = r; break;
                 case "options":
-                    var opts = new List<Dictionary<string, object?>>();
-                    foreach (string o in ParseStringArray(v))
-                    {
-                        int ep = o.IndexOf('=');
-                        if (ep > 0) opts.Add(new Dictionary<string, object?> { ["value"] = o[..ep], ["label"] = o[(ep + 1)..] });
-                        else opts.Add(new Dictionary<string, object?> { ["value"] = o, ["label"] = o });
-                    }
-                    spec["options"] = opts;
+                    spec["options"] = AdminMeta.Options(ParseStringArray(v));
                     break;
             }
         }

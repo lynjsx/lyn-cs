@@ -347,14 +347,35 @@ public static class LynAuth
         || key.EndsWith("_secret", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>The stored row of an account, password included; null when there is none.</summary>
-    internal static Dictionary<string, object?>? StoredAccount(string id)
+    internal static Dictionary<string, object?>? StoredAccount(string id) =>
+        AccountRow(id) ?? RegisteredUsersRaw().FirstOrDefault(u => SameId(u, id));
+
+    /// <summary>The account with this id, from the accounts resolver, the users table or the registered users, without its
+    /// password; null when none has it.</summary>
+    internal static Dictionary<string, object?>? FindAccount(string id)
     {
-        if (LynDb.HasConnection() && LynDb.HasTable(TableName))
+        var known = _accountsResolver?.Invoke().FirstOrDefault(u => SameId(u, id)) ?? StoredAccount(id);
+        return known is null ? null : StripPassword(known);
+    }
+
+    // As texts: "7x" is no account 7, which MySQL takes it for
+    private static bool SameId(Dictionary<string, object?> row, string id) =>
+        id.Length > 0 && string.Equals(Convert.ToString(row.GetValueOrDefault(IdColumn), System.Globalization.CultureInfo.InvariantCulture), id, StringComparison.Ordinal);
+
+    private static Dictionary<string, object?>? AccountRow(string id)
+    {
+        if (id.Length == 0 || !LynDb.HasConnection() || !LynDb.HasTable(TableName)) return null;
+        // PostgreSQL compares a number column with numbers only, and a text column with texts
+        bool number = long.TryParse(id, out long n) && n.ToString(System.Globalization.CultureInfo.InvariantCulture) == id;
+        foreach (object key in number ? new object[] { n, id } : new object[] { id })
         {
-            var row = LynDb.Table(TableName).Where(IdColumn, id).First();
-            if (row is not null) return row;
+            try
+            {
+                if (LynDb.Table(TableName).Where(IdColumn, key).First() is { } row && SameId(row, id)) return row;
+            }
+            catch (System.Data.Common.DbException) { /* the other type */ }
         }
-        return RegisteredUsersRaw().FirstOrDefault(u => string.Equals(u.GetValueOrDefault(IdColumn)?.ToString(), id, StringComparison.Ordinal));
+        return null;
     }
 
     /// <summary>Changes when the account's password does; says nothing about it without the app secret.</summary>
@@ -364,27 +385,33 @@ public static class LynAuth
         return HmacHex("password-fingerprint:" + stored, Secret())[..32];
     }
 
+    /// <summary>Whether a key to sign with is configured: SetSecret, LYN_APP_SECRET or APP_KEY.</summary>
+    internal static bool HasSecret() => !string.IsNullOrEmpty(_secret) || !string.IsNullOrEmpty(LynEnv.Get("LYN_APP_SECRET")) || !string.IsNullOrEmpty(LynEnv.Get("APP_KEY"));
+
     public static string Secret()
     {
         string? s = _secret;
-        if (string.IsNullOrEmpty(s)) s = LynEnv.Get("LYN_APP_SECRET");
+        string name = "LYN_APP_SECRET";
+        if (string.IsNullOrEmpty(s)) s = LynEnv.Get(name);
+        // The name of lyn new's .env, the same in every Lyn port
+        if (string.IsNullOrEmpty(s)) s = LynEnv.Get(name = "APP_KEY");
         if (!string.IsNullOrEmpty(s))
         {
             if (Encoding.UTF8.GetByteCount(s) < 32)
             {
                 // A short key can be guessed offline from any signed token: refuse it where it matters
                 if (LynConfig.IsProductionEnv())
-                    throw new InvalidOperationException("LYN_APP_SECRET must be at least 32 bytes in production: refusing to sign or verify with a short key");
+                    throw new InvalidOperationException($"{name} must be at least 32 bytes in production: refusing to sign or verify with a short key");
                 if (!_warnedShort)
                 {
                     _warnedShort = true;
-                    Console.Error.WriteLine("[lyn] WARNING: LYN_APP_SECRET is shorter than 32 bytes; use a long random value.");
+                    Console.Error.WriteLine($"[lyn] WARNING: {name} is shorter than 32 bytes; use a long random value.");
                 }
             }
             return s;
         }
         if (LynConfig.IsProductionEnv())
-            throw new InvalidOperationException("LYN_APP_SECRET must be set in production: refusing to sign or verify sessions without it");
+            throw new InvalidOperationException("LYN_APP_SECRET (or APP_KEY) must be set in production: refusing to sign or verify sessions without it");
 
         lock (SecretLock)
         {
@@ -392,7 +419,7 @@ public static class LynAuth
             if (!_warnedDefault)
             {
                 _warnedDefault = true;
-                Console.Error.WriteLine("[lyn] WARNING: LYN_APP_SECRET is not set; using a random per-process key (sessions end on restart).");
+                Console.Error.WriteLine("[lyn] WARNING: neither LYN_APP_SECRET nor APP_KEY is set; using a random per-process key (sessions end on restart).");
             }
             return _devSecret;
         }

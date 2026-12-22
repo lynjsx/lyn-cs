@@ -85,6 +85,9 @@ public sealed partial class LynProject : IDisposable
     public IReadOnlyList<AdminFnEntry> AdminOnlyFunctions => _adminOnlyFunctions;
     public IReadOnlyDictionary<string, FileCompiler.CompiledFile> CompiledFiles => _compiledFiles;
 
+    /// <summary>Sees the compiled assembly before any of its code can run, and throws to refuse it (Studio's remote demos).</summary>
+    internal Action<byte[]>? InspectAssembly { get; init; }
+
     public LynProject(LynConfig config)
     {
         Config = config;
@@ -252,7 +255,7 @@ public sealed partial class LynProject : IDisposable
 
         foreach (string cs in code) sources.Add((cs, File.ReadAllText(cs, Encoding.UTF8)));
 
-        var compiled = RoslynCompiler.Compile($"LynCompiled_{buildId}", sources, byClass);
+        var compiled = RoslynCompiler.Compile($"LynCompiled_{buildId}", sources, byClass, InspectAssembly);
         UnloadContext();
         _currentLoadContext = compiled.LoadContext;
         _currentAssembly = compiled.Assembly;

@@ -1,6 +1,8 @@
 using System.Collections;
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Globalization;
+using System.Net;
 using System.Reflection;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -11,6 +13,7 @@ using Lyn.Env;
 using Lyn.Http;
 using Lyn.Json;
 using Lyn.Runtime;
+using Lyn.Studio;
 
 namespace Lyn.Admin;
 
@@ -18,7 +21,8 @@ namespace Lyn.Admin;
 /// Application Admin Console mounted at /_lyn/admin.
 /// Auto-discovers [Admin] endpoints, RPCs, admin-only functions, convention /api/admin/* routes,
 /// and AdminRegistry items into 9 typed renderers, with CSV Import/Export, rate-limited Login,
-/// Localhost Dev Quick Sign-In, built-in 9-guide Docs dock, and Granular RBAC management.
+/// Localhost Dev Quick Sign-In, built-in 9-guide Docs dock, and Granular RBAC management. The pages are the ones every Lyn
+/// port shares (Studio/Resources/ui); what they show comes from the JSON API here (lyn-php's docs/studio-api.md).
 /// </summary>
 public sealed class AdminPanel
 {
@@ -38,10 +42,11 @@ public sealed class AdminPanel
     private static readonly ConcurrentDictionary<string, Queue<long>> LoginAttempts = new(StringComparer.Ordinal);
     // Failed sign-ins per account, whatever address they came from
     private static readonly ConcurrentDictionary<string, Queue<long>> AccountFailures = new(StringComparer.Ordinal);
-    // Addresses that signed in to an account before: someone else's guesses don't lock them out of it
-    private static readonly ConcurrentDictionary<string, bool> KnownSignIns = new(StringComparer.Ordinal);
+    // When a right password for an account last came from an address: someone else's guesses don't lock it out
+    private static readonly ConcurrentDictionary<string, long> KnownSignIns = new(StringComparer.Ordinal);
+    private const long KnownSignInMs = 30L * 24 * 3600 * 1000;
     private const int AccountFailureMax = 20;
-    private const long AccountFailureWindowMs = 600_000L;
+    private const long AccountFailureWindowMs = 300_000L;
 
     /// <summary>Ability (gate or permission) that lets someone who isn't a full admin manage roles and groups, within
     /// the permissions they have themselves.</summary>
@@ -51,7 +56,10 @@ public sealed class AdminPanel
 
     public sealed class Config
     {
-        public string Title { get; set; } = "Lyn Admin";
+        /// <summary>Shown at the top, in the page's title and at the sign-in. Without one: DefaultTitle.</summary>
+        public string? Title { get; set; }
+        /// <summary>"&lt;name&gt; Admin" when lyn.json names the app: app.Admin() sets it.</summary>
+        public string DefaultTitle { get; set; } = "Lyn Admin";
         public Func<LynRequest, bool>? Guard { get; set; }
         public string? Ability { get; set; }
         public Authenticator? Authenticate { get; set; }
@@ -83,7 +91,7 @@ public sealed class AdminPanel
     private readonly Config _cfg;
 
     public string Prefix => _cfg.Prefix;
-    public string Title => _cfg.Title;
+    public string Title => string.IsNullOrWhiteSpace(_cfg.Title) ? _cfg.DefaultTitle : _cfg.Title.Trim();
 
     public AdminPanel(LynProject project, Config? cfg = null)
     {
@@ -117,18 +125,31 @@ public sealed class AdminPanel
             var decoded = LynAuth.VerifyToken(LynAuth.AdminPurpose, token);
             if (decoded is null) return null;
             // A quick sign-in counts only where, and while, it could be made. A session that doesn't say how it was made
-            // (before v0.8.1) may be one, so it is over
+            // (before v0.8.1) may be one, so it is over. The others count while the app still signs people in that way
             decoded.Remove(MadeByClaim, out object? madeBy);
-            if (madeBy as string is not (MadeByPassword or MadeByQuickSignIn)) return null;
-            if (madeBy as string == MadeByQuickSignIn && !QuickSignInAllowed(req!)) return null;
-            if (decoded.GetValueOrDefault(AccountClaim) is not string fingerprint) return NormalizeUser(decoded);
-
-            // Signed in with a stored account: look it up again, so a deleted account, a changed password or a lowered
-            // role counts now and not when the cookie expires
+            string? fingerprint = decoded.GetValueOrDefault(AccountClaim) as string;
             string id = Str(decoded.GetValueOrDefault("id"));
-            var row = id.Length == 0 ? null : LynAuth.StoredAccount(id);
-            if (row is null || !LynAuth.SecureCompare(LynAuth.PasswordFingerprint(row), fingerprint)) return null;
-            return NormalizeUser(row);
+            switch (madeBy as string)
+            {
+                case MadeByQuickSignIn:
+                    if (!QuickSignInAllowed(req!) || fingerprint is null) return null;
+                    var known = DevAdminAccounts().FirstOrDefault(u => Str(u["id"]) == id);
+                    return known is not null && LynAuth.SecureCompare(AccountMark(id), fingerprint) ? known : null;
+                case MadeByEnvironment:
+                    if (_cfg.Authenticate is not null || !HasEnvCredentials() || fingerprint is null || !LynAuth.SecureCompare(EnvironmentMark(), fingerprint)) return null;
+                    decoded.Remove(AccountClaim);
+                    return NormalizeUser(decoded);
+                case MadeByAuthenticator:
+                    return _cfg.Authenticate is null ? null : NormalizeUser(decoded);
+                case MadeByPassword:
+                    if (_cfg.Authenticate is not null || HasEnvCredentials() || fingerprint is null) return null;
+                    // Signed in with a stored account: look it up again, so a deleted account, a changed password or a
+                    // lowered role counts now and not when the cookie expires
+                    var row = id.Length == 0 ? null : LynAuth.StoredAccount(id);
+                    return row is not null && LynAuth.SecureCompare(LynAuth.PasswordFingerprint(row), fingerprint) ? NormalizeUser(row) : null;
+                default:
+                    return null;
+            }
         }
         catch { return null; }
     }
@@ -137,75 +158,71 @@ public sealed class AdminPanel
     private const string MadeByClaim = "_made_by";
     private const string MadeByPassword = "password";
     private const string MadeByQuickSignIn = "quick";
+    private const string MadeByEnvironment = "environment";
+    private const string MadeByAuthenticator = "authenticator";
+
+    // Changes with the password, so that the sessions made with the old one end
+    private static string AccountMark(string id) => LynAuth.PasswordFingerprint(LynAuth.StoredAccount(id) ?? new());
+    private static string EnvironmentMark() => LynAuth.PasswordFingerprint(new() { [LynAuth.PasswordColumn] = $"{EnvironmentUser()}\n{LynEnv.Get("LYN_ADMIN_PASSWORD_HASH")}\n{LynEnv.Get("LYN_ADMIN_PASSWORD")}" });
+    private static string EnvironmentUser() => new[] { LynEnv.Get("LYN_ADMIN_USER"), LynEnv.Get("LYN_ADMIN_EMAIL"), "admin" }.First(u => !string.IsNullOrWhiteSpace(u))!.Trim();
 
     private static string SessionToken(Dictionary<string, object?> claims, string madeBy) =>
         LynAuth.SignToken(LynAuth.AdminPurpose, new Dictionary<string, object?>(claims) { [MadeByClaim] = madeBy }, SessionTtlSeconds);
 
-    public LynResponse Handle(LynRequest req)
+    public LynResponse Handle(LynRequest req) => WithSecurityHeaders(Answer(req));
+
+    private LynResponse Answer(LynRequest req)
     {
-        var hostErr = HostError(req);
-        if (hostErr is not null) return WithSecurityHeaders(hostErr);
+        if (HostError(req) is { } wrongHost) return wrongHost;
+        // While nothing says who may come in, a dev server's console is this computer's: its sign-in page and the
+        // passwords of the users table too, also for a tunnel's visitors
+        if (_cfg.AllowLoopbackDev && !HasExplicitAuth() && !LocalVisitor.IsLocal(req))
+            return Error("Lyn Admin is restricted to localhost in dev mode unless an ability, authenticator, or guard is configured" + LocalVisitor.Reason(req), 403);
 
         string sub = req.Path.Length > _cfg.Prefix.Length ? req.Path[_cfg.Prefix.Length..] : "/";
-        if (sub.Length == 0) sub = "/";
-        string method = req.Method;
-
         if (sub == "/login")
         {
-            if (!_cfg.BuiltInLogin) return WithSecurityHeaders(LynResponse.Text("Not Found", 404));
-            if (method is not ("GET" or "HEAD"))
-                return WithSecurityHeaders(LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = "Method Not Allowed" }, 405, new Dictionary<string, string> { ["Allow"] = "GET, HEAD" }));
-            return WithSecurityHeaders(LynResponse.Html(method == "HEAD" ? "" : RenderLoginHtml(req)));
-        }
-
-        if (sub == "/api/login")
-        {
-            var err = RequireAdminCall(req);
-            if (err is not null) return WithSecurityHeaders(err);
-            if (!_cfg.BuiltInLogin)
-                return WithSecurityHeaders(LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = "Built-in login is disabled" }, 404));
-            return WithSecurityHeaders(ApiLogin(req));
-        }
-
-        if (sub == "/api/dev-login")
-        {
-            var err = RequireAdminCall(req);
-            if (err is not null) return WithSecurityHeaders(err);
-            return WithSecurityHeaders(ApiDevLogin(req));
-        }
-
-        if (sub == "/api/logout")
-        {
-            var err = RequireAdminCall(req);
-            if (err is not null) return WithSecurityHeaders(err);
-            return WithSecurityHeaders(ApiLogout(req));
+            if (!_cfg.BuiltInLogin) return LynResponse.Text("Not Found", 404);
+            return req.Method is "GET" or "HEAD" ? LynResponse.Html(RenderLoginHtml(req)) : NotAllowed("GET, HEAD");
         }
 
         bool isApi = sub.StartsWith("/api/", StringComparison.Ordinal);
+        if (sub is "/api/login" or "/api/dev-login" or "/api/logout")
+        {
+            if (AdminCallError(req) is { } notOurPage) return notOurPage;
+            if (sub == "/api/login" && !_cfg.BuiltInLogin) return Error("Built-in login is disabled", 404);
+            if (req.Method != "POST") return NotAllowed("POST");
+            return Guarded(() => sub switch { "/api/login" => ApiLogin(req), "/api/dev-login" => ApiDevLogin(req), _ => ApiLogout(req) });
+        }
+
         var adminSession = ResolveAdminSessionUser(req);
         object? rawUser = adminSession ?? req.User ?? LynAuth.User();
-        var activeUser = NormalizeUser(rawUser);
+        if (AccessError(req, isApi, adminSession is not null, rawUser) is { } refused) return refused;
 
-        if (isApi)
-        {
-            var err = RequireAdminCall(req);
-            if (err is not null) return WithSecurityHeaders(err);
-        }
+        if (sub == "/") return req.Method is "GET" or "HEAD" ? LynResponse.Html(SharedUi.AdminPage(Title, _cfg.Prefix)) : NotAllowed("GET, HEAD");
+        if (!isApi) return LynResponse.Text("Not Found", 404);
+        return AdminCallError(req) ?? Guarded(() => HandleApi(sub[5..], req, NormalizeUser(rawUser), rawUser, adminSession is not null));
+    }
 
-        var refused = AccessError(req, isApi, adminSession is not null, rawUser);
-        if (refused is not null) return WithSecurityHeaders(refused);
+    private static LynResponse Error(string message, int status, Dictionary<string, string>? headers = null) =>
+        LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = message }, status, headers);
 
-        if (sub == "/")
-        {
-            if (method is not ("GET" or "HEAD"))
-                return WithSecurityHeaders(LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = "Method Not Allowed" }, 405, new Dictionary<string, string> { ["Allow"] = "GET, HEAD" }));
-            return WithSecurityHeaders(LynResponse.Html(method == "HEAD" ? "" : RenderAdminHtml()));
-        }
+    private static LynResponse NotAllowed(string allow) => Error("Method Not Allowed", 405, new() { ["Allow"] = allow });
 
-        if (isApi)
-            return WithSecurityHeaders(HandleApi(sub[5..], req, activeUser, rawUser, adminSession is not null));
+    /// <summary>An API call's answer, its errors too: a body that isn't a JSON object is 400, a value that isn't allowed 422.</summary>
+    private LynResponse Guarded(Func<LynResponse> call)
+    {
+        try { return call(); }
+        catch (LynErrors.HttpError he) { return Error(he.Message, he.Status); }
+        catch (ArgumentException ae) { return Error(ae.Message, 422); }
+        catch (Exception ex) { return Error(ErrorText(ex), 500); }
+    }
 
-        return WithSecurityHeaders(LynResponse.Text("Not Found", 404));
+    private string ErrorText(Exception ex)
+    {
+        if (ShowErrorDetails()) return ex.Message;
+        Console.Error.WriteLine("[lyn] admin error: " + LynResponse.LogBlock(ex.ToString()));
+        return "Internal Server Error";
     }
 
     // --- Discovery ---
@@ -247,7 +264,7 @@ public sealed class AdminPanel
         {
             if (!seenFn.Add(af.Name)) continue;
             if (af.Admin is null || af.Admin.Hidden) continue;
-            var item = BuildItem("admin_rpc:" + af.Name, "admin_rpc", af.Name, af.Method, af.Params, af.Auth, af.Permissions, af.Admin, null, null, af.DocSummary, _project.DisplayPath(af.File) + ":" + af.Line, "attribute");
+            var item = BuildItem("admin_rpc:" + af.Name, "admin_rpc", af.Name, af.Method, af.Params, af.Auth, af.Permissions, af.Admin, null, null, af.DocSummary, _project.DisplayPath(af.File) + ":" + af.Line, "attribute", Attributes.Of(af.Auth, af.RateLimit, af.Middlewares, af.Admin, af.Permissions));
             if (filterByUser && !CanUserAccessItem(item, activeUser)) continue;
             items.Add(item);
             handlers[item["id"]!.ToString()!] = new HandlerTarget("admin_rpc", null, null, af, null, item);
@@ -310,6 +327,17 @@ public sealed class AdminPanel
             return c != 0 ? c : string.Compare(Str(a["name"]), Str(b["name"]), StringComparison.OrdinalIgnoreCase);
         });
 
+        // The slug is the group's address on the page. Two names ("R&D" and "R D", or two without a Latin letter) can come
+        // to the same one, or to one of the console's own tabs
+        var taken = new HashSet<string>(StringComparer.Ordinal) { "overview", "rbac", "docs" };
+        foreach (var group in groups)
+        {
+            string wanted = Str(group["slug"]) is { Length: > 0 } own ? own : "group", slug = wanted;
+            for (int n = 2; !taken.Add(slug); n++) slug = $"{wanted}-{n}";
+            group["slug"] = slug;
+        }
+        foreach (var item in items) item["groupSlug"] = groupMap[Str(item["group"])]["slug"];
+
         return (groups, items, handlers);
     }
 
@@ -320,10 +348,10 @@ public sealed class AdminPanel
         if (ep.Admin is not null)
         {
             if (ep.Admin.Hidden) return null;
-            return BuildItem(id, "endpoint", ep.Name, ep.Method, ep.FnParams, ep.Auth, ep.Permissions, ep.Admin, ep, primary, ep.DocSummary, source, "attribute");
+            return BuildItem(id, "endpoint", ep.Name, ep.Method, ep.FnParams, ep.Auth, ep.Permissions, ep.Admin, ep, primary, ep.DocSummary, source, "attribute", Attributes.Of(ep));
         }
         if (!_cfg.IncludeAll && !(_cfg.AutoDiscover && MatchesConvention(ep.Name, ep.Pattern, ep.Auth))) return null;
-        return BuildItem(id, "endpoint", ep.Name, ep.Method, ep.FnParams, ep.Auth, ep.Permissions, InferMeta(ep.Name, ep.Method, ep, primary), ep, primary, ep.DocSummary, source, _cfg.IncludeAll ? "all" : "convention");
+        return BuildItem(id, "endpoint", ep.Name, ep.Method, ep.FnParams, ep.Auth, ep.Permissions, InferMeta(ep.Name, ep.Method, ep, primary), ep, primary, ep.DocSummary, source, "convention", Attributes.Of(ep));
     }
 
     private Dictionary<string, object?>? InspectRpc(ServerRegistry.Entry rpc)
@@ -333,10 +361,10 @@ public sealed class AdminPanel
         if (rpc.Admin is not null)
         {
             if (rpc.Admin.Hidden) return null;
-            return BuildItem(id, "rpc", rpc.Name, rpc.Method, rpc.Params, rpc.Auth, rpc.Permissions, rpc.Admin, null, null, rpc.DocSummary, source, "attribute");
+            return BuildItem(id, "rpc", rpc.Name, rpc.Method, rpc.Params, rpc.Auth, rpc.Permissions, rpc.Admin, null, null, rpc.DocSummary, source, "attribute", Attributes.Of(rpc));
         }
         if (!_cfg.IncludeAll && !(_cfg.AutoDiscover && MatchesConvention(rpc.Name, null, rpc.Auth))) return null;
-        return BuildItem(id, "rpc", rpc.Name, rpc.Method, rpc.Params, rpc.Auth, rpc.Permissions, InferMeta(rpc.Name, rpc.Method, null, "POST"), null, null, rpc.DocSummary, source, _cfg.IncludeAll ? "all" : "convention");
+        return BuildItem(id, "rpc", rpc.Name, rpc.Method, rpc.Params, rpc.Auth, rpc.Permissions, InferMeta(rpc.Name, rpc.Method, null, "POST"), null, null, rpc.DocSummary, source, "convention", Attributes.Of(rpc));
     }
 
     private static bool MatchesConvention(string? fnName, string? path, Analyzer.AuthAnn? auth)
@@ -370,7 +398,7 @@ public sealed class AdminPanel
             if (segs.Count > 0) group = Humanize(segs[0]);
         }
 
-        string low = fnName.ToLowerInvariant();
+        string low = Snake(fnName);
         string m = httpMethod.ToUpperInvariant();
         var pTypes = method.GetParameters().Select(p => p.ParameterType).ToArray();
         bool hasUpload = pTypes.Any(t => t == typeof(UploadedFile));
@@ -378,7 +406,7 @@ public sealed class AdminPanel
         string pathLow = (ep?.Pattern ?? "").ToLowerInvariant();
 
         string type;
-        if ((hasUpload && Regex.IsMatch(low + " " + pathLow, "(import|csv|bulk)")) || Regex.IsMatch(low, "^(import_|csv_import|bulk_import|import[a-z])"))
+        if ((hasUpload && Regex.IsMatch(low + " " + pathLow, "(import|csv|bulk)")) || Regex.IsMatch(low, "^(import_|csv_import|bulk_import)"))
             type = AdminType.Import;
         else if (Regex.IsMatch(low, "(stats|metrics|kpi|summary|overview|counts)")) type = AdminType.Stats;
         else if (Regex.IsMatch(low, "(audit|log|logs|activity|activities|events|feed|history)")) type = AdminType.Log;
@@ -400,7 +428,7 @@ public sealed class AdminPanel
     private static Dictionary<string, object?> BuildItem(
         string id, string kind, string fn, MethodInfo method, List<Analyzer.Param> declared,
         Analyzer.AuthAnn? auth, List<Analyzer.PermissionAnn> perms, AdminMeta admin,
-        LynProject.EndpointRoute? ep, string? primaryMethod, string docSummary, string source, string discovery)
+        LynProject.EndpointRoute? ep, string? primaryMethod, string docSummary, string source, string discovery, List<string> attributes)
     {
         string title = !string.IsNullOrWhiteSpace(admin.Title) ? admin.Title.Trim() : Humanize(fn);
         string desc = !string.IsNullOrEmpty(admin.Description) ? admin.Description : docSummary;
@@ -421,12 +449,12 @@ public sealed class AdminPanel
 
         return new Dictionary<string, object?>(StringComparer.Ordinal)
         {
-            ["id"] = id, ["kind"] = kind, ["group"] = admin.Group, ["groupSlug"] = Slugify(admin.Group),
+            ["id"] = id, ["kind"] = kind, ["group"] = admin.Group, ["groupSlug"] = null,
             ["groupOrder"] = admin.GroupOrder, ["type"] = admin.Type, ["title"] = title, ["description"] = desc,
             ["icon"] = admin.Icon, ["order"] = admin.Order, ["ability"] = authAbility,
             ["method"] = ep is not null ? primaryMethod : "POST", ["path"] = ep?.Pattern, ["fn"] = fn,
             ["placeholders"] = placeholders, ["hasUpload"] = hasUpload, ["params"] = parameters,
-            ["columns"] = new List<string>(admin.Columns), ["source"] = source, ["confirm"] = admin.Confirm,
+            ["columns"] = new List<string>(admin.Columns), ["attributes"] = attributes, ["source"] = source, ["confirm"] = admin.Confirm,
             ["danger"] = admin.Danger, ["autoLoad"] = autoLoad,
             ["submitLabel"] = !string.IsNullOrWhiteSpace(admin.SubmitLabel) ? admin.SubmitLabel.Trim() : DefaultSubmitLabel(admin.Type),
             ["discovery"] = discovery
@@ -439,16 +467,8 @@ public sealed class AdminPanel
         string title = !string.IsNullOrWhiteSpace(admin.Title) ? admin.Title.Trim() : Humanize(reg.Id);
         var parameters = reg.Params.Select(p =>
         {
-            string tk = ClassifyType(null, p.CsType);
-            return new Dictionary<string, object?>(StringComparer.Ordinal)
-            {
-                ["name"] = p.Name, ["label"] = Humanize(p.Name), ["csType"] = p.CsType, ["typeKind"] = tk,
-                ["input"] = p.CsType == "UploadedFile" ? "file" : InferInputType(p.Name, tk),
-                ["source"] = "arg", ["required"] = p.Required, ["nullable"] = p.Nullable,
-                ["default"] = p.DefaultValue, ["placeholder"] = "", ["help"] = "",
-                ["options"] = new List<object?>(), ["min"] = null, ["max"] = null,
-                ["step"] = tk == "int" ? "1" : (tk == "float" ? "any" : null), ["rows"] = 3
-            };
+            string kind = p.CsType.TrimEnd('?') == "UploadedFile" ? "mixed" : ClassifyType(null, p.CsType);
+            return ParamMap(p.Name, kind, kind == "mixed" && p.CsType.TrimEnd('?') == "UploadedFile", "arg", p.Required, p.Nullable, p.DefaultValue, admin.Fields.GetValueOrDefault(p.Name));
         }).ToList();
 
         bool hasUpload = parameters.Any(p => Equals(p["input"], "file"));
@@ -457,11 +477,11 @@ public sealed class AdminPanel
 
         return new Dictionary<string, object?>(StringComparer.Ordinal)
         {
-            ["id"] = "registered:" + reg.Id, ["kind"] = "admin_rpc", ["group"] = admin.Group, ["groupSlug"] = Slugify(admin.Group),
+            ["id"] = "registered:" + reg.Id, ["kind"] = "admin_rpc", ["group"] = admin.Group, ["groupSlug"] = null,
             ["groupOrder"] = admin.GroupOrder, ["type"] = admin.Type, ["title"] = title, ["description"] = admin.Description,
             ["icon"] = admin.Icon, ["order"] = admin.Order, ["ability"] = admin.Ability,
             ["method"] = "POST", ["path"] = null, ["fn"] = reg.Id, ["placeholders"] = new List<string>(),
-            ["hasUpload"] = hasUpload, ["params"] = parameters, ["columns"] = new List<string>(admin.Columns),
+            ["hasUpload"] = hasUpload, ["params"] = parameters, ["columns"] = new List<string>(admin.Columns), ["attributes"] = Array.Empty<string>(),
             ["source"] = reg.Source, ["confirm"] = admin.Confirm, ["danger"] = admin.Danger,
             ["autoLoad"] = autoLoad, ["submitLabel"] = !string.IsNullOrWhiteSpace(admin.SubmitLabel) ? admin.SubmitLabel.Trim() : DefaultSubmitLabel(admin.Type),
             ["discovery"] = "registered"
@@ -486,79 +506,63 @@ public sealed class AdminPanel
 
             bool isUpload = pi.ParameterType == typeof(UploadedFile);
             string csType = dec?.Type ?? pi.ParameterType.Name;
-            string typeKind = ClassifyType(pi.ParameterType, csType);
+            string typeKind = isUpload ? "mixed" : ClassifyType(pi.ParameterType, csType);
             bool hasDefault = dec?.DefaultExpr is not null || pi.HasDefaultValue;
             object? defVal = dec?.DefaultExpr is not null ? ServerRegistry.ParseDefaultLiteral(dec.DefaultExpr) : (pi.HasDefaultValue ? pi.DefaultValue : null);
             bool nullable = !pi.ParameterType.IsValueType || Nullable.GetUnderlyingType(pi.ParameterType) is not null;
 
-            overrides.TryGetValue(name, out var ov);
-            ov ??= new Dictionary<string, object?>();
-            string input = ov.GetValueOrDefault("type") is string ot && ot.Length > 0
-                ? ot.Trim().ToLowerInvariant()
-                : (isUpload ? "file" : InferInputType(name, typeKind));
-            var options = ov.GetValueOrDefault("options") as List<Dictionary<string, object?>> ?? new List<Dictionary<string, object?>>();
-            if (options.Count > 0 && !(ov.GetValueOrDefault("type") is string ot2 && ot2.Length > 0)) input = "select";
-
-            string source = "arg";
-            if (ep is not null)
-                source = pathSet.Contains(name) ? "path" : (isUpload ? "file" : (takesBody ? "body" : "query"));
-
-            bool required = ov.TryGetValue("required", out var reqObj) && reqObj is bool rb ? rb : (pathSet.Contains(name) || !hasDefault);
-            outList.Add(new Dictionary<string, object?>(StringComparer.Ordinal)
-            {
-                ["name"] = name, ["label"] = ov.GetValueOrDefault("label") is string ol && ol.Length > 0 ? ol : Humanize(name),
-                ["csType"] = csType, ["typeKind"] = typeKind, ["input"] = input, ["source"] = source,
-                ["required"] = required, ["nullable"] = nullable,
-                ["default"] = ov.ContainsKey("default") ? ov["default"] : defVal,
-                ["placeholder"] = ov.GetValueOrDefault("placeholder")?.ToString() ?? "",
-                ["help"] = ov.GetValueOrDefault("help")?.ToString() ?? "",
-                ["options"] = options, ["min"] = ov.GetValueOrDefault("min"), ["max"] = ov.GetValueOrDefault("max"),
-                ["step"] = ov.ContainsKey("step") ? ov["step"] : (typeKind == "int" ? "1" : (typeKind == "float" ? "any" : null)),
-                ["rows"] = ov.TryGetValue("rows", out var rv) && rv is not null ? Convert.ToInt32(rv) : 3
-            });
+            string source = ep is null ? "arg" : isUpload ? "file" : pathSet.Contains(name) ? "path" : takesBody ? "body" : "query";
+            outList.Add(ParamMap(name, typeKind, isUpload, source, pathSet.Contains(name) || !hasDefault, nullable, defVal, overrides.GetValueOrDefault(name)));
         }
         return outList;
+    }
+
+    /// <summary>A parameter as the page reads it, with what [AdminField] says about it.</summary>
+    private static Dictionary<string, object?> ParamMap(string name, string valueType, bool isUpload, string source, bool required, bool nullable, object? value, Dictionary<string, object?>? field)
+    {
+        field ??= new();
+        if (Str(field.GetValueOrDefault("required")) is "True" or "False" or "true" or "false") field = new(field) { ["required"] = bool.Parse(Str(field["required"])) };
+        string type = Str(field.GetValueOrDefault("type")).Trim().ToLowerInvariant();
+        var options = AdminMeta.Options(field.GetValueOrDefault("options"));
+        return new Dictionary<string, object?>(StringComparer.Ordinal)
+        {
+            ["name"] = name, ["label"] = Str(field.GetValueOrDefault("label")) is { Length: > 0 } label ? label : Humanize(name),
+            ["valueType"] = valueType,
+            ["input"] = type.Length > 0 ? type : options.Count > 0 ? "select" : isUpload ? "file" : InferInputType(name, valueType),
+            ["source"] = source, ["required"] = field.GetValueOrDefault("required") as bool? ?? required, ["nullable"] = nullable,
+            ["default"] = field.TryGetValue("default", out object? own) ? own : value,
+            ["placeholder"] = Str(field.GetValueOrDefault("placeholder")), ["help"] = Str(field.GetValueOrDefault("help")),
+            ["options"] = options,
+            ["min"] = field.GetValueOrDefault("min"), ["max"] = field.GetValueOrDefault("max"),
+            ["step"] = field.TryGetValue("step", out object? step) ? step : valueType == "int" ? "1" : valueType == "float" ? "any" : null,
+            ["rows"] = ToInt(field.GetValueOrDefault("rows"), 3)
+        };
     }
 
     // --- API Handlers ---
 
     private LynResponse HandleApi(string action, LynRequest req, Dictionary<string, object?>? activeUser, object? rawUser, bool isAdminSession)
     {
-        try
+        if ((action == "rbac" || action.StartsWith("rbac/", StringComparison.Ordinal)) && RbacError(action, req, rawUser, isAdminSession) is { } refused)
+            return refused;
+        return action switch
         {
-            if (action == "rbac" || action.StartsWith("rbac/", StringComparison.Ordinal))
-            {
-                var refused = RbacError(action, req, rawUser, isAdminSession);
-                if (refused is not null) return refused;
-            }
-            return action switch
-            {
-                "schema" => ApiSchema(req, activeUser, rawUser),
-                "invoke" => ApiInvoke(req, rawUser),
-                "rbac" => ApiRbacState(req),
-                "rbac/permissions" => ApiRbacPermissions(req),
-                "rbac/roles" => ApiRbacRoles(req),
-                "rbac/groups" => ApiRbacGroups(req),
-                "rbac/inspect" => ApiRbacInspect(req),
-                _ => LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = "Unknown admin API endpoint" }, 404)
-            };
-        }
-        catch (ArgumentException ae)
-        {
-            return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = ae.Message }, 422);
-        }
-        catch (Exception ex)
-        {
-            string msg = ShowErrorDetails() ? ex.Message : "Internal Server Error";
-            if (!ShowErrorDetails()) Console.Error.WriteLine("[lyn] admin error: " + LynResponse.LogBlock(ex.ToString()));
-            return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = msg }, 500);
-        }
+            "schema" => ApiSchema(req, activeUser, rawUser),
+            "invoke" => ApiInvoke(req, rawUser),
+            "docs" => req.Method == "GET" ? LynResponse.Json(new Dictionary<string, object?> { ["ok"] = true, ["sections"] = PortInfo.AdminDocs() }) : NotAllowed("GET"),
+            "rbac" => ApiRbacState(req),
+            "rbac/permissions" => ApiRbacPermissions(req),
+            "rbac/roles" => ApiRbacRoles(req),
+            "rbac/groups" => ApiRbacGroups(req),
+            "rbac/inspect" => ApiRbacInspect(req),
+            _ => Error("Unknown admin API endpoint", 404)
+        };
     }
 
     private LynResponse ApiSchema(LynRequest req, Dictionary<string, object?>? activeUser, object? rawUser)
     {
         if (req.Method != "GET")
-            return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = "Method Not Allowed" }, 405, new Dictionary<string, string> { ["Allow"] = "GET" });
+            return NotAllowed("GET");
 
         bool filter = _cfg.Ability is not null || _cfg.Guard is not null || rawUser is not null;
         var (groups, items, _) = DiscoverInternal(filter, rawUser);
@@ -575,12 +579,12 @@ public sealed class AdminPanel
 
         return LynResponse.Json(new Dictionary<string, object?>(StringComparer.Ordinal)
         {
-            ["ok"] = true, ["title"] = _cfg.Title, ["prefix"] = _cfg.Prefix,
-            ["framework"] = "lyn-cs", ["dotnetVersion"] = Environment.Version.ToString(),
+            ["ok"] = true, ["title"] = Title, ["prefix"] = _cfg.Prefix,
+            ["framework"] = PortInfo.Framework(), ["features"] = PortInfo.AdminFeatures, ["text"] = PortInfo.AdminText(),
             ["rpcPath"] = _cfg.RpcPath, ["studioUrl"] = _cfg.StudioUrl?.Invoke(),
             ["mode"] = HasExplicitAuth() ? "guarded" : "dev-loopback",
             ["loggedIn"] = activeUser is not null, ["loginAvailable"] = HasAuthBackend(),
-            ["user"] = activeUser,
+            ["user"] = ShownUser(activeUser),
             ["rbacSummary"] = new Dictionary<string, object?>
             {
                 ["permissions"] = Permissions.DiscoverInProject(_project).Count,
@@ -599,7 +603,7 @@ public sealed class AdminPanel
     private LynResponse ApiInvoke(LynRequest req, object? rawUser)
     {
         if (req.Method != "POST")
-            return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = "Method Not Allowed" }, 405, new Dictionary<string, string> { ["Allow"] = "POST" });
+            return NotAllowed("POST");
 
         string id;
         Dictionary<string, object?> args;
@@ -612,19 +616,24 @@ public sealed class AdminPanel
         }
         else
         {
-            var payload = req.JsonMap();
-            id = payload.GetValueOrDefault("id")?.ToString()?.Trim() ?? "";
-            args = payload.GetValueOrDefault("args") as Dictionary<string, object?> ?? new Dictionary<string, object?>(StringComparer.Ordinal);
+            var payload = LynStudio.Body(req);
+            id = LynStudio.Text(payload, "id");
+            args = payload.GetValueOrDefault("args") switch
+            {
+                null => new Dictionary<string, object?>(StringComparer.Ordinal),
+                Dictionary<string, object?> given => given,
+                _ => throw new LynErrors.HttpError("\"args\" must be an object: {\"name\": value}", 422)
+            };
         }
 
         if (id.Length == 0)
-            return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = "Specify an admin item id" }, 400);
+            return Error("Specify an admin item id", 400);
 
         var (_, _, handlers) = DiscoverInternal(false, rawUser);
         if (!handlers.TryGetValue(id, out var target))
-            return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = $"Unknown admin action '{id}'" }, 404);
+            return Error($"Unknown admin action '{id}'", 404);
         if (!CanUserAccessItem(target.Meta, rawUser))
-            return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = "Forbidden" }, 403);
+            return Error("Forbidden", 403);
 
         var sw = Stopwatch.StartNew();
         var ctx = new ComponentContext(new ContextStore(), _project.LiveHub, rawUser);
@@ -652,15 +661,18 @@ public sealed class AdminPanel
 
             if (result is LynResponse lr)
             {
-                object? bodyVal = lr.Body();
-                try { string s = lr.Body().Trim(); if (s.StartsWith('{') || s.StartsWith('[')) bodyVal = LynJson.Parse(s); } catch { /* raw */ }
-                return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = lr.Status < 400, ["status"] = lr.Status, ["result"] = bodyVal, ["durationMs"] = ms }, lr.Status >= 400 ? lr.Status : 200);
+                object? body = lr.Body();
+                try { if (lr.Body().TrimStart() is ['{' or '[', ..]) body = LynJson.Parse(lr.Body()); } catch (System.Text.Json.JsonException) { /* shown as text */ }
+                var answer = new Dictionary<string, object?> { ["ok"] = lr.Status < 400, ["status"] = lr.Status, ["durationMs"] = ms, ["result"] = body };
+                // A refusal, by the function or by its middleware: the page shows "error"
+                if (lr.Status >= 400) answer["error"] = Str((body as Dictionary<string, object?>)?.GetValueOrDefault("error")) is { Length: > 0 } why ? why : $"HTTP {lr.Status}";
+                return LynResponse.Json(answer, lr.Status >= 400 ? lr.Status : 200);
             }
             return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = true, ["status"] = 200, ["result"] = result, ["durationMs"] = ms });
         }
         catch (LynErrors.ValidationError ve)
         {
-            return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["status"] = 422, ["error"] = ve.Message, ["errors"] = ve.Errors, ["durationMs"] = Math.Round(sw.Elapsed.TotalMilliseconds, 2) }, 422);
+            return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["status"] = 422, ["error"] = ve.Message, ["errors"] = ErrorLists(ve.Errors), ["durationMs"] = Math.Round(sw.Elapsed.TotalMilliseconds, 2) }, 422);
         }
         catch (LynErrors.HttpError he)
         {
@@ -668,234 +680,263 @@ public sealed class AdminPanel
         }
         catch (Exception ex)
         {
-            string msg = ShowErrorDetails() ? ex.Message : "Internal Server Error";
-            if (!ShowErrorDetails()) Console.Error.WriteLine("[lyn] admin error: " + LynResponse.LogBlock(ex.ToString()));
-            return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["status"] = 500, ["error"] = msg, ["durationMs"] = Math.Round(sw.Elapsed.TotalMilliseconds, 2) }, 500);
+            return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["status"] = 500, ["error"] = ErrorText(ex), ["durationMs"] = Math.Round(sw.Elapsed.TotalMilliseconds, 2) }, 500);
         }
     }
 
+    /// <summary>Every field's problems as a list: Validate() keeps the first one as text.</summary>
+    private static Dictionary<string, object?> ErrorLists<T>(IEnumerable<KeyValuePair<string, T>> errors) =>
+        errors.ToDictionary(e => e.Key, e => (object?)(e.Value is IEnumerable list and not string ? list : new object?[] { e.Value }), StringComparer.Ordinal);
+
+    /// <summary>Who is signed in, and nothing else from the row.</summary>
+    private static Dictionary<string, object?>? ShownUser(Dictionary<string, object?>? user) => user is null ? null : new(StringComparer.Ordinal)
+    {
+        ["id"] = user.GetValueOrDefault(LynAuth.IdColumn) ?? user.GetValueOrDefault("id"),
+        ["name"] = user.GetValueOrDefault("name")?.ToString(), ["email"] = user.GetValueOrDefault("email")?.ToString(), ["role"] = user.GetValueOrDefault("role")?.ToString()
+    };
+
     private LynResponse ApiRbacState(LynRequest req)
     {
-        if (req.Method != "GET")
-            return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = "Method Not Allowed" }, 405, new Dictionary<string, string> { ["Allow"] = "GET" });
-        bool hasDb = LynDb.HasConnection();
-        if (hasDb && !Permissions.HasTables()) try { Permissions.EnsureTables(); } catch { /* ignore */ }
+        if (req.Method != "GET") return NotAllowed("GET");
+        bool stored = LynDb.HasConnection();
+        if (stored) Permissions.EnsureTables();
         return LynResponse.Json(new Dictionary<string, object?>(StringComparer.Ordinal)
         {
-            ["ok"] = true, ["dbAvailable"] = true, ["storageMode"] = hasDb ? "database" : "memory",
-            ["permissions"] = Permissions.DiscoverInProject(_project),
-            ["roles"] = Permissions.ListRoles(),
-            ["groups"] = Permissions.ListUserGroups(),
+            ["ok"] = true, ["dbAvailable"] = stored,
+            ["permissions"] = Permissions.DiscoverInProject(_project), ["roles"] = Permissions.ListRoles(), ["groups"] = Permissions.ListUserGroups(),
             ["users"] = RbacUsers()
         });
     }
 
-    private LynResponse ApiRbacPermissions(LynRequest req)
+    private static LynResponse ApiRbacPermissions(LynRequest req)
     {
+        if (req.Method is not ("POST" or "DELETE")) return NotAllowed("POST, DELETE");
+        var body = LynStudio.Body(req);
         if (req.Method == "POST")
         {
-            var body = req.JsonMap();
-            if (body.Count == 0) return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = "JSON payload required" }, 400);
-            var saved = Permissions.SaveCustomPermission(Str(body.GetValueOrDefault("key")), Str(body.GetValueOrDefault("label")), Str(body.GetValueOrDefault("category")), Str(body.GetValueOrDefault("description")));
-            return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = true, ["permission"] = saved });
+            string Of(string key) => LynStudio.Text(body, key);
+            return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = true, ["permission"] = Permissions.SaveCustomPermission(Of("key"), Of("label"), Of("category"), Of("description")) });
         }
-        if (req.Method == "DELETE")
-        {
-            var body = req.JsonMap();
-            string key = body.Count > 0 ? Str(body.GetValueOrDefault("key")) : (req.Query("key") ?? "");
-            return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = true, ["deleted"] = Permissions.DeleteCustomPermission(key) });
-        }
-        return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = "Method Not Allowed" }, 405);
+        string gone = PermissionKey(req, body);
+        if (gone.Length == 0) return Error("Permission key is required", 400);
+        return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = true, ["deleted"] = Permissions.DeleteCustomPermission(gone) });
     }
 
-    private LynResponse ApiRbacRoles(LynRequest req)
+    private static string PermissionKey(LynRequest req, Dictionary<string, object?> body) =>
+        LynStudio.Text(body, "key") is { Length: > 0 } key ? key : (req.Query("key") ?? "").Trim();
+
+    private static LynResponse ApiRbacRoles(LynRequest req)
     {
-        if (req.Method == "POST")
-        {
-            var body = req.JsonMap();
-            if (body.Count == 0) return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = "JSON payload required" }, 400);
-            int id = ToInt(body.GetValueOrDefault("id"), 0);
-            string name = Str(body.GetValueOrDefault("name"));
-            string? slug = body.GetValueOrDefault("slug") as string;
-            string desc = Str(body.GetValueOrDefault("description"));
-            var perms = ToStringList(body.GetValueOrDefault("permissions"));
-            var role = id > 0 ? Permissions.UpdateRole(id, name, desc, perms, slug) : Permissions.CreateRole(name, slug, desc, perms);
-            return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = true, ["role"] = role });
-        }
+        if (req.Method is not ("POST" or "DELETE")) return NotAllowed("POST, DELETE");
+        var body = LynStudio.Body(req);
+        int id = TargetId(req, body);
         if (req.Method == "DELETE")
-        {
-            var body = req.JsonMap();
-            int id = body.Count > 0 ? ToInt(body.GetValueOrDefault("id"), 0) : ToInt(req.Query("id"), 0);
-            if (id <= 0) return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = "Role id is required" }, 400);
-            return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = true, ["deleted"] = Permissions.DeleteRole(id) });
-        }
-        return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = "Method Not Allowed" }, 405);
+            return id == 0 ? Error("Role id is required", 400) : LynResponse.Json(new Dictionary<string, object?> { ["ok"] = true, ["deleted"] = Permissions.DeleteRole(id) });
+        string name = LynStudio.Text(body, "name"), slug = LynStudio.Text(body, "slug"), description = LynStudio.Text(body, "description");
+        var permissions = Texts(body, "permissions");
+        var role = id > 0 ? Permissions.UpdateRole(id, name, description, permissions, slug) : Permissions.CreateRole(name, slug, description, permissions);
+        return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = true, ["role"] = role });
     }
 
-    private LynResponse ApiRbacGroups(LynRequest req)
+    private static LynResponse ApiRbacGroups(LynRequest req)
     {
-        if (req.Method == "POST")
-        {
-            var body = req.JsonMap();
-            if (body.Count == 0) return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = "JSON payload required" }, 400);
-            int id = ToInt(body.GetValueOrDefault("id"), 0);
-            string name = Str(body.GetValueOrDefault("name"));
-            string? slug = body.GetValueOrDefault("slug") as string;
-            string desc = Str(body.GetValueOrDefault("description"));
-            var roleIds = ToIntList(body.GetValueOrDefault("roleIds"));
-            var memberIds = ToStringList(body.GetValueOrDefault("memberIds"));
-            var group = id > 0 ? Permissions.UpdateUserGroup(id, name, desc, roleIds, memberIds, slug) : Permissions.CreateUserGroup(name, slug, desc, roleIds, memberIds);
-            return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = true, ["group"] = group });
-        }
+        if (req.Method is not ("POST" or "DELETE")) return NotAllowed("POST, DELETE");
+        var body = LynStudio.Body(req);
+        int id = TargetId(req, body);
         if (req.Method == "DELETE")
-        {
-            var body = req.JsonMap();
-            int id = body.Count > 0 ? ToInt(body.GetValueOrDefault("id"), 0) : ToInt(req.Query("id"), 0);
-            if (id <= 0) return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = "User group id is required" }, 400);
-            return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = true, ["deleted"] = Permissions.DeleteUserGroup(id) });
-        }
-        return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = "Method Not Allowed" }, 405);
+            return id == 0 ? Error("User group id is required", 400) : LynResponse.Json(new Dictionary<string, object?> { ["ok"] = true, ["deleted"] = Permissions.DeleteUserGroup(id) });
+        string name = LynStudio.Text(body, "name"), slug = LynStudio.Text(body, "slug"), description = LynStudio.Text(body, "description");
+        var roleIds = Ids(body, "roleIds");
+        var memberIds = Texts(body, "memberIds");
+        var group = id > 0 ? Permissions.UpdateUserGroup(id, name, description, roleIds, memberIds, slug) : Permissions.CreateUserGroup(name, slug, description, roleIds, memberIds);
+        return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = true, ["group"] = group });
     }
 
-    private LynResponse ApiRbacInspect(LynRequest req)
+    private static LynResponse ApiRbacInspect(LynRequest req)
     {
-        if (req.Method != "GET")
-            return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = "Method Not Allowed" }, 405);
+        if (req.Method != "GET") return NotAllowed("GET");
         string userId = (req.Query("userId") ?? "").Trim();
-        if (userId.Length == 0)
-            return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = "Specify userId" }, 400);
+        if (userId.Length == 0) return Error("Specify userId", 400);
         var info = Permissions.InspectUser(userId);
-        string checkKey = (req.Query("check") ?? "").Trim();
-        if (checkKey.Length > 0)
-        {
-            info["check"] = new Dictionary<string, object?>
-            {
-                ["key"] = checkKey,
-                ["allowed"] = Permissions.Allowed(checkKey, info["user"])
-            };
-        }
+        if (info["user"] is not Dictionary<string, object?> account) return Error($"No account has the id {userId}", 404);
+        string check = (req.Query("check") ?? "").Trim();
+        if (check.Length > 0) info["check"] = new Dictionary<string, object?> { ["key"] = check, ["allowed"] = Permissions.Allowed(check, account) };
+        info["user"] = ShownUser(account);
         info["ok"] = true;
         return LynResponse.Json(info);
     }
+
+    // The id of the role or group an answer is about, in the body or the address; 0 without one
+    private static int TargetId(LynRequest req, Dictionary<string, object?> body) =>
+        RowId(body.TryGetValue("id", out object? id) ? id : req.Method == "DELETE" ? req.Query("id") : null, "id");
+
+    // Anything else than a whole number is refused: it must not name another row, or make a new one
+    private static int RowId(object? value, string key)
+    {
+        string text = value switch { null => "", string s => s.Trim(), int or long => value.ToString()!, _ => "?" };
+        if (text is "" or "0") return 0;
+        return int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out int id) ? id : throw new ArgumentException($"\"{key}\" must be a whole number, 1 or more");
+    }
+
+    // A list field; null when it isn't there. Anything else is refused, not read as an empty list that takes everything away
+    private static List<object?>? ListOf(Dictionary<string, object?> body, string key) =>
+        body.GetValueOrDefault(key) switch { null => null, List<object?> list => list, _ => throw new ArgumentException($"\"{key}\" must be a list") };
+
+    private static List<string>? Texts(Dictionary<string, object?> body, string key) =>
+        ListOf(body, key)?.Select(v => LynStudio.Text(new() { [key] = v }, key)).Where(v => v.Length > 0).ToList();
+
+    private static List<int>? Ids(Dictionary<string, object?> body, string key) =>
+        ListOf(body, key)?.Select(v => RowId(v, key) is > 0 and var id ? id : throw new ArgumentException($"\"{key}\" must hold ids")).ToList();
 
     // --- Auth: Login, Localhost Dev Quick Login, Logout, Access Control ---
 
     private LynResponse ApiLogin(LynRequest req)
     {
-        if (req.Method != "POST")
-            return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = "Method Not Allowed" }, 405);
+        if (LoginRetryAfter(req.ClientIp) is > 0 and var wait) return TooMany("Too many login attempts", wait);
 
-        if (IsLoginRateLimited(req.ClientIp))
-            return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = "Too many login attempts; please wait a minute" }, 429);
-
-        var body = req.JsonMap();
-        string identifier = (Str(body.GetValueOrDefault("email")) is { Length: > 0 } em ? em : Str(body.GetValueOrDefault("identifier"))).Trim();
-        string password = Str(body.GetValueOrDefault("password"));
-        if (password.Length == 0)
-            return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = "Password is required" }, 422);
+        var body = LynStudio.Body(req);
+        string identifier = LynStudio.Text(body, "email") is { Length: > 0 } email ? email : LynStudio.Text(body, "username");
+        string password = body.GetValueOrDefault("password") as string ?? LynStudio.Text(body, "password"); // (spaces count)
+        if (identifier.Length == 0 || password.Length == 0) return Error("Email/username and password are required.", 422);
+        if (!HasAuthBackend())
+            return Error("No admin sign-in is configured: set LYN_ADMIN_PASSWORD_HASH, configure Authenticate, or connect a database with a users table.", 400);
 
         // Env mode has one account, whatever name was typed
         string accountKey = AccountKey(_cfg.Authenticate is null && HasEnvCredentials() ? "\0env" : identifier);
         string knownKey = accountKey + "@" + TrustedProxies.RateKey(req.ClientIp);
-        if (!ReserveAccountAttempt(accountKey) && !KnownSignIns.ContainsKey(knownKey))
-            return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = "Too many failed sign-ins for this account; please try again later" }, 429);
+        int accountWait = AccountRetryAfter(accountKey);
+        if (accountWait > 0 && !IsKnownSignIn(knownKey)) return TooMany("Too many failed sign-ins for this account", accountWait);
 
-        Dictionary<string, object?>? user = null;
-        Dictionary<string, object?>? claims = null;
+        Dictionary<string, object?>? user = null, claims = null;
+        string madeBy = MadeByPassword;
         if (_cfg.Authenticate is not null)
         {
+            madeBy = MadeByAuthenticator;
             object? res = _cfg.Authenticate(identifier, password, req);
-            if (res is bool b && b) user = new Dictionary<string, object?> { ["id"] = identifier, ["email"] = identifier, ["name"] = identifier, ["role"] = "admin" };
-            else if (res is not null && res is not bool) user = NormalizeUser(res);
+            if (res is true) user = new() { ["id"] = identifier, ["email"] = identifier, ["name"] = identifier, ["role"] = "admin" };
+            else if (res is not (null or false)) user = NormalizeUser(res);
         }
         else if (HasEnvCredentials())
         {
-            string expectedUser = LynEnv.Get("LYN_ADMIN_USER") ?? "admin";
-            string? pwHash = LynEnv.Get("LYN_ADMIN_PASSWORD_HASH");
-            string? pwPlain = LynEnv.Get("LYN_ADMIN_PASSWORD");
-            bool pwOk = !string.IsNullOrEmpty(pwHash)
-                ? LynAuth.VerifyPassword(password, pwHash)
-                : (!string.IsNullOrEmpty(pwPlain) && LynAuth.SecureCompare(password, pwPlain));
-            bool userOk = string.IsNullOrEmpty(identifier) || identifier.Equals(expectedUser, StringComparison.OrdinalIgnoreCase);
-            if (pwOk && userOk)
-                user = new Dictionary<string, object?> { ["id"] = "env-admin", ["email"] = expectedUser, ["name"] = expectedUser, ["role"] = "admin" };
-        }
-        else
-        {
-            // For an unknown account LynAuth.Attempt runs a dummy check at the default cost
-            var found = LynAuth.Attempt(identifier, password);
-            if (found is not null)
+            madeBy = MadeByEnvironment;
+            string expected = EnvironmentUser();
+            string? hash = LynEnv.Get("LYN_ADMIN_PASSWORD_HASH");
+            bool right = !string.IsNullOrEmpty(hash) ? LynAuth.VerifyPassword(password, hash) : LynAuth.SecureCompare(password, LynEnv.Get("LYN_ADMIN_PASSWORD")!);
+            if (right && identifier.Equals(expected, StringComparison.OrdinalIgnoreCase))
             {
-                user = NormalizeUser(found);
-                string id = Str(found.GetValueOrDefault(LynAuth.IdColumn));
-                var stored = id.Length == 0 ? null : LynAuth.StoredAccount(id);
-                if (stored is not null)
-                    claims = new Dictionary<string, object?> { ["id"] = id, [AccountClaim] = LynAuth.PasswordFingerprint(stored) };
+                user = new() { ["id"] = "env-admin", ["email"] = expected, ["name"] = expected, ["role"] = "admin" };
+                claims = new(user) { [AccountClaim] = EnvironmentMark() };
             }
         }
+        else if (LynAuth.Attempt(identifier, password) is { } found) // (an unknown account takes as long: a dummy check)
+        {
+            user = NormalizeUser(found);
+            string id = Str(found.GetValueOrDefault(LynAuth.IdColumn));
+            if (id.Length > 0 && LynAuth.StoredAccount(id) is { } stored)
+                claims = new() { ["id"] = id, [AccountClaim] = LynAuth.PasswordFingerprint(stored) };
+        }
 
-        if (user is null)
-            return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = "Invalid credentials" }, 401);
+        if (user is null) return Error("Invalid credentials", 401);
         AccountFailures.TryRemove(accountKey, out _);
         Cache.SharedCounters.Clear("admin-account:" + accountKey, (int)(AccountFailureWindowMs / 1000));
-        if (KnownSignIns.Count > MaxTrackedLoginIps) KnownSignIns.Clear();
-        KnownSignIns[knownKey] = true;
+        RememberSignIn(knownKey);
 
         // Any account of the app can sign in here, so it must be an admin: by the configured ability or by its role
-        bool isAdmin = !string.IsNullOrEmpty(_cfg.Ability)
-            ? LynAuth.Can(_cfg.Ability, user)
-            : _cfg.Guard is not null || _cfg.Authenticate is not null || HasEnvCredentials() || IsFullAdmin(user) || LynAuth.Can("admin", user);
-        if (!isAdmin)
-            return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = "Forbidden" }, 403);
+        bool isAdmin = !string.IsNullOrEmpty(_cfg.Ability) ? LynAuth.Can(_cfg.Ability, user) : _cfg.Guard is not null || IsConsoleAccount(user);
+        if (!isAdmin) return Error(string.IsNullOrEmpty(_cfg.Ability) ? NotAnAdmin : "Forbidden", 403);
 
-        string token = SessionToken(claims ?? user, MadeByPassword);
-        return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = true, ["user"] = user })
+        LynAuth.RevokeToken(req.Cookie(SessionCookie)); // the one before, if any
+        return SignedIn(req, user, SessionToken(claims ?? user, madeBy));
+    }
+
+    private static LynResponse SignedIn(LynRequest req, Dictionary<string, object?> user, string token)
+    {
+        Permissions.ClearCache();
+        return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = true, ["user"] = ShownUser(user) })
             .WithCookie(SessionCookie, token, (int)SessionTtlSeconds, "/", httpOnly: true, secure: LynResponse.SecureCookieFor(req), sameSite: "Lax");
     }
+
+    private static LynResponse TooMany(string what, int seconds) =>
+        Error($"{what}. Try again in {seconds}s.", 429, new() { ["Retry-After"] = seconds.ToString(CultureInfo.InvariantCulture) });
+
+    private const string NotAnAdmin = "This account is not an administrator (its role is none of admin, superadmin, owner, and it isn't allowed 'admin').";
+
+    /// <summary>With accounts from a users table and no ability or authenticator to judge them, a right password isn't enough.</summary>
+    private bool IsConsoleAccount(object user) =>
+        _cfg.Authenticate is not null || HasEnvCredentials() || IsFullAdmin(user) || LynAuth.Can("admin", user);
 
     private LynResponse ApiDevLogin(LynRequest req)
     {
-        if (req.Method != "POST")
-            return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = "Method Not Allowed" }, 405);
         if (!QuickSignInAllowed(req))
-            return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = "Localhost quick sign-in is disabled outside local development, and when an admin password, guard, ability or authenticator is set" + LocalVisitor.Reason(req) }, 403);
-
-        var body = req.JsonMap();
-        string userId = Str(body.GetValueOrDefault("id") ?? body.GetValueOrDefault("userId")).Trim();
-        var admins = DevAdminAccounts();
-        var chosen = admins.FirstOrDefault(u => Str(u.GetValueOrDefault("id")) == userId);
-        if (chosen is null && string.IsNullOrEmpty(userId))
-            chosen = admins.FirstOrDefault() ?? new Dictionary<string, object?> { ["id"] = "dev-admin", ["name"] = "Local Dev Admin", ["email"] = "admin@localhost", ["role"] = "admin" };
-        if (chosen is null)
-            return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = "Admin account not found" }, 404);
-
-        string token = SessionToken(chosen, MadeByQuickSignIn);
-        return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = true, ["user"] = chosen })
-            .WithCookie(SessionCookie, token, (int)SessionTtlSeconds, "/", httpOnly: true, secure: LynResponse.SecureCookieFor(req), sameSite: "Lax");
+            return Error("Localhost quick sign-in is disabled outside local development, and when an admin password, guard, ability or authenticator is set" + LocalVisitor.Reason(req), 403);
+        string id = LynStudio.Text(LynStudio.Body(req), "id");
+        if (id.Length == 0) return Error("Specify an admin account id", 422);
+        var chosen = DevAdminAccounts().FirstOrDefault(u => Str(u["id"]) == id);
+        if (chosen is null) return Error("Quick sign-in is only for the accounts of administrators", 403);
+        LynAuth.RevokeToken(req.Cookie(SessionCookie));
+        return SignedIn(req, chosen, SessionToken(new() { ["id"] = id, [AccountClaim] = AccountMark(id) }, MadeByQuickSignIn));
     }
 
-    private LynResponse ApiLogout(LynRequest req)
+    private static LynResponse ApiLogout(LynRequest req)
     {
-        // Ends the session on the server too: a copy of the cookie kept elsewhere no longer signs in
-        LynAuth.RevokeToken(req.Cookie(SessionCookie));
-        return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = true })
-            .WithCookie(SessionCookie, "", 0, "/", httpOnly: true, secure: LynResponse.SecureCookieFor(req), sameSite: "Lax");
+        // The app's own session too: with an Ability it may be what opens the console
+        var res = EndSession(req, LynResponse.Json(new Dictionary<string, object?> { ["ok"] = true }));
+        Impersonation.SignOut(req, res);
+        Permissions.ClearCache();
+        return res;
+    }
+
+    /// <summary>Signs this browser out of the console, on the server too: a copy of the cookie kept elsewhere no longer
+    /// signs in.</summary>
+    internal static LynResponse EndSession(LynRequest req, LynResponse res)
+    {
+        if (req.Cookie(SessionCookie) is not { } token) return res;
+        LynAuth.RevokeToken(token);
+        return res.WithCookie(SessionCookie, "", 0, "/", httpOnly: true, secure: LynResponse.SecureCookieFor(req), sameSite: "Lax");
     }
 
     private bool ShowErrorDetails() => _project.Config.Dev && !LynConfig.IsProductionEnv();
 
-    private bool IsLoginRateLimited(string ip)
+    // Seconds until another try is allowed from this address, 0 when this one is
+    private static int LoginRetryAfter(string ip)
     {
         long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         if (LoginAttempts.Count > MaxTrackedLoginIps) PruneAttempts(LoginAttempts, now, LoginRateWindowMs);
-        var q = LoginAttempts.GetOrAdd(TrustedProxies.RateKey(ip), _ => new Queue<long>());
+        if (Reserve(LoginAttempts, TrustedProxies.RateKey(ip), LoginRateMax, LoginRateWindowMs, now) is > 0 and var wait) return wait;
+        int seconds = (int)(LoginRateWindowMs / 1000);
+        return Cache.SharedCounters.Over("admin-ip:" + TrustedProxies.RateKey(ip), LoginRateMax, seconds) ? seconds : 0;
+    }
+
+    private static int Reserve(ConcurrentDictionary<string, Queue<long>> map, string key, int max, long windowMs, long now)
+    {
+        var q = map.GetOrAdd(key, _ => new Queue<long>());
         lock (q)
         {
-            while (q.Count > 0 && now - q.Peek() >= LoginRateWindowMs) q.Dequeue();
-            if (q.Count >= LoginRateMax) return true;
+            while (q.Count > 0 && now - q.Peek() >= windowMs) q.Dequeue();
+            if (q.Count >= max) return (int)Math.Max(1, (q.Peek() + windowMs - now + 999) / 1000);
             q.Enqueue(now);
+            return 0;
         }
-        return Cache.SharedCounters.Over("admin-ip:" + TrustedProxies.RateKey(ip), LoginRateMax, (int)(LoginRateWindowMs / 1000));
+    }
+
+    private static bool IsKnownSignIn(string key) =>
+        KnownSignIns.TryGetValue(key, out long at) && DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - at < KnownSignInMs;
+
+    private static void RememberSignIn(string key)
+    {
+        long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        if (KnownSignIns.Count > MaxTrackedLoginIps)
+        {
+            foreach (var kv in KnownSignIns) if (now - kv.Value >= KnownSignInMs) KnownSignIns.TryRemove(kv.Key, out _);
+            if (KnownSignIns.Count > MaxTrackedLoginIps) KnownSignIns.Clear();
+        }
+        KnownSignIns[key] = now;
+    }
+
+    /// <summary>For tests: sign-ins as if made this long ago.</summary>
+    internal static void AgeKnownSignIns(TimeSpan by)
+    {
+        foreach (string key in KnownSignIns.Keys) KnownSignIns[key] -= (long)by.TotalMilliseconds;
     }
 
     private const int MaxTrackedLoginIps = 10_000;
@@ -918,19 +959,14 @@ public sealed class AdminPanel
         Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(identifier.Trim().ToLowerInvariant())));
 
     // Counted before the password is checked (and forgotten when it is right), so parallel guesses can't all pass the
-    // limit at once. False when the account has had too many.
-    private static bool ReserveAccountAttempt(string key)
+    // limit at once. Seconds until another try is allowed, 0 when this one is
+    private static int AccountRetryAfter(string key)
     {
         long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         if (AccountFailures.Count > MaxTrackedLoginIps) PruneAttempts(AccountFailures, now, AccountFailureWindowMs);
-        var q = AccountFailures.GetOrAdd(key, _ => new Queue<long>());
-        lock (q)
-        {
-            while (q.Count > 0 && now - q.Peek() >= AccountFailureWindowMs) q.Dequeue();
-            if (q.Count >= AccountFailureMax) return false;
-            q.Enqueue(now);
-        }
-        return !Cache.SharedCounters.Over("admin-account:" + key, AccountFailureMax, (int)(AccountFailureWindowMs / 1000));
+        if (Reserve(AccountFailures, key, AccountFailureMax, AccountFailureWindowMs, now) is > 0 and var wait) return wait;
+        int seconds = (int)(AccountFailureWindowMs / 1000);
+        return Cache.SharedCounters.Over("admin-account:" + key, AccountFailureMax, seconds) ? seconds : 0;
     }
 
     // --- Who may manage roles, groups and memberships ---
@@ -955,44 +991,48 @@ public sealed class AdminPanel
         // Authenticate or LYN_ADMIN_PASSWORD, and no role that says less than "admin"
         if (isAdminSession && !namedAccess && RoleOf(rawUser).Length == 0) return null;
 
-        LynResponse Refuse(string why) => LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = why }, 403);
-        if (!LynAuth.Can(RbacAbility, rawUser))
-            return Refuse($"Managing roles and groups needs an admin role or the '{RbacAbility}' permission");
-        if (req.Method is "GET" or "HEAD" || action is not ("rbac/roles" or "rbac/groups")) return null;
+        if (!LynAuth.Can(RbacAbility, rawUser)) return Error($"Managing roles and groups needs an admin role or the '{RbacAbility}' permission", 403);
+        if (req.Method is not ("POST" or "DELETE")) return null;
 
         var own = Permissions.EffectivePermissions(rawUser);
-        bool Covered(IEnumerable<string> keys) => keys.All(k => own.Any(grant => Permissions.Matches(grant, k)));
-        var roles = Permissions.ListRoles().ToDictionary(r => Convert.ToInt32(r["id"]));
-        bool RoleCovered(int id) =>
-            roles.TryGetValue(id, out var r) && !Equals(r["isSystem"], true) && Covered((List<string>)r["permissions"]!);
+        string? Beyond(IEnumerable<string> keys) => keys.FirstOrDefault(k => !own.Any(grant => Permissions.Matches(grant, k)));
+        LynResponse? OutOfReach(IEnumerable<string> keys) =>
+            Beyond(keys) is { } key ? Error($"You can't change who holds '{key}': you don't hold it yourself", 403) : null;
 
-        var body = req.JsonMap();
-        int target = body.Count > 0 ? ToInt(body.GetValueOrDefault("id"), 0) : ToInt(req.Query("id"), 0);
-        if (action == "rbac/roles")
+        var body = LynStudio.Body(req);
+        if (action == "rbac/permissions") // (deleting one takes it from every role)
+            return PermissionKey(req, body) is { Length: > 0 } named ? OutOfReach(new[] { named }) : null;
+
+        var roles = Permissions.ListRoles().ToDictionary(r => (int)r["id"]!);
+        LynResponse? RolesOutOfReach(IEnumerable<int> ids)
         {
-            if (target > 0 && !RoleCovered(target)) return Refuse("This role has permissions you don't have");
-            if (!Covered(ToStringList(body.GetValueOrDefault("permissions")))) return Refuse("You can only grant permissions you have yourself");
+            foreach (int id in ids)
+            {
+                if (!roles.TryGetValue(id, out var r)) continue; // (refused later: 422)
+                if (r["isSystem"] is true) return Error($"The role '{r["name"]}' is a system role", 403);
+                if (OutOfReach((List<string>)r["permissions"]!) is { } no) return no;
+            }
             return null;
         }
-        if (target > 0)
-        {
-            var group = Permissions.ListUserGroups().FirstOrDefault(g => Convert.ToInt32(g["id"]) == target);
-            if (group is null || !((List<int>)group["roleIds"]!).All(RoleCovered)) return Refuse("This group has a role with permissions you don't have");
-        }
-        return ToIntList(body.GetValueOrDefault("roleIds")).All(RoleCovered) ? null : Refuse("You can only assign roles made of permissions you have yourself");
+
+        int target = TargetId(req, body);
+        if (action == "rbac/roles") return RolesOutOfReach(new[] { target }) ?? OutOfReach(Texts(body, "permissions") ?? new());
+        var current = Permissions.ListUserGroups().FirstOrDefault(g => (int)g["id"]! == target)?["roleIds"] as List<int> ?? new();
+        return RolesOutOfReach(current.Concat(Ids(body, "roleIds") ?? new()));
     }
 
     private bool HasExplicitAuth() =>
         _cfg.Guard is not null || !string.IsNullOrEmpty(_cfg.Ability) || _cfg.Authenticate is not null || HasEnvCredentials();
 
-    private bool HasAuthBackend() =>
-        _cfg.Authenticate is not null || HasEnvCredentials() || LynAuth.ImpersonatableAccounts(1).Count > 0;
+    private bool HasAuthBackend() => _cfg.Authenticate is not null || HasEnvCredentials() || HasAccounts();
 
-    private bool IsLocalDevRequest(LynRequest req)
-    {
-        if (LynConfig.IsProductionEnv() || !_project.Config.Dev || !LocalVisitor.IsLocal(req)) return false;
-        return LynApp.IsLocalHostHeader(req.Header("host"), _project.Config.StudioHosts);
-    }
+    private static bool HasAccounts() =>
+        (LynDb.HasConnection() && LynDb.HasTable(LynAuth.TableName)) || LynAuth.ImpersonatableAccounts(1).Count > 0;
+
+    // (HostError has looked at the name asked for)
+    private bool IsLocalDevRequest(LynRequest req) => InDevelopment && LocalVisitor.IsLocal(req);
+
+    private bool InDevelopment => _project.Config.Dev && !LynConfig.IsProductionEnv();
 
     /// <summary>
     /// Signing in without a password: only while nothing else says who may come in, and only at localhost or a loopback
@@ -1031,140 +1071,80 @@ public sealed class AdminPanel
 
     private LynResponse? AccessError(LynRequest req, bool isApi, bool isAdminSession, object? activeUser)
     {
+        LynResponse Refuse(string why) => isApi ? Error("Forbidden", 403) : LynResponse.Html(SharedUi.AdminForbiddenPage(Title, _cfg.Prefix, why), 403);
         if (_cfg.Guard is not null)
-        {
-            if (!_cfg.Guard(req))
-            {
-                return isApi
-                    ? LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = "Forbidden" }, 403)
-                    : LynResponse.Html(RenderForbiddenHtml("Your request was rejected by the configured admin guard."), 403);
-            }
-            return null;
-        }
+            // LynAuth.Can(...) in a guard is about this visitor
+            return LynAuth.WithUser(activeUser, () => _cfg.Guard(req)) ? null : Refuse("Your request was rejected by the configured admin guard.");
 
-        // (a password that is set is asked for, also by the console every app has in development)
-        bool mustLogin = _cfg.RequireLogin ?? (HasEnvCredentials() || (HasExplicitAuth() && !_cfg.AllowLoopbackDev));
+        bool byAbility = !string.IsNullOrEmpty(_cfg.Ability);
         // Being signed in to the app doesn't make someone an admin: without an Ability that says who is, it takes the
         // console's own session (Authenticate, LYN_ADMIN_PASSWORD, an admin account) or local development
-        bool admitted = string.IsNullOrEmpty(_cfg.Ability) ? isAdminSession : activeUser is not null;
-        if (!admitted)
+        if (byAbility ? activeUser is null : !isAdminSession)
         {
+            bool rule = byAbility || _cfg.Authenticate is not null;
+            // (AllowLoopbackDev next to a rule is the app's own wish: the developer needs no sign-in)
+            bool mustLogin = _cfg.RequireLogin ?? (HasEnvCredentials() || (rule ? !_cfg.AllowLoopbackDev : HasAccounts()));
             if (!mustLogin && _cfg.AllowLoopbackDev && IsLocalDevRequest(req)) return null;
-            if (isApi) return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = "Authentication required" }, 401);
-            if (_cfg.BuiltInLogin) return LynResponse.Redirect(_cfg.Prefix + "/login", 302);
-            return LynResponse.Html(RenderForbiddenHtml("Sign in to access the admin console."), 401);
+            if (isApi) return Error("Unauthenticated", 401);
+            if (_cfg.BuiltInLogin) return LynResponse.Html(RenderLoginHtml(req));
+            if (_project.Config.LoginPath is not { Length: > 0 } login)
+                return LynResponse.Html(SharedUi.AdminForbiddenPage(Title, _cfg.Prefix, "Sign in to the app to open the admin console."), 401);
+            return LynResponse.Redirect($"{login}{(login.Contains('?') ? "&" : "?")}next={Uri.EscapeDataString(_cfg.Prefix)}", 302);
         }
 
-        if (!string.IsNullOrEmpty(_cfg.Ability) && !LynAuth.Can(_cfg.Ability, activeUser))
-        {
-            return isApi
-                ? LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = "Forbidden" }, 403)
-                : LynResponse.Html(RenderForbiddenHtml($"Missing required ability '{_cfg.Ability}'."), 403);
-        }
-        return null;
+        if (byAbility) return LynAuth.Can(_cfg.Ability!, activeUser) ? null : Refuse($"The signed-in account lacks the required '{_cfg.Ability}' permission.");
+        return IsConsoleAccount(activeUser!) ? null : Refuse(NotAnAdmin);
     }
 
+    /// <summary>
+    /// In development the console answers only to localhost, an IP address and the names the app allows, also with an admin
+    /// password: it doesn't stop another site's page from reaching this computer under a name of its own (DNS rebinding).
+    /// What the app configures in code, or a password on a server, decides alone unless names are given.
+    /// </summary>
     private LynResponse? HostError(LynRequest req)
     {
-        var hosts = new HashSet<string>(_cfg.AllowedHosts.Select(h => h.Trim().ToLowerInvariant()), StringComparer.OrdinalIgnoreCase);
-        string? envHosts = LynEnv.Get(HostsEnv);
-        if (!string.IsNullOrWhiteSpace(envHosts))
-            foreach (string h in envHosts.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-                hosts.Add(h.ToLowerInvariant());
-        if (hosts.Count == 0) return null;
-
-        string? reqHost = req.Header("host");
-        if (string.IsNullOrEmpty(reqHost)) return null;
-        string clean = reqHost.Trim().ToLowerInvariant();
-        int colon = clean.LastIndexOf(':');
-        if (colon > 0 && !clean.StartsWith('[')) clean = clean[..colon];
-        if (!hosts.Contains(clean))
-            return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = "Admin host not allowed" }, 403);
-        return null;
+        string host = (req.Header("host") ?? "").Trim();
+        if (host.Length == 0) return null;
+        bool configured = _cfg.Guard is not null || !string.IsNullOrEmpty(_cfg.Ability) || _cfg.Authenticate is not null;
+        bool local = !HasExplicitAuth() || (InDevelopment && !configured);
+        var names = _cfg.AllowedHosts.Concat((LynEnv.Get(HostsEnv) ?? "").Split(','))
+            .Where(h => !string.IsNullOrWhiteSpace(h)).Select(LocalVisitor.HostName).ToHashSet(StringComparer.Ordinal);
+        if (!local && names.Count == 0) return null;
+        string name = LocalVisitor.HostName(host);
+        if (names.Contains(name)) return null;
+        if (local && (LocalVisitor.IsLocalHost(host) || IsIpAddress(name) || _project.Config.StudioHosts.Contains(name))) return null;
+        return Error($"Lyn Admin does not answer to Host '{name}'. Add {HostsEnv}={name}, or name it in AllowedHosts of app.Admin().", 403);
     }
 
-    private static LynResponse? RequireAdminCall(LynRequest req)
+    // Written in full: "1" and "0x7f.1" are addresses for .NET, and names for a browser
+    private static bool IsIpAddress(string name) =>
+        IPAddress.TryParse(name, out var ip) && (name.Contains(':') || ip.ToString() == name);
+
+    private static LynResponse? AdminCallError(LynRequest req)
     {
-        if (req.Header(HeaderName) != "1")
-            return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = $"Missing {HeaderName}: 1 header" }, 403);
-        string? site = req.Header("sec-fetch-site");
-        if (site is not null && site.Equals("cross-site", StringComparison.OrdinalIgnoreCase))
-            return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = "Cross-site admin request refused" }, 403);
-        return null;
+        if (req.Header(HeaderName) != "1") return Error($"Missing {HeaderName} header", 403);
+        if (req.Header("sec-fetch-site") is { } site && site.Trim().ToLowerInvariant() is not ("same-origin" or "none"))
+            return Error("Cross-site requests to Lyn Admin are not allowed", 403);
+        return LynStudio.ForeignOrigin(req, HeaderName) ? Error("Cross-origin requests to Lyn Admin are not allowed", 403) : null;
     }
 
     private static LynResponse WithSecurityHeaders(LynResponse res)
     {
         res.WithHeader("Cache-Control", "no-store");
-        res.WithHeader("Content-Security-Policy", "frame-ancestors 'none'");
+        res.WithHeader("X-Content-Type-Options", "nosniff");
         res.WithHeader("X-Frame-Options", "DENY");
+        res.WithHeader("Content-Security-Policy", "frame-ancestors 'none'");
+        res.WithHeader("Cross-Origin-Resource-Policy", "same-origin");
+        res.WithHeader("Referrer-Policy", "no-referrer");
         return res;
     }
 
-    // --- Template Rendering ---
-
-    private string RenderAdminHtml() =>
-        LoadResource("admin.html")
-            .Replace("__ADMIN_TITLE__", LynProject.EscHtml(_cfg.Title), StringComparison.Ordinal)
-            .Replace("__ADMIN_PREFIX__", LynProject.EscHtml(_cfg.Prefix), StringComparison.Ordinal)
-            .Replace("__BASE_JSON__", LynJson.Quote(_cfg.Prefix), StringComparison.Ordinal);
-
     private string RenderLoginHtml(LynRequest req)
     {
-        string studioUrl = _cfg.StudioUrl?.Invoke() ?? "";
-        const string extSvg = "<svg class=\"ico\" width=\"12\" height=\"12\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6\"/><polyline points=\"15 3 21 3 21 9\"/><line x1=\"10\" y1=\"14\" x2=\"21\" y2=\"3\"/></svg>";
-        string studioLink = studioUrl.Length > 0 ? $"<a class=\"pill\" href=\"{LynProject.EscHtml(studioUrl)}\"><span>Studio</span>{extSvg}</a>" : "";
-        string devPicker = "";
-        if (QuickSignInAllowed(req))
-        {
-            const string shieldSvg = "<svg class=\"ico\" width=\"13\" height=\"13\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z\"/></svg>";
-            var admins = DevAdminAccounts();
-            if (admins.Count == 0)
-            {
-                admins = new List<Dictionary<string, object?>>
-                {
-                    new() { ["id"] = "", ["name"] = "Local Dev Admin", ["email"] = "admin@localhost", ["role"] = "admin" }
-                };
-            }
-            var rows = new StringBuilder();
-            foreach (var a in admins)
-            {
-                string aid = LynProject.EscHtml(Str(a.GetValueOrDefault("id")));
-                string aname = LynProject.EscHtml(Str(a.GetValueOrDefault("name")));
-                string aemail = LynProject.EscHtml(Str(a.GetValueOrDefault("email")));
-                string arole = LynProject.EscHtml(Str(a.GetValueOrDefault("role")));
-                if (arole.Length == 0) arole = "admin";
-                rows.Append($"<button type=\"button\" class=\"dev-acc\" data-dev-id=\"{aid}\">")
-                    .Append($"<span class=\"dev-acc-info\"><strong>{aname}</strong>")
-                    .Append(aemail.Length > 0 ? $"<span class=\"dev-acc-mail\">{aemail}</span>" : "")
-                    .Append("</span>")
-                    .Append($"<span class=\"dev-acc-right\"><span class=\"badge-admin\">{arole}</span><span class=\"dev-go\">Sign In</span></span>")
-                    .Append("</button>");
-            }
-            devPicker = $"<div class=\"dev-box\"><div class=\"dev-head\">{shieldSvg}<span>Localhost Dev &mdash; Quick Admin Sign-In</span></div><div class=\"dev-list\">{rows}</div></div>";
-        }
-
-        return LoadResource("login.html")
-            .Replace("__ADMIN_TITLE__", LynProject.EscHtml(_cfg.Title), StringComparison.Ordinal)
-            .Replace("__ADMIN_PREFIX__", LynProject.EscHtml(_cfg.Prefix), StringComparison.Ordinal)
-            .Replace("__STUDIO_LINK__", studioLink, StringComparison.Ordinal)
-            .Replace("__DEV_PICKER__", devPicker, StringComparison.Ordinal)
-            .Replace("__BASE_JSON__", LynJson.Quote(_cfg.Prefix), StringComparison.Ordinal);
-    }
-
-    private string RenderForbiddenHtml(string reason) =>
-        LoadResource("forbidden.html")
-            .Replace("__ADMIN_TITLE__", LynProject.EscHtml(_cfg.Title), StringComparison.Ordinal)
-            .Replace("__FORBIDDEN_REASON__", LynProject.EscHtml(reason), StringComparison.Ordinal)
-            .Replace("__BASE_JSON__", LynJson.Quote(_cfg.Prefix), StringComparison.Ordinal);
-
-    private static string LoadResource(string fileName)
-    {
-        Assembly asm = typeof(AdminPanel).Assembly;
-        using var stream = asm.GetManifestResourceStream("Lyn.Admin.Resources." + fileName)
-            ?? throw new FileNotFoundException($"Embedded Admin resource '{fileName}' not found");
-        using var reader = new StreamReader(stream, Encoding.UTF8);
-        return reader.ReadToEnd();
+        bool quick = QuickSignInAllowed(req);
+        // For the developer at another name (myapp.test): where the quick sign-in works
+        bool elsewhere = !quick && !HasExplicitAuth() && IsLocalDevRequest(req) && DevAdminAccounts().Count > 0;
+        return SharedUi.AdminLoginPage(Title, _cfg.Prefix, _cfg.StudioUrl?.Invoke(), quick ? DevAdminAccounts() : new(), elsewhere);
     }
 
     // --- Utilities ---
@@ -1185,12 +1165,6 @@ public sealed class AdminPanel
     private static string Str(object? v) => v?.ToString() ?? "";
     private static int ToInt(object? v, int def) => v is null ? def : (int.TryParse(v.ToString(), out int i) ? i : def);
 
-    private static List<string> ToStringList(object? v) =>
-        v is IEnumerable en && v is not string ? en.Cast<object?>().Where(x => x is not null).Select(x => x!.ToString()!).ToList() : new List<string>();
-
-    private static List<int> ToIntList(object? v) =>
-        v is IEnumerable en && v is not string ? en.Cast<object?>().Select(x => ToInt(x, 0)).Where(i => i > 0).ToList() : new List<int>();
-
     private static string ClassifyType(Type? t, string csType)
     {
         if (t is not null)
@@ -1199,13 +1173,15 @@ public sealed class AdminPanel
             if (eff == typeof(bool)) return "bool";
             if (eff == typeof(int) || eff == typeof(long) || eff == typeof(short) || eff == typeof(byte)) return "int";
             if (eff == typeof(double) || eff == typeof(float) || eff == typeof(decimal)) return "float";
-            if (typeof(ICollection).IsAssignableFrom(eff) || eff.IsArray) return "array";
+            if (eff != typeof(string) && typeof(IEnumerable).IsAssignableFrom(eff)) return "array";
+            if (eff == typeof(object)) return "mixed";
         }
         string n = (csType ?? "").Trim().TrimEnd('?');
         if (n is "bool" or "Boolean") return "bool";
         if (n is "int" or "long" or "short" or "byte" or "Int32" or "Int64") return "int";
         if (n is "double" or "float" or "decimal" or "Double" or "Single" or "Decimal") return "float";
         if (n.StartsWith("List", StringComparison.Ordinal) || n.StartsWith("Dict", StringComparison.Ordinal) || n.EndsWith("[]", StringComparison.Ordinal)) return "array";
+        if (n is "object" or "Object") return "mixed";
         return "string";
     }
 
@@ -1214,14 +1190,17 @@ public sealed class AdminPanel
         if (typeKind == "bool") return "checkbox";
         if (typeKind is "int" or "float") return "number";
         if (typeKind == "array") return "json";
-        string low = name.ToLowerInvariant();
-        if (low.Contains("password") || low.Contains("secret") || low.Contains("token")) return "password";
+        string low = Snake(name);
+        if (Regex.IsMatch(low, "password|passwd|secret|token")) return "password";
         if (low.Contains("email")) return "email";
-        if (low.Contains("url") || low.Contains("uri") || low.Contains("link") || low.Contains("website")) return "url";
-        if (low.EndsWith("date") && !low.Contains("datetime")) return "date";
-        if (Regex.IsMatch(low, "(body|content|message|description|notes|bio|reason|markdown|html|sql|csv)")) return "textarea";
+        if (Regex.IsMatch(low, @"^(.*_)?date\z")) return "date";
+        if (Regex.IsMatch(low, @"^(.*_)?(url|uri|link)\z|website|endpoint|webhook")) return "url";
+        if (Regex.IsMatch(low, "body|content|description|notes|bio|message|reason|sql|json|payload|markdown|html|csv")) return "textarea";
         return "text";
     }
+
+    /// <summary>dueDate as due_date: names are recognised in C#'s spelling as in the other languages'.</summary>
+    private static string Snake(string name) => Regex.Replace(name, "([a-z0-9])([A-Z])", "$1_$2").ToLowerInvariant();
 
     private static string DefaultSubmitLabel(string type) => type switch
     {

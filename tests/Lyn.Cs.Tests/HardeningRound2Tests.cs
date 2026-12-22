@@ -112,7 +112,7 @@ public static class HardeningRound2Tests
         return w.ToString();
     }
 
-    private static string AdminCookie(LynAppTester.TestResponse login)
+    internal static string AdminCookie(LynAppTester.TestResponse login)
     {
         string c = login.Raw.SetCookies.First(x => x.StartsWith(AdminPanel.SessionCookie + "=", StringComparison.Ordinal));
         return c[(AdminPanel.SessionCookie.Length + 1)..c.IndexOf(';')];
@@ -493,7 +493,7 @@ public static class HardeningRound2Tests
             var customer = new LynAppTester(app).FromIp("203.0.113.5").ActingAs(Map("id", 7, "name", "Customer", "role", "customer"));
             AssertEqual(401, customer.AdminGet("/api/schema").Status);
             AssertEqual(401, customer.AdminPost("/api/rbac/roles", Map("name", "Own", "permissions", new List<object?> { "*" })).Status);
-            AssertEqual(302, customer.Get("/_lyn/admin").Status);
+            customer.Get("/_lyn/admin").AssertOk().AssertSee("Sign in").AssertDontSee("/api/rbac/roles");
 
             var login = new LynAppTester(app).FromIp("203.0.113.5").AdminPost("/api/login", Map("email", "root", "password", "right"));
             login.AssertOk();
@@ -510,7 +510,8 @@ public static class HardeningRound2Tests
             });
             var app = LynApp.FromDir(NewApp());
             app.Admin();
-            var remote = new LynAppTester(app).FromIp("203.0.113.5");
+            AssertEqual(403, new LynAppTester(app).FromIp("203.0.113.5").AdminPost("/api/login", Map("email", "boss@x.test", "password", "pw-boss")).Status, "not even with the password, from elsewhere");
+            var remote = new LynAppTester(app);
             AssertEqual(403, remote.AdminPost("/api/login", Map("email", "joe@x.test", "password", "pw-joe")).Status);
             remote.AdminPost("/api/login", Map("email", "boss@x.test", "password", "pw-boss")).AssertOk();
         });
@@ -540,7 +541,7 @@ public static class HardeningRound2Tests
             AssertEqual(403, lead.AdminPost("/api/rbac/roles", Map("name", "More", "permissions", new List<object?> { "billing.view" })).Status);
             AssertEqual(403, lead.AdminPost("/api/rbac/roles", Map("id", strongId, "name", "Strong", "permissions", new List<object?>())).Status);
             AssertEqual(403, lead.AdminPost("/api/rbac/groups", Map("name", "G", "roleIds", new List<object?> { strongId }, "memberIds", new List<object?> { "8" })).Status);
-            AssertEqual(403, lead.AdminPost("/api/rbac/groups", Map("name", "G", "roleIds", new List<object?> { 999 })).Status);
+            AssertEqual(422, lead.AdminPost("/api/rbac/groups", Map("name", "G", "roleIds", new List<object?> { 999 })).Status, "a role that doesn't exist");
             lead.AdminPost("/api/rbac/groups", Map("name", "G", "roleIds", new List<object?> { weakId }, "memberIds", new List<object?> { "8" })).AssertOk();
 
             var admin = new LynAppTester(app).FromIp("203.0.113.5").ActingAs(Map("id", 1, "role", "admin"));
@@ -745,16 +746,14 @@ public static class HardeningRound2Tests
         Test("H-44 the Admin CSV export neutralises formulas and leaves numbers alone", () =>
         {
             string root = RepoRoot() ?? throw new InvalidOperationException("repo root not found");
-            string html = File.ReadAllText(Path.Combine(root, "src", "Lyn.Cs", "Admin", "Resources", "admin.html"));
+            string html = File.ReadAllText(Path.Combine(root, "src", "Lyn.Cs", "Studio", "Resources", "ui", "admin.html"));
             int at = html.IndexOf("function exportCsv(id)", StringComparison.Ordinal);
             string export = html[at..html.IndexOf("window.exportCsv", at, StringComparison.Ordinal)];
-            int c = html.IndexOf("function csvCell(v)", StringComparison.Ordinal);
-            string cell = c < 0 ? "" : html[c..at];
             string js = Path.Combine(MakeTempDir("lyncs_csv_"), "t.mjs");
-            File.WriteAllText(js, cell + export + """
+            File.WriteAllText(js, export + """
 
                 const rows = [{ a: '=HYPERLINK("http://x")', b: '+1+1', c: '-2+3', d: '@SUM(A1)', e: '\t=1', f: -12.5, g: '-7', h: 'plain', '=k': 1 }];
-                globalThis.schema = { items: [] }; globalThis.stOf = () => ({ result: rows }); globalThis.extractRows = r => r;
+                globalThis.schema = { items: [] }; globalThis.stOf = () => ({ result: rows }); globalThis.extractRows = r => r; globalThis.shownCols = (it, row) => Object.keys(row);
                 let out; globalThis.Blob = class { constructor(p) { out = p[0]; } };
                 globalThis.document = { createElement: () => ({ click() {} }) };
                 URL.createObjectURL = () => ''; URL.revokeObjectURL = () => {};
@@ -1086,7 +1085,7 @@ public static class HardeningRound2Tests
             string src = Path.Combine(MakeTempDir("lyncs_src_"), "Helper.cs");
             File.WriteAllText(src, "public static class Helper { public static int N = 1; }");
             byte[] before = File.ReadAllBytes(src);
-            var m = typeof(RoslynCompiler).GetMethod("CompileViaCscProcess", BindingFlags.NonPublic | BindingFlags.Static)!;
+            var m = typeof(RoslynCompiler).GetMethod("EmitViaCscProcess", BindingFlags.NonPublic | BindingFlags.Static)!;
             UnixFileMode? mode = null;
             using var watch = OperatingSystem.IsWindows() ? null : new Timer(_ =>
             {

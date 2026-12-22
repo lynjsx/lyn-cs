@@ -23,8 +23,9 @@
 
   <ItemGroup>
     <EmbeddedResource Include="..\..\runtime\dist\*.*" LogicalName="Lyn.Runtime.Dist.%(Filename)%(Extension)" />
-    <EmbeddedResource Include="Admin\Resources\*.*" LogicalName="Lyn.Admin.Resources.%(Filename)%(Extension)" />
-    <EmbeddedResource Include="Studio\Resources\*.*" LogicalName="Lyn.Studio.Resources.%(Filename)%(Extension)" />
+    <!-- Studio and Admin pages: the same files in every Lyn port, never edited here (see Studio/SharedUi.cs) -->
+    <EmbeddedResource Include="Studio\Resources\ui\*.*" LogicalName="Lyn.Studio.Ui.%(Filename)%(Extension)" />
+    <EmbeddedResource Include="Studio\Resources\admin-docs.json" LogicalName="Lyn.Studio.admin-docs.json" />
     <EmbeddedResource Include="Ui\Components\*.lyncs" LogicalName="Lyn.Ui.Components.%(Filename)%(Extension)" />
   </ItemGroup>
 </Project>

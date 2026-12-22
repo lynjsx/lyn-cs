@@ -34,6 +34,7 @@ public static class LynQueue
         public void Progress(int percent, string message, object? result = null)
         {
             int pct = Math.Clamp(percent, 0, 100);
+            _mgr.Reported(Id);
             _mgr.UpdateProgress(Id, pct, message, pct >= 100 ? "completed" : "running", result);
         }
     }
@@ -134,6 +135,13 @@ public static class LynQueue
             }
         }
 
+        // Studio lists the progress of jobs that tell about it
+        internal void Reported(string id)
+        {
+            lock (_lock)
+                if (_jobs.TryGetValue(id, out var rec)) rec["reported"] = true;
+        }
+
         public Dictionary<string, object?>? Progress(string id)
         {
             lock (_lock)
@@ -165,6 +173,8 @@ public static class LynQueue
                 rec["message"] = "Running";
                 // The lease: a worker that dies leaves the job "running"; once the lease is over another worker takes it
                 rec["reserved_until"] = now + LeaseMs;
+                rec["reserved_at"] = now;
+                rec["reserved_by"] = $"{Environment.MachineName}:{Environment.ProcessId}";
                 // Other workers see the claim in the file: without it the job would run twice, so this one may fail
                 Persist(rec, required: true);
                 _running.Add(id);
@@ -194,8 +204,8 @@ public static class LynQueue
                     rec["message"] = "Completed";
                     rec["result"] = result;
                     rec["error"] = null;
-                    rec.Remove("error_detail");
-                    rec.Remove("reserved_until");
+                    ForgetError(rec);
+                    ForgetClaim(rec);
                     Persist(rec);
                     _running.Remove(id);
                     Publish(rec);
@@ -216,7 +226,10 @@ public static class LynQueue
                     int maxAttempts = Convert.ToInt32(rec["max_attempts"] ?? 3);
                     rec["error"] = shown;
                     rec["error_detail"] = ex.Message;
-                    rec.Remove("reserved_until");
+                    rec["error_class"] = ex.GetType().FullName;
+                    string trace = ex.ToString();
+                    rec["trace"] = trace.Length > MaxTrace ? trace[..MaxTrace] + "..." : trace;
+                    ForgetClaim(rec);
                     if (attempts < maxAttempts)
                     {
                         long backoffMs = (long)Math.Pow(2, Math.Min(attempts, 30)) * 1000L;
@@ -235,6 +248,19 @@ public static class LynQueue
                     return Progress(id);
                 }
             }
+        }
+
+        private const int MaxTrace = 8_000;
+
+        // What an attempt left in the record; for the app and Studio, never in job status answers and progress events
+        private static void ForgetError(Dictionary<string, object?> rec)
+        {
+            foreach (string key in new[] { "error_detail", "error_class", "trace" }) rec.Remove(key);
+        }
+
+        private static void ForgetClaim(Dictionary<string, object?> rec)
+        {
+            foreach (string key in new[] { "reserved_until", "reserved_at", "reserved_by" }) rec.Remove(key);
         }
 
         private Dictionary<string, object?>? NextReady(long now)
@@ -306,6 +332,8 @@ public static class LynQueue
                 rec["status"] = "queued";
                 rec["attempts"] = 0;
                 rec["error"] = null;
+                ForgetError(rec);
+                ForgetClaim(rec);
                 rec["percent"] = 0;
                 rec["message"] = "Re-queued";
                 rec["available_at"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
@@ -344,8 +372,138 @@ public static class LynQueue
             }
         }
 
+        /// <summary>Puts every failed job back in the queue, with all its attempts, and says how many there were.</summary>
+        public int RetryAll() => FailedIds().Count(id => Retry(id));
+
+        /// <summary>Deletes a failed job. False when no failed job has this id.</summary>
+        public bool Forget(string id)
+        {
+            lock (_lock)
+            {
+                using var held = LockStorage();
+                Refresh(id);
+                if (_jobs.GetValueOrDefault(id)?.GetValueOrDefault("status")?.ToString() != "failed") return false;
+                if (!string.IsNullOrEmpty(_storageDir)) File.Delete(Path.Combine(_storageDir, id + ".json"));
+                _jobs.Remove(id);
+                _order.Remove(id);
+                _seen.Remove(id);
+                return true;
+            }
+        }
+
+        /// <summary>Deletes every failed job and says how many there were.</summary>
+        public int ForgetAll() => FailedIds().Count(Forget);
+
+        private List<string> FailedIds()
+        {
+            lock (_lock) { return WithStatus("failed").Select(j => j["id"]!.ToString()!).ToList(); }
+        }
+
+        // Up to date with the storage directory: workers in other processes take jobs, finish them and add new ones
+        private List<Dictionary<string, object?>> WithStatus(params string[] statuses)
+        {
+            RefreshAll();
+            return _order.Select(id => _jobs.GetValueOrDefault(id)).OfType<Dictionary<string, object?>>()
+                .Where(j => statuses.Length == 0 || statuses.Contains(j.GetValueOrDefault("status")?.ToString())).ToList();
+        }
+
+        private static long Ms(Dictionary<string, object?> j, string key) => j.GetValueOrDefault(key) is { } v ? Convert.ToInt64(v) : 0;
+
+        private static long? Seconds(Dictionary<string, object?> j, string key) => j.GetValueOrDefault(key) is { } v ? Convert.ToInt64(v) / 1000 : null;
+
+        // Records of lyn-cs 0.8 and older have no "updated_at"
+        private static long Updated(Dictionary<string, object?> j) => j.GetValueOrDefault("updated_at") is null ? Ms(j, "created_at") : Ms(j, "updated_at");
+
+        /// <summary>How many jobs wait (pending), wait for their time (delayed), run (reserved) and failed for good.</summary>
+        internal Dictionary<string, object?> Counts()
+        {
+            lock (_lock)
+            {
+                long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                int pending = 0, delayed = 0, reserved = 0, failed = 0;
+                foreach (var j in WithStatus())
+                {
+                    switch (j.GetValueOrDefault("status")?.ToString())
+                    {
+                        case "queued" when Ms(j, "available_at") > now: delayed++; break;
+                        case "queued": pending++; break;
+                        case "running": reserved++; break;
+                        case "failed": failed++; break;
+                    }
+                }
+                var queues = new Dictionary<string, object?>();
+                if (pending + delayed + reserved > 0) queues["default"] = pending + delayed + reserved;
+                return new Dictionary<string, object?> { ["pending"] = pending, ["delayed"] = delayed, ["reserved"] = reserved, ["failed"] = failed, ["queues"] = queues };
+            }
+        }
+
+        /// <summary>The jobs that wait or run, oldest first. Times are Unix seconds.</summary>
+        internal List<Dictionary<string, object?>> OpenJobs(int limit)
+        {
+            lock (_lock)
+            {
+                return WithStatus("queued", "running").OrderBy(j => Ms(j, "created_at")).Take(limit).Select(j => new Dictionary<string, object?>
+                {
+                    ["id"] = j["id"],
+                    ["queue"] = "default",
+                    ["name"] = j.GetValueOrDefault("name"),
+                    ["payload"] = j.GetValueOrDefault("payload"),
+                    ["attempts"] = j.GetValueOrDefault("attempts") ?? 0,
+                    ["maxAttempts"] = j.GetValueOrDefault("max_attempts") ?? 3,
+                    ["priority"] = j.GetValueOrDefault("priority") ?? 0,
+                    ["availableAt"] = Seconds(j, "available_at") ?? 0,
+                    ["reservedAt"] = Seconds(j, "reserved_at"),
+                    ["reservedBy"] = j.GetValueOrDefault("reserved_by"),
+                    ["uniqueKey"] = j.GetValueOrDefault("unique_key"),
+                    ["lastError"] = j.GetValueOrDefault("error_detail") ?? j.GetValueOrDefault("error"),
+                    ["createdAt"] = Seconds(j, "created_at") ?? 0
+                }).ToList();
+            }
+        }
+
+        /// <summary>The jobs that failed for good, newest first.</summary>
+        internal List<Dictionary<string, object?>> FailedJobs(int limit)
+        {
+            lock (_lock)
+            {
+                return WithStatus("failed").OrderByDescending(Updated).Take(limit).Select(j => new Dictionary<string, object?>
+                {
+                    ["id"] = j["id"],
+                    ["queue"] = "default",
+                    ["name"] = j.GetValueOrDefault("name"),
+                    ["payload"] = j.GetValueOrDefault("payload"),
+                    ["attempts"] = j.GetValueOrDefault("attempts") ?? 0,
+                    ["exception_class"] = j.GetValueOrDefault("error_class") ?? "",
+                    ["error_message"] = j.GetValueOrDefault("error_detail") ?? j.GetValueOrDefault("error") ?? "",
+                    ["trace"] = j.GetValueOrDefault("trace"),
+                    ["failed_at"] = Updated(j) / 1000
+                }).ToList();
+            }
+        }
+
+        /// <summary>The progress of the jobs that reported some (JobContext.Progress), latest first.</summary>
+        internal List<Dictionary<string, object?>> RecentProgress(int limit)
+        {
+            lock (_lock)
+            {
+                return WithStatus().Where(j => j.GetValueOrDefault("reported") is true).OrderByDescending(Updated).Take(limit).Select(j => new Dictionary<string, object?>
+                {
+                    ["jobId"] = j["id"],
+                    ["queue"] = "default",
+                    ["name"] = j.GetValueOrDefault("name"),
+                    ["status"] = j.GetValueOrDefault("status"),
+                    ["progress"] = j.GetValueOrDefault("percent") ?? 0,
+                    ["message"] = j.GetValueOrDefault("message") ?? "",
+                    ["result"] = j.GetValueOrDefault("result"),
+                    ["error"] = j.GetValueOrDefault("error"),
+                    ["updatedAt"] = Updated(j) / 1000
+                }).ToList();
+            }
+        }
+
         private void Persist(Dictionary<string, object?> rec, bool required = false)
         {
+            rec["updated_at"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             if (string.IsNullOrEmpty(_storageDir)) return;
             try
             {
@@ -465,5 +623,11 @@ public static class LynQueue
     public static int WorkAll(long? nowMs = null) => _default.WorkAll(nowMs);
     public static List<Dictionary<string, object?>> Failed() => _default.Failed();
     public static bool Retry(string id, bool force = false) => _default.Retry(id, force);
+    /// <summary>Puts every failed job back in the queue and says how many there were.</summary>
+    public static int RetryAll() => _default.RetryAll();
+    /// <summary>Deletes a failed job; false when no failed job has this id.</summary>
+    public static bool Forget(string id) => _default.Forget(id);
+    /// <summary>Deletes every failed job and says how many there were.</summary>
+    public static int ForgetAll() => _default.ForgetAll();
     public static Dictionary<string, object?> Stats() => _default.Stats();
 }

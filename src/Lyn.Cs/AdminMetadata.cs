@@ -1,3 +1,4 @@
+using System.Collections;
 using System.Collections.Concurrent;
 using Lyn.Http;
 
@@ -22,7 +23,24 @@ public sealed class AdminMeta
     public bool Hidden { get; set; }
 
     public static bool DefaultAutoLoad(string type) =>
-        type is AdminType.Table or AdminType.Stats or AdminType.Chart or AdminType.Log or AdminType.Detail or AdminType.Custom;
+        type is AdminType.Table or AdminType.Stats or AdminType.Chart or AdminType.Log or AdminType.Detail;
+
+    /// <summary>A select's choices as value and label, from texts ("member", "member=Member", "=All" for an empty value) or
+    /// from maps that already have them.</summary>
+    internal static List<Dictionary<string, object?>> Options(object? choices)
+    {
+        var options = new List<Dictionary<string, object?>>();
+        if (choices is null or string || choices is not IEnumerable all) return options;
+        foreach (object? choice in all)
+        {
+            string text = choice?.ToString() ?? "";
+            int eq = text.IndexOf('=');
+            var (value, label) = choice is IDictionary map ? (map["value"]?.ToString() ?? "", (map["label"] ?? map["value"])?.ToString() ?? "")
+                : eq < 0 ? (text, text) : (text[..eq], text[(eq + 1)..]);
+            options.Add(new Dictionary<string, object?> { ["value"] = value, ["label"] = label });
+        }
+        return options;
+    }
 }
 
 public static class AdminGroups
@@ -85,6 +103,10 @@ public static class AdminRegistry
         Items[item.Id.Trim()] = item;
     }
 
+    /// <summary>
+    /// Adds a lambda or method to the Admin Console: it takes the arguments (by name) and the request. <paramref name="fields"/>
+    /// says how a parameter is asked for: type, label, options, placeholder, help, default, required, min, max, step, rows.
+    /// </summary>
     public static void Register(
         string id,
         string group,
@@ -97,7 +119,12 @@ public static class AdminRegistry
         List<string>? columns = null,
         string? confirm = null,
         bool danger = false,
-        int order = 100)
+        int order = 100,
+        string icon = "",
+        Dictionary<string, Dictionary<string, object?>>? fields = null,
+        bool? autoLoad = null,
+        string? submitLabel = null,
+        int? groupOrder = null)
     {
         var meta = new AdminMeta
         {
@@ -109,7 +136,12 @@ public static class AdminRegistry
             Columns = columns ?? new List<string>(),
             Confirm = confirm,
             Danger = danger,
-            Order = order
+            Order = order,
+            Icon = icon,
+            Fields = fields ?? new(StringComparer.Ordinal),
+            AutoLoad = autoLoad,
+            SubmitLabel = submitLabel,
+            GroupOrder = groupOrder
         };
         Register(new RegisteredItem(id, meta, parameters ?? new List<ParamSpec>(), handler));
     }
