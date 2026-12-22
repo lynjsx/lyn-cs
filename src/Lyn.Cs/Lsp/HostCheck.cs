@@ -5,7 +5,7 @@ namespace Lyn.Lsp;
 
 /// <summary>
 /// What the C# compiler says about a .lyncs page: type-checks the C# that Lyn generates for the editor's text with
-/// the SDK's Roslyn in-process (no emit), together with the project's src/**/*.cs and the references a build uses,
+/// the SDK's Roslyn in-process (no emit), together with the project's app/**/*.cs (and migrations) and the references a build uses,
 /// as `lyncs serve`/`check` compile them. Each error in the page's own code comes back at its .lyncs line; errors
 /// in code Lyn generates are never reported. Nothing is written to disk.
 /// </summary>
@@ -43,15 +43,11 @@ public static class HostCheck
         var sources = new List<(string FileName, string SourceCode)> { (genName, cf.CSharpCode) };
         if (projectRoot is not null)
         {
-            string projSrc = Path.Combine(projectRoot, "src");
-            if (Directory.Exists(projSrc))
+            foreach (string csFile in LynConfig.ForEditor(projectRoot).CodeFiles())
             {
-                foreach (string csFile in Directory.EnumerateFiles(projSrc, "*.cs", SearchOption.AllDirectories).OrderBy(f => f, StringComparer.Ordinal))
-                {
-                    try { sources.Add((Path.GetFullPath(csFile), File.ReadAllText(csFile, Encoding.UTF8))); }
-                    catch (IOException) { }
-                    catch (UnauthorizedAccessException) { }
-                }
+                try { sources.Add((csFile, File.ReadAllText(csFile, Encoding.UTF8))); }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
             }
         }
         var diags = RoslynCompiler.Check(sources, genName, cancel);

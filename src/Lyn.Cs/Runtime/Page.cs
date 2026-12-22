@@ -161,7 +161,7 @@ public static class Page
     {
         if (string.IsNullOrWhiteSpace(target)) return fallback;
         string t = target.Trim();
-        if (t.Contains('\r') || t.Contains('\n') || t.Contains('\\')) return fallback;
+        if (HasUnsafeChars(t)) return fallback;
         if (!t.StartsWith('/') || t.StartsWith("//", StringComparison.Ordinal)) return fallback;
         return t;
     }

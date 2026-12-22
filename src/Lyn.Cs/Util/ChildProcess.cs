@@ -14,7 +14,8 @@ public static class ChildProcess
 
     public static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(60);
 
-    public static Result Run(ProcessStartInfo psi, string? stdin = null, TimeSpan? timeout = null)
+    /// <param name="maxChars">Most characters of output to take; a child that writes more is killed (null: no limit).</param>
+    public static Result Run(ProcessStartInfo psi, string? stdin = null, TimeSpan? timeout = null, int? maxChars = null)
     {
         psi.UseShellExecute = false;
         psi.RedirectStandardOutput = true;
@@ -23,7 +24,7 @@ public static class ChildProcess
         var limit = timeout ?? DefaultTimeout;
 
         using var proc = Start(psi);
-        var outTask = proc.StandardOutput.ReadToEndAsync();
+        var outTask = maxChars is int most ? ReadUpTo(proc, most) : proc.StandardOutput.ReadToEndAsync();
         var errTask = proc.StandardError.ReadToEndAsync();
         if (stdin is not null)
         {
@@ -40,7 +41,23 @@ public static class ChildProcess
             throw new TimeoutException($"'{psi.FileName}' did not finish within {limit.TotalSeconds:0.#}s and was killed");
         }
         proc.WaitForExit(); // flush the redirected streams
+        if (outTask.IsFaulted) throw outTask.Exception!.InnerException!;
         return new Result(proc.ExitCode, outTask.GetAwaiter().GetResult(), errTask.GetAwaiter().GetResult());
+    }
+
+    private static async Task<string> ReadUpTo(Process proc, int most)
+    {
+        var text = new System.Text.StringBuilder();
+        var part = new char[64 * 1024];
+        int n;
+        while ((n = await proc.StandardOutput.ReadAsync(part)) > 0)
+        {
+            text.Append(part, 0, n);
+            if (text.Length <= most) continue;
+            Kill(proc);
+            throw new InvalidOperationException($"The result is larger than {most / 1024 / 1024} MB: add a LIMIT");
+        }
+        return text.ToString();
     }
 
     /// <summary>Process.Start with an error that names the binary when it is missing or not executable.</summary>

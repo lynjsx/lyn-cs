@@ -42,6 +42,9 @@ public sealed class LynRequest
     /// <summary>Set by DevServer when Content-Length is over the limit and the body was not read (answered 413).</summary>
     internal bool DeclaredBodyTooLarge { get; set; }
 
+    /// <summary>The developer at this computer asks, in development: pages load hot reload for them (LynApp sets it).</summary>
+    internal bool HotReload { get; set; }
+
     private Dictionary<string, string>? _query;
     private Dictionary<string, string>? _cookies;
     private Dictionary<string, object?>? _jsonMap;

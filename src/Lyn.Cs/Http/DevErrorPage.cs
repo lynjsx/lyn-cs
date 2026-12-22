@@ -8,8 +8,11 @@ namespace Lyn.Http;
 /// </summary>
 public static class DevErrorPage
 {
-    public static string Render(Exception ex, LynRequest req, string refId)
+    public static string Render(Exception ex, LynRequest req, string refId, string? at = null)
     {
+        // Hot reload shows the title over the page: what is wrong, and where
+        string title = (at is null ? "" : at + ": ") + $"{ex.GetType().Name}: {ex.Message}".ReplaceLineEndings(" ");
+
         var frames = LynSourceMap.MappedFrames(ex);
         var primary = frames.FirstOrDefault(f => f.IsLynSource) ?? frames.FirstOrDefault();
 
@@ -36,7 +39,7 @@ public static class DevErrorPage
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>{{Esc(ex.GetType().Name)}} — Lyn C# Dev Error</title>
+<title>{{Esc(title)}}</title>
 <style>
   body { margin:0; font:14px/1.55 ui-sans-serif,system-ui,sans-serif; background:#18181b; color:#f4f4f5; }
   header { background:#7f1d1d; border-bottom:3px solid #ef4444; padding:20px 28px; }

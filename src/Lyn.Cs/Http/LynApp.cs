@@ -206,7 +206,9 @@ public sealed class LynApp
     private LynResponse HandleCore(LynRequest req)
     {
         var sw = Stopwatch.StartNew();
-        if (Config.Dev) Project.ReloadIfChanged();
+        req.HotReload = IsDeveloper(req);
+        // Answered before the project builds: a file with a mistake has to reach the page as a change
+        bool hotReload = req.Path == "/_lyn/hmr" && req.HotReload;
 
         Func<LynRequest, LynResponse> chain = Dispatch;
         for (int i = _middlewares.Count - 1; i >= 0; i--)
@@ -226,8 +228,14 @@ public sealed class LynApp
             {
                 res = LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = "Request body too large" }, 413);
             }
+            else if (hotReload)
+            {
+                res = HotReload(req);
+            }
             else
             {
+                // Studio stays open while a file doesn't compile: it is where one looks what is wrong
+                if (Config.Dev && !IsStudio(req.Path)) Project.ReloadIfChanged();
                 res = chain(req);
             }
         }
@@ -255,8 +263,28 @@ public sealed class LynApp
         return res;
     }
 
+    /// <summary>
+    /// What changed, for hmr.js. A browser asks for a stream first: its answer is one "poll" event, and the page then
+    /// asks for the fingerprint twice a second.
+    /// </summary>
+    private LynResponse HotReload(LynRequest req)
+    {
+        var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["Cache-Control"] = "no-store" };
+        if (!IsSafeMethod(req.Method))
+        {
+            headers["Allow"] = "GET, HEAD";
+            return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = "Method not allowed" }, 405, headers);
+        }
+        if (!(req.Header("accept") ?? "").Contains("text/event-stream", StringComparison.OrdinalIgnoreCase))
+            return LynResponse.Json(Project.HmrFingerprint(), 200, headers);
+        headers["Content-Type"] = "text/event-stream; charset=utf-8";
+        return new LynResponse(200, headers, Encoding.UTF8.GetBytes("event: poll\ndata: {}\n\n"));
+    }
+
+    private static bool IsStudio(string path) => path == LynStudio.Prefix || path.StartsWith(LynStudio.Prefix + "/", StringComparison.Ordinal);
+
     private bool IsDevToolPath(string path) =>
-        path == "/_lyn/studio" || path.StartsWith("/_lyn/studio/", StringComparison.Ordinal)
+        IsStudio(path)
         || (AdminPanel is not null && AdminPanel.Handles(path));
 
     private LynResponse HardenResponse(LynResponse? res, LynRequest req)
@@ -384,14 +412,6 @@ public sealed class LynApp
                 ["Content-Type"] = "application/javascript; charset=utf-8",
                 ["Cache-Control"] = Config.Dev ? "no-cache" : "public, max-age=31536000, immutable"
             }, Encoding.UTF8.GetBytes(js));
-        }
-
-        if (path == "/_lyn/hmr" && IsDeveloper(req))
-        {
-            return LynResponse.Json(
-                new Dictionary<string, object?> { ["version"] = Project.VersionHash },
-                200,
-                new Dictionary<string, string> { ["Cache-Control"] = "no-store" });
         }
 
         if (path == Config.RpcPath)
@@ -883,7 +903,7 @@ public sealed class LynApp
         }
 
         if (Config.Dev)
-            return LynResponse.Html(DevErrorPage.Render(err, req, refId), 500, new Dictionary<string, string> { ["Cache-Control"] = "no-store" });
+            return LynResponse.Html(DevErrorPage.Render(err, req, refId, err is LynErrors.CompileError ce ? $"{Project.DisplayPath(ce.File)}:{ce.Line}:{ce.Column}" : LynSourceMap.Location(err)), 500, new Dictionary<string, string> { ["Cache-Control"] = "no-store" });
 
         return LynResponse.Html($"<h1>500 Internal Server Error</h1><p>Reference: <code>{refId}</code></p>", 500);
     }

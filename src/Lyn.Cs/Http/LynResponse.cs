@@ -170,9 +170,14 @@ public sealed class LynResponse
     {
         return new LynResponse(status, new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
-            ["Location"] = AsciiUrl(SanitizeHeaderValue(location))
+            ["Location"] = AsciiUrl(PlainUrl(location ?? ""))
         }, Array.Empty<byte>());
     }
+
+    // Browsers drop tabs and line breaks in a URL and read "\" as "/": "/<tab>/evil.example" and "/\evil.example" would
+    // lead away from a path that looked local to the app. Percent-encoded they stay what they are, part of the path.
+    private static string PlainUrl(string url) =>
+        string.Concat(url.Trim().Select(c => c < 0x20 || c == 0x7f || (c == '\\' && url.TrimStart().StartsWith('/')) ? "%" + ((int)c).ToString("X2") : c.ToString()));
 
     // Header bytes are ASCII: "/caf\u00e9" goes out percent-encoded instead of as "/caf?"
     private static string AsciiUrl(string url) =>

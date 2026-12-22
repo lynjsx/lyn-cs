@@ -806,12 +806,9 @@ public static class DocChallengeTests
             var home = PageOf(app, "/");
             var broken = PageOf(app, "/");
             string body = BreakSecondScript((string)broken["body"]!);
-            // The page a dev server renders (lyn serve)
-            if (!body.Contains("name=\"lyn-hmr\"", StringComparison.Ordinal))
-                body = body.Replace("</head>", "<meta name=\"lyn-hmr\" content=\"/_lyn/hmr\"></head>");
+            AssertContains(body, "<meta name=\"lyn-hmr\" content=\"/_lyn/hmr\" />", "the page a dev server renders starts hot reload");
             broken["body"] = body;
             InBrowser(Map("/", home, "/edited", broken), """
-                (0, eval)(fs.readFileSync(dist + '/hmr.js', 'utf8'));
                 // The fingerprint the dev server answers with, and the page it renders once a file changed
                 let fingerprint = { code: '1', css: 'a' };
                 let edited = false;
@@ -823,7 +820,7 @@ public static class DocChallengeTests
                 };
                 __lyn.hmrPoll = true;
                 __lyn.hmrInterval = 1e9;
-                __lyn.hot('/_lyn/hmr');
+                (0, eval)(fs.readFileSync(dist + '/hmr.js', 'utf8')); // reads the page's lyn-hmr tag
                 await settle(20);
                 $('.c').dispatchEvent({ type: 'click' });
                 await settle(20);

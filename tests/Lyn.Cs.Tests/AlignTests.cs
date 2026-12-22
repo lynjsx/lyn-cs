@@ -584,7 +584,7 @@ public static class AlignTests
             AssertEqual("id,title", string.Join(",", Lyn.Db.LynDb.Columns("notes")));
             AssertContains(Sqls(f), "table_schema = DATABASE()");
             new Lyn.Db.LynDb.Migrator().Add("001", _ => { }).Up();
-            AssertContains(Sqls(f), "INSERT INTO `lyn_migrations` (`name`, `ran_at`) VALUES (@p0, @p1);");
+            AssertContains(Sqls(f), "INSERT INTO `lyn_migrations` (`name`, `ran_at`, `batch`) VALUES (@p0, @p1, @p2);");
             AssertNotContains(Sqls(f), "\"");
         });
         LynReset.All();
