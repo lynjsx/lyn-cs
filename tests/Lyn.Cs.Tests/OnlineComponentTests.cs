@@ -366,7 +366,7 @@ public static class OnlineComponentTests
         foreach (var (members, what) in new[]
         {
             ("[System.Runtime.InteropServices.DllImport(\"libc\")] private static extern int getpid();\n" + Demo("getpid()"), "native"),
-            ("private static long Peek(string s) => System.Runtime.CompilerServices.Unsafe.As<string, long[]>(ref s)[0];\n" + Demo("Peek(\"x\")"), "unsafe memory access"),
+            ("private static long peek(string s) => System.Runtime.CompilerServices.Unsafe.As<string, long[]>(ref s)[0];\n" + Demo("peek(\"x\")"), "unsafe memory access"),
             ("private static Dictionary<string, int> _all = new() { [System.IO.Path.GetTempPath()] = 1 };\n" + Demo("_all.Count"), "System.IO.Path")
         })
             Throws(what, () => Rendered(members));
