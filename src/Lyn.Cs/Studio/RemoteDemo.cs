@@ -34,6 +34,8 @@ internal static class RemoteDemo
     /// <summary>The pages made last, so that opening a demo again (or twice at once) runs nothing.</summary>
     private static readonly List<(string Key, string Page)> Pages = new();
     private static byte[]? _program;
+    /// <summary>The library the process runs with: a copy of this one. (A test run that measures coverage sets another: the measured one writes files.)</summary>
+    internal static string Framework { get; set; } = typeof(RemoteDemo).Assembly.Location;
 
     /// <summary>The HTML page that shows <paramref name="demo"/>, .lyncs code that uses the component in <paramref name="component"/>.</summary>
     public static string Page(string title, string component, string demo)
@@ -52,7 +54,6 @@ internal static class RemoteDemo
 
     internal static string Run(string title, string component, string demo, TimeSpan limit, int maxBytes)
     {
-        string framework = typeof(RemoteDemo).Assembly.Location;
         _program ??= RoslynCompiler.CompileProgram(Program, $$"""
             using System.Reflection;
             [assembly: AssemblyVersion("1.0.0.0")]
@@ -62,7 +63,7 @@ internal static class RemoteDemo
                     (int)Assembly.Load("Lyn.Cs").GetType("{{typeof(RemoteDemo).FullName}}", true)!.GetMethod("{{nameof(Child)}}", BindingFlags.NonPublic | BindingFlags.Static)!.Invoke(null, new object[] { args[0] })!;
             }
             """);
-        if (_program is null || framework.Length == 0)
+        if (_program is null || Framework.Length == 0)
             throw new InvalidOperationException("The demo can't run: it needs a process of its own, and this app has no .NET SDK or no Lyn.Cs.dll to start one with");
 
         string dir = Directory.CreateTempSubdirectory("lyn-studio-demo-").FullName;
@@ -75,7 +76,7 @@ internal static class RemoteDemo
             File.WriteAllText(Path.Combine(dir, "title.txt"), title);
             string program = Path.Combine(dir, Program + ".dll");
             File.WriteAllBytes(program, _program);
-            File.Copy(framework, Path.Combine(dir, "Lyn.Cs.dll"));
+            File.Copy(Framework, Path.Combine(dir, "Lyn.Cs.dll"));
             File.WriteAllText(Path.Combine(dir, Program + ".runtimeconfig.json"), LynJson.Stringify(new Dictionary<string, object?>
             {
                 ["runtimeOptions"] = new Dictionary<string, object?>
@@ -102,7 +103,7 @@ internal static class RemoteDemo
         }
     }
 
-    private static ProcessStartInfo Command(string dir, string program)
+    internal static ProcessStartInfo Command(string dir, string program)
     {
         string dotnet = DotnetProgram();
         var command = new List<string>();
