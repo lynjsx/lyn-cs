@@ -64,4 +64,5 @@ if (Only("LiveE2E")) Suite("Live DevServer + Node.js Browser Hydration & HTML5 D
 Console.WriteLine($"\n==========================================");
 Console.WriteLine($"Lyn C# Test Summary: {Passed} passed, {Failed} failed ({Assertions} assertions)");
 Console.WriteLine($"==========================================");
+RemoveTempDirs();
 return Failed == 0 ? 0 : 1;

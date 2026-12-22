@@ -1184,7 +1184,7 @@ public sealed class AdminPanel
         if (n is "bool" or "Boolean") return "bool";
         if (n is "int" or "long" or "short" or "byte" or "Int32" or "Int64") return "int";
         if (n is "double" or "float" or "decimal" or "Double" or "Single" or "Decimal") return "float";
-        if (n.StartsWith("List", StringComparison.Ordinal) || n.StartsWith("Dict", StringComparison.Ordinal) || n.EndsWith("[]", StringComparison.Ordinal)) return "array";
+        if (Regex.IsMatch(n, @"\A(?:list|dict|array|map)\b|\A(?:List|Dictionary|IEnumerable)<|\[\]\z", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)) return "array";
         if (n is "object" or "Object") return "mixed";
         return "string";
     }

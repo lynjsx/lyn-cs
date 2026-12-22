@@ -269,7 +269,7 @@ public static class AdminContractTests
         Same(Map(("pong", true)), Fine("invoke", Run(app, "rpc:ping"))["result"], "and it can be called");
         var reg = items["registered:flush"];
         ps = By(reg["params"], "name");
-        AssertEqual("admin_rpc registered string array mixed", $"{reg["kind"]} {reg["discovery"]} {ps["tag"]["valueType"]} {ps["rows"]["valueType"]} {ps["any"]["valueType"]}", "registered in code");
+        AssertEqual("admin_rpc registered string array mixed", $"{reg["kind"]} {reg["discovery"]} {ps["tag"]["valueType"]} {ps["rows"]["valueType"]} {ps["any"]["valueType"]}");
     });
 
     private static LynResponse Run(LynApp app, string id, Dictionary<string, object?>? args = null, params string[] headers) => Api(app, "POST", "invoke", Map(("id", id), ("args", args ?? Map())), headers);
