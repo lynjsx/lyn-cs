@@ -218,7 +218,12 @@ public sealed class CSharpEmitter
         string asyncMod = fn.IsAsync ? "async " : "";
         sb.Append($"    public {asyncMod}{fn.ReturnType} {fn.Name}({string.Join(", ", sigs)})\n    {{\n");
         Mark(sb, fn.BodyLine, true);
-        sb.Append(body).Append("\n    }\n");
+        sb.Append(body).Append('\n');
+        // The closing brace is on the line the body ends on (not the line after it)
+        int closing = fn.BodyLine;
+        foreach (char c in body) if (c == '\n') closing++;
+        Mark(sb, closing, false);
+        sb.Append("    }\n");
     }
 
     private void EmitComponent(StringBuilder sb, Analyzer.CompDef comp, BindingPlan plan)

@@ -32,18 +32,45 @@ public sealed class LspServer
     private readonly ConcurrentDictionary<string, string> _docs = new(StringComparer.Ordinal);
     private bool _shutdown;
 
+    /// <summary>After an edit, the C# check runs once typing pauses this long (didOpen and didSave check at once).</summary>
+    public const int ChangeDebounceMs = 300;
+    /// <summary>A C# check that takes longer is given up: the page then shows Lyn's own findings only.</summary>
+    public const int HostCheckTimeoutMs = 20000;
+
+    // While Run serves a stream, C# checks run off the request path and publish when they finish; without it
+    // (HandleMessage called directly) they run inline, so the result is in what HandleMessage returns.
+    private volatile Stream? _asyncOut;
+    private readonly object _writeLock = new();
+    private readonly ConcurrentDictionary<string, long> _generations = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, CancellationTokenSource> _pending = new(StringComparer.Ordinal);
+    private readonly SemaphoreSlim _checkGate = new(1, 1);
+    private static int _loggedNoRoslyn;
+
+    /// <summary>False: only Lyn's own compiler runs (no C# compiler check).</summary>
+    public bool HostChecks { get; set; } = true;
+
     public void RunStdio() => Run(Console.OpenStandardInput(), Console.OpenStandardOutput());
 
     public void Run(Stream input, Stream output)
     {
-        while (true)
+        _asyncOut = output;
+        try
         {
-            string? msgJson = ReadMessage(input);
-            if (msgJson is null) break;
-            var msg = LynJson.ParseObject(msgJson);
-            var responses = HandleMessage(msg);
-            foreach (var resp in responses) WriteMessage(output, resp);
-            if (_shutdown && Equals(msg.GetValueOrDefault("method"), "exit")) break;
+            while (true)
+            {
+                string? msgJson = ReadMessage(input);
+                if (msgJson is null) break;
+                var msg = LynJson.ParseObject(msgJson);
+                var responses = HandleMessage(msg);
+                foreach (var resp in responses) WriteMessage(output, resp);
+                if (_shutdown && Equals(msg.GetValueOrDefault("method"), "exit")) break;
+            }
+        }
+        finally
+        {
+            _asyncOut = null;
+            foreach (var kv in _pending) kv.Value.Cancel();
+            _pending.Clear();
         }
     }
 
@@ -82,7 +109,7 @@ public sealed class LspServer
                 string uri = td?.GetValueOrDefault("uri")?.ToString() ?? "";
                 string text = td?.GetValueOrDefault("text")?.ToString() ?? "";
                 _docs[uri] = text;
-                outMsgs.Add(PublishDiagnostics(uri, text));
+                AddIfAny(outMsgs, PublishDiagnostics(uri, text, 0));
                 break;
             }
 
@@ -95,7 +122,7 @@ public sealed class LspServer
                 {
                     string text = lastChange.GetValueOrDefault("text")?.ToString() ?? "";
                     _docs[uri] = text;
-                    outMsgs.Add(PublishDiagnostics(uri, text));
+                    AddIfAny(outMsgs, PublishDiagnostics(uri, text, ChangeDebounceMs));
                 }
                 break;
             }
@@ -104,7 +131,8 @@ public sealed class LspServer
             {
                 var td = paramMap.GetValueOrDefault("textDocument") as Dictionary<string, object?>;
                 string uri = td?.GetValueOrDefault("uri")?.ToString() ?? "";
-                if (_docs.TryGetValue(uri, out var text)) outMsgs.Add(PublishDiagnostics(uri, text));
+                if (paramMap.GetValueOrDefault("text") is string saved) _docs[uri] = saved;
+                if (_docs.TryGetValue(uri, out var text)) AddIfAny(outMsgs, PublishDiagnostics(uri, text, 0));
                 break;
             }
 
@@ -113,6 +141,8 @@ public sealed class LspServer
                 var td = paramMap.GetValueOrDefault("textDocument") as Dictionary<string, object?>;
                 string uri = td?.GetValueOrDefault("uri")?.ToString() ?? "";
                 _docs.TryRemove(uri, out _);
+                _generations.AddOrUpdate(uri, 1, (_, g) => g + 1);
+                if (_pending.TryRemove(uri, out var closing)) closing.Cancel();
                 outMsgs.Add(new Dictionary<string, object?>
                 {
                     ["jsonrpc"] = "2.0", ["method"] = "textDocument/publishDiagnostics",
@@ -144,36 +174,136 @@ public sealed class LspServer
         return outMsgs;
     }
 
-    private static Dictionary<string, object?> PublishDiagnostics(string uri, string text)
+    private static void AddIfAny(List<Dictionary<string, object?>> list, Dictionary<string, object?>? msg)
     {
+        if (msg is not null) list.Add(msg);
+    }
+
+    private static Dictionary<string, object?> Diagnostic(int line, int col, int endCol, int severity, string message, string source) => new()
+    {
+        ["range"] = new Dictionary<string, object?>
+        {
+            ["start"] = new Dictionary<string, object?> { ["line"] = line, ["character"] = col },
+            ["end"] = new Dictionary<string, object?> { ["line"] = line, ["character"] = Math.Max(endCol, col + 1) }
+        },
+        ["severity"] = severity,
+        ["source"] = source,
+        ["message"] = message
+    };
+
+    private static Dictionary<string, object?> Publication(string uri, List<Dictionary<string, object?>> diags) => new()
+    {
+        ["jsonrpc"] = "2.0",
+        ["method"] = "textDocument/publishDiagnostics",
+        ["params"] = new Dictionary<string, object?> { ["uri"] = uri, ["diagnostics"] = diags }
+    };
+
+    /// <summary>
+    /// Lyn's own compiler runs at once; when it accepts the page, the C# compiler checks the code it generates
+    /// (undeclared names, syntax and type errors in the page's C#). The page's diagnostics are published once,
+    /// with both. Returns the publication when it is ready now, or null when a background check will send it.
+    /// </summary>
+    private Dictionary<string, object?>? PublishDiagnostics(string uri, string text, int delayMs)
+    {
+        long gen = _generations.AddOrUpdate(uri, 1, (_, g) => g + 1);
+        if (_pending.TryRemove(uri, out var previous)) previous.Cancel();
+
         var diags = new List<Dictionary<string, object?>>();
+        string path = UriToPath(uri);
+        bool isFile = uri.StartsWith("file:", StringComparison.OrdinalIgnoreCase);
+        FileCompiler.CompiledFile? cf = null;
         try
         {
-            string path = UriToPath(uri);
-            FileCompiler.CompileSource(text, path, null, FileCompiler.ProjectServerFunctionsAround(path));
+            cf = FileCompiler.CompileSource(text, path, HostCheck.ClassName, FileCompiler.ProjectServerFunctionsAround(path));
         }
         catch (LynErrors.CompileError ce)
         {
-            int line = Math.Max(0, ce.Line - 1);
-            int col = Math.Max(0, ce.Column - 1);
-            diags.Add(new Dictionary<string, object?>
-            {
-                ["range"] = new Dictionary<string, object?>
-                {
-                    ["start"] = new Dictionary<string, object?> { ["line"] = line, ["character"] = col },
-                    ["end"] = new Dictionary<string, object?> { ["line"] = line, ["character"] = col + 1 }
-                },
-                ["severity"] = 1,
-                ["source"] = "lyn-cs",
-                ["message"] = ce.Message
-            });
+            diags.Add(Diagnostic(Math.Max(0, ce.Line - 1), Math.Max(0, ce.Column - 1), Math.Max(0, ce.Column - 1) + 1, 1, ce.Message, "lyn-cs"));
         }
-        return new Dictionary<string, object?>
+        if (cf is null || !HostChecks || !RoslynAvailable()) return Publication(uri, diags);
+
+        string? root = isFile ? HostCheck.ProjectRoot(path) : null;
+        if (_asyncOut is null) return Publication(uri, HostDiagnostics(cf, text, root, CancellationToken.None));
+
+        var cts = new CancellationTokenSource();
+        _pending[uri] = cts;
+        var compiled = cf;
+        _ = Task.Run(async () =>
         {
-            ["jsonrpc"] = "2.0",
-            ["method"] = "textDocument/publishDiagnostics",
-            ["params"] = new Dictionary<string, object?> { ["uri"] = uri, ["diagnostics"] = diags }
-        };
+            try
+            {
+                if (delayMs > 0) await Task.Delay(delayMs, cts.Token).ConfigureAwait(false);
+                await _checkGate.WaitAsync(cts.Token).ConfigureAwait(false);
+                List<Dictionary<string, object?>> found;
+                try
+                {
+                    if (!IsCurrent(uri, gen)) return;
+                    var work = Task.Run(() => HostDiagnostics(compiled, text, root, cts.Token));
+                    try
+                    {
+                        found = await work.WaitAsync(TimeSpan.FromMilliseconds(HostCheckTimeoutMs), cts.Token).ConfigureAwait(false);
+                    }
+                    catch (TimeoutException)
+                    {
+                        cts.Cancel();
+                        Console.Error.WriteLine($"lyn-cs lsp: the C# check took over {HostCheckTimeoutMs} ms on {uri}; showing Lyn's own diagnostics only");
+                        found = new List<Dictionary<string, object?>>();
+                    }
+                }
+                finally
+                {
+                    _checkGate.Release();
+                }
+                if (!IsCurrent(uri, gen)) return; // the page changed meanwhile: a newer check follows
+                var output = _asyncOut;
+                if (output is not null) WriteMessage(output, Publication(uri, found));
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception ex) { Console.Error.WriteLine("lyn-cs lsp: C# check failed: " + ex.Message); }
+            finally
+            {
+                _pending.TryRemove(new KeyValuePair<string, CancellationTokenSource>(uri, cts));
+            }
+        });
+        return null;
+    }
+
+    private bool IsCurrent(string uri, long gen) => _generations.TryGetValue(uri, out long now) && now == gen;
+
+    private static bool RoslynAvailable()
+    {
+        if (RoslynCompiler.CanCheck) return true;
+        if (Interlocked.Exchange(ref _loggedNoRoslyn, 1) == 0)
+            Console.Error.WriteLine("lyn-cs lsp: the .NET SDK's Roslyn compiler doesn't load here; only Lyn's own errors are reported. Install the .NET SDK to see the C# compiler's.");
+        return false;
+    }
+
+    /// <summary>The C# compiler's findings in a compiled page, as LSP diagnostics (empty when it finds nothing or can't run).</summary>
+    private static List<Dictionary<string, object?>> HostDiagnostics(FileCompiler.CompiledFile cf, string text, string? root, CancellationToken cancel)
+    {
+        var list = new List<Dictionary<string, object?>>();
+        try
+        {
+            foreach (var p in HostCheck.Check(cf, text, root, cancel) ?? new List<HostCheck.Problem>())
+                list.Add(Diagnostic(p.Line - 1, p.Column - 1, p.EndColumn - 1, p.IsError ? 1 : 2, p.Message, "csharp"));
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine("lyn-cs lsp: C# check failed: " + ex.Message);
+        }
+        return list;
+    }
+
+    /// <summary>
+    /// The diagnostics for a page's text, as the language server publishes them (Lyn's compiler, then the C#
+    /// compiler): for tests and tools. <paramref name="path"/> places the page in its project (src/*.cs, other pages).
+    /// </summary>
+    public static List<Dictionary<string, object?>> DiagnosticsFor(string path, string text)
+    {
+        var s = new LspServer();
+        var pub = s.PublishDiagnostics(new Uri(Path.GetFullPath(path)).AbsoluteUri, text, 0)!;
+        return (List<Dictionary<string, object?>>)((Dictionary<string, object?>)pub["params"]!)["diagnostics"]!;
     }
 
     private List<Dictionary<string, object?>> CompletionItems(Dictionary<string, object?> paramMap)
@@ -288,8 +418,17 @@ public sealed class LspServer
     private static Dictionary<string, object?> Result(object? id, object? result) =>
         new() { ["jsonrpc"] = "2.0", ["id"] = id, ["result"] = result };
 
-    private static string UriToPath(string uri) =>
-        uri.StartsWith("file://", StringComparison.OrdinalIgnoreCase) ? Uri.UnescapeDataString(new Uri(uri).LocalPath) : uri;
+    private static string UriToPath(string uri)
+    {
+        try
+        {
+            return uri.StartsWith("file:", StringComparison.OrdinalIgnoreCase) ? Uri.UnescapeDataString(new Uri(uri).LocalPath) : uri;
+        }
+        catch (UriFormatException)
+        {
+            return uri;
+        }
+    }
 
     private static string? ReadMessage(Stream input)
     {
@@ -322,12 +461,15 @@ public sealed class LspServer
         return Encoding.UTF8.GetString(payload);
     }
 
-    private static void WriteMessage(Stream output, Dictionary<string, object?> msg)
+    private void WriteMessage(Stream output, Dictionary<string, object?> msg)
     {
         byte[] body = Encoding.UTF8.GetBytes(LynJson.Stringify(msg));
         byte[] hdr = Encoding.ASCII.GetBytes($"Content-Length: {body.Length}\r\n\r\n");
-        output.Write(hdr, 0, hdr.Length);
-        output.Write(body, 0, body.Length);
-        output.Flush();
+        lock (_writeLock)
+        {
+            output.Write(hdr, 0, hdr.Length);
+            output.Write(body, 0, body.Length);
+            output.Flush();
+        }
     }
 }

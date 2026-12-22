@@ -366,6 +366,127 @@ public static class RoslynCompiler
         return new CompiledAssembly(loaded, ctx, peBytes);
     }
 
+    /// <summary>A problem Roslyn found, in generated-code coordinates (0-based offsets, 1-based line and column).</summary>
+    public sealed record CheckDiagnostic(string Id, string Message, bool IsError, int Line, int Column, int Start, int End);
+
+    /// <summary>Whether <see cref="Check"/> can run here: the SDK's Roslyn assemblies load in-process.</summary>
+    public static bool CanCheck
+    {
+        get
+        {
+            EnsureRoslyn();
+            return _codeAnalysisAsm is not null && _csharpAsm is not null;
+        }
+    }
+
+    private static object? _checkBase;
+
+    /// <summary>
+    /// Type-checks the sources together, as a build would compile them, without emitting anything, and returns the
+    /// errors and warnings in <paramref name="onlyFile"/> (one of the sources' names). Null when Roslyn can't load
+    /// in-process. Nullable annotations are on, as in a csc build (-nullable:enable).
+    /// </summary>
+    public static List<CheckDiagnostic>? Check(IReadOnlyList<(string FileName, string SourceCode)> sources, string onlyFile, CancellationToken cancel = default)
+    {
+        if (!CanCheck) return null;
+        var ca = _codeAnalysisAsm!;
+        var cs = _csharpAsm!;
+        Type syntaxTreeType = cs.GetType("Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree", true)!;
+        Type parseOptsType = cs.GetType("Microsoft.CodeAnalysis.CSharp.CSharpParseOptions", true)!;
+        Type compilationType = cs.GetType("Microsoft.CodeAnalysis.CSharp.CSharpCompilation", true)!;
+        Type compOptsType = cs.GetType("Microsoft.CodeAnalysis.CSharp.CSharpCompilationOptions", true)!;
+        Type baseSyntaxTreeType = ca.GetType("Microsoft.CodeAnalysis.SyntaxTree", true)!;
+        Type metadataRefType = ca.GetType("Microsoft.CodeAnalysis.MetadataReference", true)!;
+        Type outputKindType = ca.GetType("Microsoft.CodeAnalysis.OutputKind", true)!;
+        Type nullableType = ca.GetType("Microsoft.CodeAnalysis.NullableContextOptions", true)!;
+
+        object? defaultParseOpts = parseOptsType.GetProperty("Default", BindingFlags.Public | BindingFlags.Static)?.GetValue(null);
+        MethodInfo parseTextMethod = syntaxTreeType.GetMethods(BindingFlags.Public | BindingFlags.Static)
+            .First(m => m.Name == "ParseText"
+                && m.GetParameters().Length >= 3
+                && m.GetParameters()[0].ParameterType == typeof(string)
+                && m.GetParameters()[1].ParameterType == parseOptsType
+                && m.GetParameters()[2].ParameterType == typeof(string));
+        var trees = Array.CreateInstance(baseSyntaxTreeType, sources.Count);
+        for (int i = 0; i < sources.Count; i++)
+        {
+            var pInfos = parseTextMethod.GetParameters();
+            var args = new object?[pInfos.Length];
+            args[0] = sources[i].SourceCode;
+            args[1] = defaultParseOpts;
+            args[2] = sources[i].FileName;
+            for (int pi = 3; pi < pInfos.Length; pi++)
+            {
+                if (pInfos[pi].ParameterType == typeof(Encoding)) args[pi] = Encoding.UTF8;
+                else if (pInfos[pi].ParameterType == typeof(CancellationToken)) args[pi] = cancel;
+                else args[pi] = pInfos[pi].HasDefaultValue ? pInfos[pi].DefaultValue : null;
+            }
+            trees.SetValue(parseTextMethod.Invoke(null, args)!, i);
+        }
+
+        // A compilation with the references and no code, made once: each check adds its trees to it, which keeps
+        // the symbols Roslyn made for the referenced assemblies (a new compilation would bind them all again)
+        if (_checkBase is null)
+        {
+            MethodInfo createFromFile = metadataRefType.GetMethods(BindingFlags.Public | BindingFlags.Static)
+                .First(m => m.Name == "CreateFromFile" && m.GetParameters().Length >= 1 && m.GetParameters()[0].ParameterType == typeof(string));
+            var refs = Array.CreateInstance(metadataRefType, _referencePaths!.Length);
+            for (int i = 0; i < _referencePaths.Length; i++)
+            {
+                var pInfos = createFromFile.GetParameters();
+                var args = new object?[pInfos.Length];
+                args[0] = _referencePaths[i];
+                for (int pi = 1; pi < pInfos.Length; pi++) args[pi] = pInfos[pi].HasDefaultValue ? pInfos[pi].DefaultValue : null;
+                refs.SetValue(createFromFile.Invoke(null, args)!, i);
+            }
+
+            ConstructorInfo optsCtor = compOptsType.GetConstructors(BindingFlags.Public | BindingFlags.Instance)
+                .OrderBy(c => c.GetParameters().Length)
+                .First(c => c.GetParameters().Length >= 1 && c.GetParameters()[0].ParameterType == outputKindType);
+            var optParams = optsCtor.GetParameters();
+            var optArgs = new object?[optParams.Length];
+            optArgs[0] = Enum.Parse(outputKindType, "DynamicallyLinkedLibrary");
+            for (int pi = 1; pi < optParams.Length; pi++) optArgs[pi] = optParams[pi].HasDefaultValue ? optParams[pi].DefaultValue : null;
+            object compOpts = optsCtor.Invoke(optArgs);
+            MethodInfo? withNullable = compOptsType.GetMethod("WithNullableContextOptions", new[] { nullableType });
+            if (withNullable is not null) compOpts = withNullable.Invoke(compOpts, new[] { Enum.Parse(nullableType, "Enable") })!;
+
+            MethodInfo createComp = compilationType.GetMethods(BindingFlags.Public | BindingFlags.Static)
+                .First(m => m.Name == "Create" && m.GetParameters().Length == 4);
+            _checkBase = createComp.Invoke(null, new object?[] { "LynLspCheck", Array.CreateInstance(baseSyntaxTreeType, 0), refs, compOpts })!;
+        }
+        MethodInfo addTrees = _checkBase.GetType().GetMethods(BindingFlags.Public | BindingFlags.Instance)
+            .First(m => m.Name == "AddSyntaxTrees" && m.GetParameters().Length == 1 && m.GetParameters()[0].ParameterType.IsArray);
+        object compilation = addTrees.Invoke(_checkBase, new object?[] { trees })!;
+        MethodInfo getDiags = compilation.GetType().GetMethods(BindingFlags.Public | BindingFlags.Instance)
+            .First(m => m.Name == "GetDiagnostics" && m.GetParameters().Length == 1 && m.GetParameters()[0].ParameterType == typeof(CancellationToken));
+        var diagnostics = (System.Collections.IEnumerable)getDiags.Invoke(compilation, new object?[] { cancel })!;
+
+        var found = new List<CheckDiagnostic>();
+        foreach (object diag in diagnostics)
+        {
+            Type dt = diag.GetType();
+            string sev = dt.GetProperty("Severity")!.GetValue(diag)!.ToString()!;
+            if (sev != "Error" && sev != "Warning") continue;
+            if (dt.GetProperty("IsSuppressed")?.GetValue(diag) is true) continue;
+            object loc = dt.GetProperty("Location")!.GetValue(diag)!;
+            object? tree = loc.GetType().GetProperty("SourceTree")!.GetValue(loc);
+            string? path = tree?.GetType().GetProperty("FilePath")?.GetValue(tree)?.ToString();
+            if (!string.Equals(path, onlyFile, StringComparison.Ordinal)) continue;
+            object span = loc.GetType().GetProperty("SourceSpan")!.GetValue(loc)!;
+            int start = (int)span.GetType().GetProperty("Start")!.GetValue(span)!;
+            int end = (int)span.GetType().GetProperty("End")!.GetValue(span)!;
+            object lineSpan = loc.GetType().GetMethod("GetLineSpan")!.Invoke(loc, null)!;
+            object startPos = lineSpan.GetType().GetProperty("StartLinePosition")!.GetValue(lineSpan)!;
+            int line = (int)startPos.GetType().GetProperty("Line")!.GetValue(startPos)! + 1;
+            int col = (int)startPos.GetType().GetProperty("Character")!.GetValue(startPos)! + 1;
+            string id = dt.GetProperty("Id")!.GetValue(diag)?.ToString() ?? "CS0000";
+            string msg = dt.GetMethod("GetMessage", new[] { typeof(IFormatProvider) })?.Invoke(diag, new object?[] { null })?.ToString() ?? diag.ToString() ?? "";
+            found.Add(new CheckDiagnostic(id, msg, sev == "Error", line, col, start, end));
+        }
+        return found;
+    }
+
     private static readonly Regex CscErrRe = new(@"^(.+?)\((\d+),(\d+)\):\s*error\s+(CS\d+):\s*(.+)$", RegexOptions.Compiled);
 
     internal static CompiledAssembly CompileViaCscProcess(
