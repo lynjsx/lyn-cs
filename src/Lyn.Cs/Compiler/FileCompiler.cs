@@ -23,6 +23,15 @@ public static class FileCompiler
         public HashSet<string> BrowserCalls { get; init; } = new(StringComparer.Ordinal);
         public int[] LineMap { get; internal set; } = Array.Empty<int>();
 
+        /// <summary>
+        /// Per generated line: true when it is code Lyn wrote for a .lyncs line rather than a copy of it (a JSX node's
+        /// code, say). It maps to the line its code starts on, so what is on it may come from that line or later ones.
+        /// </summary>
+        public bool[] RewrittenFlags { get; internal set; } = Array.Empty<bool>();
+
+        public bool IsRewritten(int generatedLine) =>
+            generatedLine > 0 && generatedLine < RewrittenFlags.Length && RewrittenFlags[generatedLine];
+
         public CompiledFile(
             string file, string className, string fullClassName, string hash, string csCode,
             Dictionary<string, string> jsComponents, Dictionary<string, JsEmitter.CompMeta> meta, Analyzer.Analysis analysis)
@@ -60,6 +69,7 @@ public static class FileCompiler
         var cf = new CompiledFile(
             file, cls, "Lyn.Compiled." + cls, hash, csCode, js.Components, js.Meta, analysis) { BrowserCalls = js.ServerCalls };
         cf.LineMap = BuildLineMap(marks, csCode);
+        cf.RewrittenFlags = BuildRewrittenFlags(marks, cf.LineMap.Length);
         return cf;
     }
 
@@ -104,6 +114,20 @@ public static class FileCompiler
             }
         }
         return map;
+    }
+
+    /// <summary>For each generated line: is it code Lyn wrote for a .lyncs line (a mark that isn't line for line)?</summary>
+    public static bool[] BuildRewrittenFlags(List<CSharpEmitter.LineMark> marks, int size)
+    {
+        var flags = new bool[size];
+        for (int k = 0; k < marks.Count; k++)
+        {
+            var m = marks[k];
+            int end = k + 1 < marks.Count ? marks[k + 1].GenLine : size;
+            if (m.SrcLine == 0 || m.Linear) continue;
+            for (int g = m.GenLine; g < end && g < size; g++) flags[g] = true;
+        }
+        return flags;
     }
 
     /// <summary>
