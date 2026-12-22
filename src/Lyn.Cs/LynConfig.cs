@@ -228,6 +228,13 @@ public sealed class LynConfig
         return parts.Count == 0 ? null : string.Join("; ", parts) + " (the old names still work)";
     }
 
+    /// <summary>Where new C# files go: app/, or src/ in a project from before it (and where app/ is a .NET project of its own).</summary>
+    internal string NewCodeDir()
+    {
+        string app = Path.Combine(Root, "app"), src = Path.Combine(Root, "src");
+        return Directory.Exists(app) ? (HasProjectFile(app) ? src : app) : UsesOldSrc() ? src : app;
+    }
+
     /// <summary>src/ with .cs files of the app in it; a src/ of .NET projects keeps its name.</summary>
     private bool UsesOldSrc()
     {

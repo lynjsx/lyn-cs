@@ -9,6 +9,7 @@ using Lyn.Queue;
 using Lyn.Schedule;
 using Lyn.Service;
 using Lyn.Ui;
+using Re = System.Text.RegularExpressions.Regex;
 
 namespace Lyn.Cli;
 
@@ -82,143 +83,22 @@ public static class LynCli
 
     private static int CmdNew(string[] args, TextWriter stdout, TextWriter stderr)
     {
+        const string usage = "Usage: lyncs new <dir> [--minimal|--api|--saas]";
         string? target = null;
         string preset = "default";
         foreach (string a in args)
         {
-            if (a is "--minimal" or "--api" or "--saas") preset = a[2..];
-            else if (!a.StartsWith('-')) target = a;
+            if (a.StartsWith("--", StringComparison.Ordinal) && AppScaffold.Presets.Contains(a[2..])) preset = a[2..];
+            else if (a.StartsWith('-')) { stderr.WriteLine($"Unknown option {a}. {usage}"); return 1; }
+            else target ??= a;
         }
-        if (string.IsNullOrWhiteSpace(target))
-        {
-            stderr.WriteLine("Usage: lyncs new <app-name> [--minimal|--api|--saas]");
-            return 1;
-        }
+        if (string.IsNullOrWhiteSpace(target)) { stderr.WriteLine(usage); return 1; }
 
-        string dir = Path.GetFullPath(target);
-        string appName = Path.GetFileName(dir);
-        Directory.CreateDirectory(Path.Combine(dir, "ui", "pages"));
-        Directory.CreateDirectory(Path.Combine(dir, "ui", "api"));
-        Directory.CreateDirectory(Path.Combine(dir, "public"));
-
-        File.WriteAllText(Path.Combine(dir, "lyn.json"), $$"""
-{
-  "title": {{LynJson.Quote(appName)}},
-  "ui": "ui",
-  "public": "public",
-  "cache": ".lyn-cache",
-  "navigation": "spa",
-  "dev": true,
-  "studio": true
-}
-""", Encoding.UTF8);
-
-        // Keep secrets and local data out of the app's repository (LynConfig.Load reads .env from the app root)
-        string gitignore = Path.Combine(dir, ".gitignore");
-        if (!File.Exists(gitignore))
-            File.WriteAllText(gitignore, """
-.env
-.env.*
-!.env.example
-*.pem
-*.key
-*.p12
-*.sqlite
-*.sqlite-*
-*.db
-*.db-*
-.lyn-cache/
-/storage/
-bin/
-obj/
-node_modules/
-
-""", new UTF8Encoding(false));
-
-        File.WriteAllText(Path.Combine(dir, "public", "style.css"), """
-body { font-family: system-ui, sans-serif; max-width: 760px; margin: 48px auto; padding: 0 20px; color: #0f172a; background: #f8fafc; }
-button { padding: 8px 16px; border-radius: 8px; border: 1px solid #cbd5e1; background: #512bd4; color: #fff; font-weight: 600; cursor: pointer; }
-.card { background: #fff; border: 1px solid #e2e8f0; border-radius: 12px; padding: 24px; }
-""", Encoding.UTF8);
-
-        if (preset != "api")
-        {
-            File.WriteAllText(Path.Combine(dir, "ui", "pages", "layout.lyncs"), """
-public LynNode Layout(Dict props) {
-    var children = get(props, "children");
-    return (
-        <html lang="en">
-        <head>
-            <meta charset="utf-8" />
-            <meta name="viewport" content="width=device-width, initial-scale=1" />
-            <link rel="stylesheet" href="/style.css" />
-        </head>
-        <body>
-            <main>{children}</main>
-        </body>
-        </html>
-    );
-}
-""", Encoding.UTF8);
-
-            File.WriteAllText(Path.Combine(dir, "ui", "pages", "index.lyncs"), $$$"""
-public Dict greet(string name) {
-    return dict("message", $"Hello from C#, {name}!");
-}
-
-public LynNode Home() {
-    int count = state(0);
-    string note = state("Ready");
-    Page.title($"{{{appName}}} ({count})");
-
-    return (
-        <section class="card">
-            <h1>Welcome to {{{appName}}}</h1>
-            <p>Count: <strong>{count}</strong> &middot; {note}</p>
-            <button onClick={() => { count = count + 1; }}>Increment</button>
-            <button onClick={() => {
-                var res = greet("Lyn C#");
-                note = str(get(res, "message"));
-            }}>Call Server</button>
-        </section>
-    );
-}
-""", Encoding.UTF8);
-        }
-
-        if (preset is "api" or "saas")
-        {
-            File.WriteAllText(Path.Combine(dir, "ui", "api", "health.lyncs"), """
-[Route("/api/ping")]
-public Dict ping() {
-    return dict("ok", true, "runtime", "lyn-cs");
-}
-""", Encoding.UTF8);
-        }
-
-        if (preset == "saas")
-        {
-            // A database, and a Projects page with its migration (what make:crud writes)
-            Directory.CreateDirectory(Path.Combine(dir, "src"));
-            File.WriteAllText(Path.Combine(dir, "src", "LynStartup.cs"), """
-using System.IO;
-using Lyn.Db;
-using Lyn.Http;
-
-public static class LynStartup
-{
-    public static void Configure(LynApp app) =>
-        LynDb.Connect(Path.Combine(app.Config.Root, "data", "app.sqlite"));
-}
-
-""", Encoding.UTF8);
-            int made = CmdMakeCrud(new[] { "projects", dir, "--fields=name:string,plan:string" }, TextWriter.Null, stderr);
-            if (made != 0) return made;
-        }
-
+        string dir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(target));
+        AppScaffold.Create(dir, preset);
         stdout.WriteLine($"Created Lyn C# ({preset}) app in {dir}");
-        if (preset == "saas") stdout.WriteLine($"Then: lyncs migrate {target}   (creates the projects table for /projects)");
-        stdout.WriteLine($"Run: lyncs serve {target}");
+        if (preset is "saas" or "api") stdout.WriteLine($"Then: lyncs migrate {target}   (creates the {(preset == "saas" ? "projects" : "items")} table)");
+        stdout.WriteLine($"Run: lyncs serve {target}   (then open http://127.0.0.1:{LynConfig.DefaultPort}/)");
         return 0;
     }
 
@@ -226,7 +106,7 @@ public static class LynStartup
     {
         string dir = ".";
         string host = "127.0.0.1";
-        int port = 8085;
+        int? portFlag = null;
         bool forceProd = false;
         bool serviceOnly = false;
         bool enableAdmin = false;
@@ -240,8 +120,8 @@ public static class LynStartup
             string a = args[i];
             if (a == "--dir" && i + 1 < args.Length) dir = args[++i];
             else if (a.StartsWith("--dir=", StringComparison.Ordinal)) dir = a[6..];
-            else if (a == "--port" && i + 1 < args.Length) port = int.Parse(args[++i]);
-            else if (a.StartsWith("--port=", StringComparison.Ordinal)) port = int.Parse(a[7..]);
+            else if (a == "--port" && i + 1 < args.Length) portFlag = PortNumber(args[++i], "--port");
+            else if (a.StartsWith("--port=", StringComparison.Ordinal)) portFlag = PortNumber(a[7..], "--port");
             else if (a == "--host" && i + 1 < args.Length) host = args[++i];
             else if (a.StartsWith("--host=", StringComparison.Ordinal)) host = a[7..];
             else if (a == "--prod") forceProd = true;
@@ -251,18 +131,19 @@ public static class LynStartup
             else if (a == "--split") splitSpec = i + 1 < args.Length && !args[i + 1].StartsWith('-') && LooksLikeSplitSpec(args[i + 1]) ? args[++i] : "*";
             else if (a.StartsWith("--split=", StringComparison.Ordinal)) splitSpec = a[8..];
             else if (a.StartsWith("--replicas=", StringComparison.Ordinal)) replicas = Math.Clamp(int.Parse(a[11..], CultureInfo.InvariantCulture), 1, 8);
-            else if (a.StartsWith("--split-port=", StringComparison.Ordinal)) splitPort = int.Parse(a[13..], CultureInfo.InvariantCulture);
+            else if (a.StartsWith("--split-port=", StringComparison.Ordinal)) splitPort = PortNumber(a[13..], "--split-port");
             else if (!a.StartsWith('-')) dir = a;
         }
 
         if (forceProd) LynConfig.MarkProduction();
         var cfg = LynConfig.Load(dir);
+        int port = portFlag ?? cfg.Port;
         if (forceProd)
         {
             cfg.Dev = false;
             cfg.Studio = false;
-            if (string.IsNullOrEmpty(LynEnv.Get("LYN_APP_SECRET")))
-                stderr.WriteLine("WARNING: LYN_APP_SECRET is not set: signing or reading sessions will fail in production.");
+            if (!Lyn.Auth.LynAuth.HasSecret())
+                stderr.WriteLine("WARNING: neither APP_KEY nor LYN_APP_SECRET is set: signing or reading sessions will fail in production.");
         }
         if (serviceOnly) cfg.ServiceOnly = true;
         if (cfg.ServiceOnly && LynService.ServiceSecret() is null)
@@ -309,11 +190,15 @@ public static class LynStartup
             stderr.WriteLine("Startup failed: " + ex.Message);
             return 1;
         }
-        bool hasAdmin = app.Project.AdminOnlyFunctions.Count > 0 || app.Project.Endpoints.Any(e => e.Admin is not null);
-        if (enableAdmin || (cfg.Dev && hasAdmin))
-            app.Admin(new Lyn.Admin.AdminPanel.Config { Title = cfg.Title + " — Admin" });
+        // In development every app has a console; one that the startup class configured keeps its guard and title
+        if (enableAdmin && app.AdminPanel is null) app.Admin();
         using var server = new DevServer(app, host, port);
-        server.Start();
+        try { server.Start(); }
+        catch (System.Net.Sockets.SocketException e)
+        {
+            stderr.WriteLine($"Can't listen on {host}:{port} ({e.Message}): another program may have it. Use --port={(port < 65535 ? port + 1 : LynConfig.DefaultPort)}, or \"port\" in lyn.json.");
+            return 1;
+        }
         stdout.WriteLine($"Lyn C# {LynConfig.Version} serving {cfg.Root} (.NET {Environment.Version})");
         stdout.WriteLine($"  App:           {server.BaseUrl}/");
         if (cfg.StudioEnabled())
@@ -355,6 +240,10 @@ public static class LynStartup
         server.Stop();
         return 0;
     }
+
+    private static int PortNumber(string text, string flag) =>
+        int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out int port) && port <= 65535 ? port
+            : throw new ArgumentException($"{flag}: '{text}' is not a port (a number up to 65535)");
 
     private static bool LooksLikeSplitSpec(string a) => a.Contains('=') || !Directory.Exists(a);
 
@@ -487,7 +376,10 @@ public static class LynStartup
         else
         {
             if (res.Ok)
+            {
+                proj.Load();
                 stdout.WriteLine($"OK: {res.Files} .lyncs files compiled cleanly ({proj.Components.Count} components, {proj.PageRoutes.Count} pages, {proj.Endpoints.Count} endpoints)");
+            }
             else
                 foreach (var d in res.Diagnostics)
                     stderr.WriteLine($"{d["file"]}:{d["line"]}:{d["col"]}: {d["message"]}");
@@ -565,6 +457,7 @@ public static class LynStartup
     {
         string dir = args.FirstOrDefault(a => !a.StartsWith('-')) ?? ".";
         var cfg = LynConfig.Load(dir);
+        if (cfg.WrongTypesNotice() is not null) return 1; // Load said what is wrong
         Directory.CreateDirectory(cfg.CacheDir);
         using var proj = LynProject.FromDir(dir);
         foreach (var kv in proj.CompiledFiles)
@@ -579,299 +472,213 @@ public static class LynStartup
     {
         string dir = args.FirstOrDefault(a => !a.StartsWith('-')) ?? ".";
         var cfg = LynConfig.Load(dir);
+        if ((cfg.Root + Path.DirectorySeparatorChar).StartsWith(cfg.CacheDir.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar, StringComparison.Ordinal))
+        {
+            stderr.WriteLine($"lyn.json's \"cache\" is {cfg.CacheDir}, which holds the app itself: nothing was deleted");
+            return 1;
+        }
         if (Directory.Exists(cfg.CacheDir)) Directory.Delete(cfg.CacheDir, true);
         stdout.WriteLine("Cleared cache: " + cfg.CacheDir);
         return 0;
     }
 
+    /// <summary>The arguments that aren't flags; each command says in its usage line what they are.</summary>
+    private static List<string> Positional(string[] args) => args.Where(a => !a.StartsWith("--", StringComparison.Ordinal)).ToList();
+
+    private static LynConfig AppConfig(List<string> pos) => LynConfig.Load(pos.Count > 1 ? pos[1] : ".");
+
     private static int CmdMake(string cmd, string[] args, TextWriter stdout, TextWriter stderr)
     {
-        if (args.Length == 0) { stderr.WriteLine($"Usage: lyncs {cmd} <Name> [dir]"); return 1; }
-        string name = args[0];
-        string dir = args.Length > 1 ? args[1] : ".";
-        var cfg = LynConfig.Load(dir);
         bool isPage = cmd == "make:page";
-        string folder = Path.Combine(cfg.UiDir, isPage ? "pages" : "components");
-        Directory.CreateDirectory(folder);
-        string compName = char.ToUpperInvariant(name[0]) + name[1..];
-        string dest = Path.Combine(folder, (isPage ? name.ToLowerInvariant() : compName) + ".lyncs");
-        File.WriteAllText(dest, $$"""
-public LynNode {{compName}}() {
-    string message = state("Hello from {{compName}}");
-    return (
-        <section>
-            <h2>{message}</h2>
-        </section>
-    );
-}
-""", Encoding.UTF8);
-        stdout.WriteLine("Created " + dest);
+        var pos = Positional(args);
+        if (pos.Count == 0) { stderr.WriteLine(isPage ? "Usage: lyncs make:page <path> [dir] [--force]   (about, users/[id], blog/[...slug])" : $"Usage: lyncs {cmd} <Name> [dir] [--force]"); return 1; }
+        var cfg = AppConfig(pos);
+        bool force = args.Contains("--force");
+        stdout.WriteLine("Created " + (isPage ? MakePage(cfg, pos[0], force) : MakeComponent(cfg, pos[0], force)));
         return 0;
+    }
+
+    private static string MakeComponent(LynConfig cfg, string asked, bool force)
+    {
+        if (!Re.IsMatch(asked, @"\A[A-Za-z][A-Za-z0-9_]*\z")) throw new ArgumentException($"make:component takes a name such as UserCard, not '{asked}'");
+        string name = char.ToUpperInvariant(asked[0]) + asked[1..];
+        return WriteNew(Path.Combine(cfg.ComponentsDir(), name + ".lyncs"), $$"""
+            public LynNode {{name}}(string title = "{{name}}", LynNode? children = null) {
+                return (
+                    <section>
+                        <h2>{title}</h2>
+                        {children}
+                    </section>
+                );
+            }
+
+            """, force);
+    }
+
+    private static string MakePage(LynConfig cfg, string asked, bool force)
+    {
+        string pages = cfg.PagesDir() ?? throw new ArgumentException("lyn.json says \"pages\": false: write a component with [Route(\"/path\")] instead");
+        string route = asked.Trim('/');
+        if (route.EndsWith(".lyncs", StringComparison.OrdinalIgnoreCase)) route = route[..^6];
+        const string word = @"[A-Za-z0-9_-]+", param = @"\[(?:\.\.\.)?[A-Za-z_][A-Za-z0-9_]*\]";
+        if (!Re.IsMatch(route, $@"\A(?:{word}|{param})(?:/(?:{word}|{param}))*\z")) throw new ArgumentException($"make:page takes a path such as about, users/[id] or blog/[...slug], not '{asked}'");
+        var parameters = Re.Matches(route, @"\[(?:\.\.\.)?([A-Za-z_][A-Za-z0-9_]*)\]").Select(m => m.Groups[1].Value).ToList();
+        string name = CrudScaffold.Pascal(Re.Replace(route, "[^A-Za-z0-9]+", "_"));
+        if (char.IsAsciiDigit(name[0])) name = "P" + name;
+        // Files are the URL's words: lower case, except in the brackets, where the parameter's name is
+        string file = Re.Replace(route, @"(\[[^\]]*\])|[A-Z]+", m => m.Groups[1].Success ? m.Value : m.Value.ToLowerInvariant());
+        return WriteNew(Path.Combine(pages, file.Replace('/', Path.DirectorySeparatorChar) + ".lyncs"), $$"""
+            public LynNode {{name}}Page({{string.Join(", ", parameters.Select(p => "string " + p))}}) {
+                Page.title("{{name}}");
+                return (
+                    <section>
+                        <h1>{{name}}</h1>{{string.Concat(parameters.Select(p => $"\n            <p>{p}: {{{p}}}</p>"))}}
+                    </section>
+                );
+            }
+
+            """, force);
     }
 
     // --- Generators: migrations, models, jobs, CRUD pages ---
 
-    private static readonly System.Text.RegularExpressions.Regex FieldNameRe = new(@"\A[a-z_][a-z0-9_]{0,62}\z");
-
-    private static string Snake(string name) =>
-        System.Text.RegularExpressions.Regex.Replace(
-            System.Text.RegularExpressions.Regex.Replace(name.Trim(), @"(?<=[a-z0-9])([A-Z])", "_$1").ToLowerInvariant(), @"[^a-z0-9]+", "_").Trim('_');
-
-    private static string Pascal(string snake) =>
-        string.Concat(snake.Split('_', StringSplitOptions.RemoveEmptyEntries).Select(w => char.ToUpperInvariant(w[0]) + w[1..]));
-
-    private static string Singular(string plural) =>
-        plural.EndsWith("ies", StringComparison.Ordinal) ? plural[..^3] + "y"
-        : plural.EndsWith("ses", StringComparison.Ordinal) || plural.EndsWith("xes", StringComparison.Ordinal) ? plural[..^2]
-        : plural.EndsWith('s') && !plural.EndsWith("ss", StringComparison.Ordinal) ? plural[..^1] : plural;
-
-    private static string Plural(string singular) =>
-        singular.EndsWith('y') && singular.Length > 1 && !"aeiou".Contains(singular[^2]) ? singular[..^1] + "ies"
-        : singular.EndsWith('s') || singular.EndsWith('x') ? singular + "es" : singular + "s";
-
-    /// <summary>--fields=title:string,done:bool,qty:int (string, text, int, bigint, float, bool); default title:string.</summary>
-    private static List<(string Name, string Type)> ParseFields(Dictionary<string, string> flags)
+    /// <summary>--fields=title:string,done:bool,note:text:nullable. A name or type that can't be used is an error here, before anything is written.</summary>
+    private static List<CrudScaffold.Field> ParseFields(Dictionary<string, string> flags)
     {
-        var fields = new List<(string, string)>();
-        string spec = flags.GetValueOrDefault("fields") ?? "title:string";
+        if (!flags.TryGetValue("fields", out string? spec) || string.IsNullOrWhiteSpace(spec)) return new();
         foreach (string part in spec.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
         {
-            var bits = part.Split(':', 2);
-            string name = Snake(bits[0]);
-            string type = bits.Length > 1 ? bits[1].Trim().ToLowerInvariant() : "string";
-            if (!FieldNameRe.IsMatch(name) || name is "id" or "created_at" or "updated_at")
+            var bits = part.Split(':');
+            if (!Re.IsMatch(bits[0], @"\A[A-Za-z_][A-Za-z0-9_]{0,62}\z") || CrudScaffold.ParseFields(bits[0]).Count == 0)
                 throw new ArgumentException($"Invalid field name '{bits[0]}'");
-            if (type is not ("string" or "text" or "int" or "bigint" or "float" or "bool"))
-                throw new ArgumentException($"Unknown field type '{type}' (string, text, int, bigint, float, bool)");
-            fields.Add((name, type));
+            if (bits.Length > 1 && !Re.IsMatch(bits[1].Trim(), @"\A(?:string|text|int|integer|bigint|float|number|bool|boolean|email)\z", System.Text.RegularExpressions.RegexOptions.IgnoreCase))
+                throw new ArgumentException($"Unknown field type '{bits[1]}' (string, text, int, bigint, float, bool, email)");
         }
-        return fields;
+        return CrudScaffold.ParseFields(spec);
     }
-
-    private static string SchemaCall((string Name, string Type) f) => f.Type switch
-    {
-        "text" => $".Text(\"{f.Name}\")",
-        "int" => $".Integer(\"{f.Name}\", defaultVal: 0)",
-        "bigint" => $".BigInt(\"{f.Name}\")",
-        "float" => $".Float(\"{f.Name}\", defaultVal: 0)",
-        "bool" => $".Boolean(\"{f.Name}\")",
-        _ => $".String(\"{f.Name}\")",
-    };
 
     private static string WriteNew(string path, string content, bool force)
     {
         if (File.Exists(path) && !force) throw new IOException($"{path} exists (pass --force to overwrite)");
-        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        File.WriteAllText(path, content, Encoding.UTF8);
+        UiKit.Write(path, content.ReplaceLineEndings("\n"), force, null);
         return path;
     }
 
-    private static string MigrationFile(string root, string name, string up, string down, DateTime? at = null)
-    {
-        string stamp = (at ?? DateTime.UtcNow).ToString("yyyyMMddHHmmss", CultureInfo.InvariantCulture);
-        string cls = $"M{stamp}_{name}";
-        return WriteNew(Path.Combine(root, "src", "Migrations", cls + ".cs"), $$"""
-using Lyn.Db;
-
-/// <summary>Run with `lyncs migrate`, undone with `lyncs migrate:rollback`.</summary>
-public sealed class {{cls}} : LynDb.IMigration
-{
-    public void Up(LynDb.Conn db) {{up}}
-
-    public void Down(LynDb.Conn db) {{down}}
-}
-
-""", false);
-    }
+    private static string SnakeName(string name) =>
+        Re.Replace(CrudScaffold.Snake(name.Trim()), "[^a-z0-9]+", "_").Trim('_') is { Length: > 0 } s && char.IsAsciiLetter(s[0]) ? s
+            : throw new ArgumentException($"The name must start with a letter: '{name}'");
 
     private static int CmdMakeMigration(string[] args, TextWriter stdout, TextWriter stderr)
     {
-        var pos = args.Where(a => !a.StartsWith("--", StringComparison.Ordinal)).ToList();
-        if (pos.Count == 0) { stderr.WriteLine("Usage: lyncs make:migration <name> [dir]   (create_notes_table writes a Schema.Create)"); return 1; }
-        string name = Snake(pos[0]);
-        string root = LynConfig.Load(pos.Count > 1 ? pos[1] : ".").Root;
-        var create = System.Text.RegularExpressions.Regex.Match(name, @"\Acreate_([a-z0-9_]+?)(?:_table)?\z");
-        string up = create.Success
-            ? $"=>\n        LynDb.Schema.Create(db, \"{create.Groups[1].Value}\", t => t.Id().Timestamps());"
-            : "{\n        // db.Execute(\"ALTER TABLE ...\");\n    }";
-        string down = create.Success
-            ? $"=>\n        LynDb.Schema.DropIfExists(db, \"{create.Groups[1].Value}\");"
-            : "{\n    }";
-        stdout.WriteLine("Created " + MigrationFile(root, name, up, down));
+        var pos = Positional(args);
+        if (pos.Count == 0) { stderr.WriteLine("Usage: lyncs make:migration <name> [dir]   (create_notes writes a Schema.Create, add_done_to_notes an ALTER TABLE)"); return 1; }
+        string name = SnakeName(pos[0]);
+        var create = Re.Match(name, @"\Acreate_([a-z0-9_]+?)(?:_table)?\z");
+        var add = Re.Match(name, @"\Aadd_([a-z0-9_]+)_to_([a-z0-9_]+?)(?:_table)?\z");
+        // add_index_to_notes isn't a column "index"
+        if (Re.IsMatch(add.Groups[1].Value, @"(?:\A|_)(?:index|key|unique|constraint)\z")) add = System.Text.RegularExpressions.Match.Empty;
+        string up = create.Success ? $"=>\n        LynDb.Schema.Create(db, \"{create.Groups[1].Value}\", t => t.Id().Timestamps());"
+            : add.Success ? $"=>\n        db.Execute($\"ALTER TABLE {{db.Ident(\"{add.Groups[2].Value}\")}} ADD {{db.Ident(\"{add.Groups[1].Value}\")}} VARCHAR(255);\");"
+            : "\n    {\n        // db.Execute(\"ALTER TABLE ...\");\n    }";
+        string down = create.Success ? $"=>\n        LynDb.Schema.DropIfExists(db, \"{create.Groups[1].Value}\");"
+            : add.Success ? $"=>\n        db.Execute($\"ALTER TABLE {{db.Ident(\"{add.Groups[2].Value}\")}} DROP COLUMN {{db.Ident(\"{add.Groups[1].Value}\")}};\");"
+            : "\n    {\n    }";
+        stdout.WriteLine("Created " + CrudScaffold.MigrationFile(AppConfig(pos), name, up, down));
         return 0;
     }
 
     private static int CmdMakeModel(string[] args, TextWriter stdout, TextWriter stderr)
     {
         var (_, flags) = DirAndFlags(args);
-        var pos = args.Where(a => !a.StartsWith("--", StringComparison.Ordinal)).ToList();
-        if (pos.Count == 0) { stderr.WriteLine("Usage: lyncs make:model <Name> [dir] [--fields=title:string,done:bool] [--migration]"); return 1; }
-        string singular = Singular(Snake(pos[0]));
-        string table = Plural(singular);
-        string cls = Pascal(singular);
-        string root = LynConfig.Load(pos.Count > 1 ? pos[1] : ".").Root;
+        var pos = Positional(args);
+        if (pos.Count == 0) { stderr.WriteLine("Usage: lyncs make:model <Name> [dir] [--fields=title:string,done:bool] [--migration] [--force]"); return 1; }
+        string singular = CrudScaffold.Singular(SnakeName(pos[0])), table = CrudScaffold.Plural(singular), cls = CrudScaffold.Pascal(singular);
+        var cfg = AppConfig(pos);
         var fields = ParseFields(flags);
-        string fillable = string.Join(", ", fields.Select(f => $"\"{f.Name}\""));
-        stdout.WriteLine("Created " + WriteNew(Path.Combine(root, "src", "Models", cls + ".cs"), $$"""
-using Lyn.Db;
+        if (fields.Count == 0) fields = CrudScaffold.ParseFields("title:string");
+        stdout.WriteLine("Created " + WriteNew(Path.Combine(cfg.NewCodeDir(), "Models", cls + ".cs"), $$"""
+            using Lyn.Db;
 
-/// <summary>The {{table}} table: {{cls}}.Model.All(), .Find(id), .Create(dict), .Update(id, dict), .Delete(id).</summary>
-public static class {{cls}}
-{
-    public static readonly LynDb.Model Model = new LynDb.Model("{{table}}")
-        .Fillable({{fillable}});
-}
+            /// <summary>The {{table}} table: {{cls}}.Model.All(), .Find(id), .Create(dict), .Update(id, dict), .Delete(id).</summary>
+            public static class {{cls}}
+            {
+                public static readonly LynDb.Model Model = new LynDb.Model("{{table}}")
+                    .Fillable({{string.Join(", ", fields.Select(f => $"\"{f.Name}\""))}});
+            }
 
-""", flags.ContainsKey("force")));
-        if (flags.ContainsKey("migration"))
-            stdout.WriteLine("Created " + MigrationFile(root, $"create_{table}",
-                $"=>\n        LynDb.Schema.Create(db, \"{table}\", t => t.Id(){string.Concat(fields.Select(SchemaCall))}.Timestamps());",
-                $"=>\n        LynDb.Schema.DropIfExists(db, \"{table}\");"));
+            """, flags.ContainsKey("force")));
+        if (flags.ContainsKey("migration")) stdout.WriteLine("Created " + CrudScaffold.WriteMigration(cfg, $"create_{table}", table, fields));
         return 0;
     }
 
     private static int CmdMakeJob(string[] args, TextWriter stdout, TextWriter stderr)
     {
-        var (_, flags) = DirAndFlags(args);
-        var pos = args.Where(a => !a.StartsWith("--", StringComparison.Ordinal)).ToList();
-        if (pos.Count == 0) { stderr.WriteLine("Usage: lyncs make:job <Name> [dir]"); return 1; }
-        string snake = Snake(pos[0]);
+        var pos = Positional(args);
+        if (pos.Count == 0) { stderr.WriteLine("Usage: lyncs make:job <Name> [dir] [--force]"); return 1; }
+        string snake = SnakeName(pos[0]);
         if (snake.EndsWith("_job", StringComparison.Ordinal)) snake = snake[..^4];
-        string cls = Pascal(snake) + "Job";
-        string root = LynConfig.Load(pos.Count > 1 ? pos[1] : ".").Root;
-        stdout.WriteLine("Created " + WriteNew(Path.Combine(root, "src", "Jobs", cls + ".cs"), $$"""
-using System.Collections.Generic;
-using Lyn.Queue;
+        string cls = CrudScaffold.Pascal(snake) + "Job";
+        var cfg = AppConfig(pos);
+        stdout.WriteLine("Created " + WriteNew(Path.Combine(cfg.NewCodeDir(), "Jobs", cls + ".cs"), $$"""
+            using System.Collections.Generic;
+            using Lyn.Queue;
 
-/// <summary>
-/// The "{{snake}}" job. Call {{cls}}.Define() in LynStartup.Configure; queue one with
-/// dispatch("{{snake}}", dict(...)) and run it with `lyncs queue:work`.
-/// </summary>
-public static class {{cls}}
-{
-    public static void Define() => LynQueue.Define("{{snake}}", maxAttempts: 3, Handle);
+            /// <summary>
+            /// The "{{snake}}" job. Call {{cls}}.Define() in LynStartup.Configure; queue one with
+            /// dispatch("{{snake}}", dict(...)) and run it with `lyncs queue:work`.
+            /// </summary>
+            public static class {{cls}}
+            {
+                public static void Define() => LynQueue.Define("{{snake}}", maxAttempts: 3, Handle);
 
-    private static object? Handle(Dictionary<string, object?> payload, LynQueue.JobContext job)
-    {
-        job.Progress(50, "Working");
-        // ... the work, with payload["..."]
-        return null;
-    }
-}
+                private static object? Handle(Dictionary<string, object?> payload, LynQueue.JobContext job)
+                {
+                    job.Progress(50, "Working");
+                    // ... the work, with payload["..."]
+                    return null;
+                }
+            }
 
-""", flags.ContainsKey("force")));
-        stdout.WriteLine($"Next: add {cls}.Define(); to LynStartup.Configure (src/LynStartup.cs)");
+            """, args.Contains("--force")));
+        string startup = cfg.BootstrapFile() is { } b ? Path.GetRelativePath(cfg.Root, b) : Path.Combine(Path.GetRelativePath(cfg.Root, cfg.NewCodeDir()), "LynStartup.cs");
+        stdout.WriteLine($"Next: add {cls}.Define(); to LynStartup.Configure ({startup})");
         return 0;
     }
 
     /// <summary>
-    /// A working CRUD page backed by the database: a migration for the table, and ui/pages/&lt;table&gt;.lyncs with a
-    /// model, list/create/update/delete server functions and the page that calls them.
+    /// A working page over a database table with its server functions, and the table's migration when it isn't there:
+    /// what Studio's CRUD generator writes too.
     /// </summary>
     private static int CmdMakeCrud(string[] args, TextWriter stdout, TextWriter stderr)
     {
         var (_, flags) = DirAndFlags(args);
-        var pos = args.Where(a => !a.StartsWith("--", StringComparison.Ordinal)).ToList();
-        if (pos.Count == 0) { stderr.WriteLine("Usage: lyncs make:crud <name> [dir] [--fields=title:string,done:bool] [--auth] [--force]"); return 1; }
-        string table = Plural(Singular(Snake(pos[0])));
-        if (table.Length == 0 || !char.IsAsciiLetter(table[0])) { stderr.WriteLine("The name must start with a letter"); return 1; }
-        string one = Pascal(Singular(table));
-        string many = Pascal(table);
-        var cfg = LynConfig.Load(pos.Count > 1 ? pos[1] : ".");
+        var pos = Positional(args);
+        if (pos.Count == 0) { stderr.WriteLine("Usage: lyncs make:crud <name> [dir] [--fields=title:string,done:bool,note:text:nullable] [--virtual] [--auth] [--force]"); return 1; }
         var fields = ParseFields(flags);
-        string auth = flags.ContainsKey("auth") ? "[Auth]\n" : "";
-        string fillable = string.Join(", ", fields.Select(f => $"\"{f.Name}\""));
-        string rules = string.Join(", ", fields.Where(f => f.Type != "bool").Select(f => $"\"{f.Name}\", \"{f.Type switch { "int" or "bigint" => "required|integer", "float" => "required|numeric", "text" => "required", _ => "required|max:255" }}\""));
-        string validate = rules.Length == 0 ? "" : $"    validate(input, stringMap({rules}));\n";
-        string states = string.Concat(fields.Select(f => f.Type == "bool" ? $"    bool {Camel(f.Name)} = state(false);\n" : $"    string {Camel(f.Name)} = state(\"\");\n"));
-        string inputs = string.Concat(fields.Select(f => f.Type == "bool"
-            ? $"                <label><input type=\"checkbox\" checked={{{Camel(f.Name)}}} onChange={{e => {{ {Camel(f.Name)} = e.target.@checked; }}}} /> {Pascal(f.Name)}</label>\n"
-            : $"                <input placeholder=\"{Pascal(f.Name)}\" value={{{Camel(f.Name)}}} onInput={{e => {{ {Camel(f.Name)} = e.target.value; }}}} />\n"));
-        string input = string.Join(", ", fields.Select(f => $"\"{f.Name}\", {Camel(f.Name)}"));
-        string reset = string.Concat(fields.Select(f => f.Type == "bool" ? $"{Camel(f.Name)} = false; " : $"{Camel(f.Name)} = \"\"; "));
-        string heads = string.Concat(fields.Select(f => $"<th>{Pascal(f.Name)}</th>"));
-        string cells = string.Concat(fields.Select(f => f.Type == "bool"
-            ? $"<td>{{truthy(get(r, \"{f.Name}\")) ? \"yes\" : \"no\"}}</td>"
-            : $"<td>{{get(r, \"{f.Name}\")}}</td>"));
-
-        string page = $$"""
-private static readonly LynDb.Model {{many}}Table = new LynDb.Model("{{table}}").Fillable({{fillable}});
-
-{{auth}}public List<Dict> list{{many}}() => LynDb.Table("{{table}}").OrderBy("id", "DESC").Get();
-
-{{auth}}public List<Dict> create{{one}}(Dict input) {
-{{validate}}    {{many}}Table.Create(input);
-    return list{{many}}();
-}
-
-{{auth}}public List<Dict> update{{one}}(int id, Dict input) {
-{{validate}}    {{many}}Table.Update(id, input);
-    return list{{many}}();
-}
-
-{{auth}}public List<Dict> delete{{one}}(int id) {
-    {{many}}Table.Delete(id);
-    return list{{many}}();
-}
-
-{{auth}}public LynNode {{many}}Page() {
-    Page.title("{{many}}");
-    List<Dict> rows = state(list{{many}}());
-{{states}}    string error = state("");
-    return (
-        <main style="max-width:860px;margin:2rem auto;padding:0 1rem">
-            <h1>{{many}}</h1>
-            <form onSubmit={e => {
-                e.preventDefault();
-                try { rows = create{{one}}(dict({{input}})); {{reset}}error = ""; }
-                catch (Exception ex) { error = ex.Message; }
-            } }>
-{{inputs}}                <button type="submit">Add</button>
-            </form>
-            {error != "" ? <p style="color:#b91c1c">{error}</p> : null}
-            <table>
-                <thead><tr>{{heads}}<th></th></tr></thead>
-                <tbody>{map(rows, r => (
-                    <tr key={get(r, "id")}>{{cells}}<td><button onClick={() => { rows = delete{{one}}(toInt(get(r, "id"))); } }>Delete</button></td></tr>
-                ))}</tbody>
-            </table>
-        </main>
-    );
-}
-
-""";
-        bool force = flags.ContainsKey("force");
-        string pagePath = WriteNew(Path.Combine(cfg.UiDir, "pages", table + ".lyncs"), page, force);
-        string migration = MigrationFile(cfg.Root, $"create_{table}",
-            $"=>\n        LynDb.Schema.Create(db, \"{table}\", t => t.Id(){string.Concat(fields.Select(SchemaCall))}.Timestamps());",
-            $"=>\n        LynDb.Schema.DropIfExists(db, \"{table}\");");
-        stdout.WriteLine("Created " + migration);
-        stdout.WriteLine("Created " + pagePath + $"  (/{table})");
-        stdout.WriteLine("Next: lyncs migrate");
+        var app = LoadApp(pos.Count > 1 ? pos[1] : ".", stderr); // with its database: an existing table's own columns are used
+        if (app is null) return 1;
+        using var project = app.Project;
+        var made = CrudScaffold.Generate(project, pos[0], fields, flags.ContainsKey("virtual"), flags.ContainsKey("auth"), flags.ContainsKey("force"));
+        if (made.Migration is not null) stdout.WriteLine("Created " + made.Migration);
+        stdout.WriteLine($"Created {made.Path}  ({made.Route})");
+        if (made.Migration is not null) stdout.WriteLine("Next: lyncs migrate");
         return 0;
     }
-
-    private static string Camel(string snake) { string p = Pascal(snake); return char.ToLowerInvariant(p[0]) + p[1..]; }
 
     private static int CmdMigrate(string what, string[] args, TextWriter stdout, TextWriter stderr)
     {
         var (dir, flags) = DirAndFlags(args);
+        string? steps = flags.GetValueOrDefault("step") ?? flags.GetValueOrDefault("steps");
+        if (steps is not null && (!int.TryParse(steps, NumberStyles.None, CultureInfo.InvariantCulture, out int n) || n < 1)) { stderr.WriteLine("--step takes a number from 1, as in --step=2"); return 1; }
         var app = LoadApp(dir, stderr);
         if (app is null) return 1;
         using var project = app.Project;
         if (!Lyn.Db.LynDb.HasConnection())
         {
-            stderr.WriteLine("No database: connect one in LynStartup.Configure (LynDb.Connect(\"data/app.sqlite\"))");
+            stderr.WriteLine("No database: set \"database\" in lyn.json (\"database/app.sqlite\"), or connect one in LynStartup.Configure");
             return 1;
         }
-        var migrator = new Lyn.Db.LynDb.Migrator();
-        foreach (var type in project.CompiledTypes()
-            .Where(t => typeof(Lyn.Db.LynDb.IMigration).IsAssignableFrom(t) && !t.IsAbstract && t.GetConstructor(Type.EmptyTypes) is not null)
-            .OrderBy(t => t.Name, StringComparer.Ordinal))
-        {
-            var m = (Lyn.Db.LynDb.IMigration)Activator.CreateInstance(type)!;
-            migrator.Add(type.Name.StartsWith('M') ? type.Name[1..] : type.Name, m.Up, m.Down);
-        }
+        var migrator = new Lyn.Db.LynDb.Migrator().AddFrom(project);
         switch (what)
         {
             case "up":
@@ -879,11 +686,13 @@ private static readonly LynDb.Model {{many}}Table = new LynDb.Model("{{table}}")
                 stdout.WriteLine(ran.Count == 0 ? "Nothing to migrate." : "Migrated: " + string.Join(", ", ran));
                 break;
             case "down":
-                var rolled = migrator.Down(Math.Max(1, IntFlag(flags, "step", 1)));
+                var rolled = steps is null ? migrator.DownBatch() : migrator.Down(int.Parse(steps, CultureInfo.InvariantCulture));
                 stdout.WriteLine(rolled.Count == 0 ? "Nothing to roll back." : "Rolled back: " + string.Join(", ", rolled));
                 break;
             default:
-                foreach (var st in migrator.Status()) stdout.WriteLine($"  [{st["status"],-7}] {st["name"]}");
+                var all = migrator.History();
+                foreach (var m in all) stdout.WriteLine($"  [{(m["status"] is "ran" ? "applied" : "pending")}] {m["migration"]}");
+                if (all.Count == 0) stdout.WriteLine($"No migrations in {Path.GetRelativePath(project.Config.Root, project.Config.MigrationsDir)} (lyncs make:migration create_notes writes one)");
                 break;
         }
         return 0;
@@ -1073,30 +882,56 @@ private static readonly LynDb.Model {{many}}Table = new LynDb.Model("{{table}}")
 
     private static int CmdUiAdd(string[] args, TextWriter stdout, TextWriter stderr)
     {
-        bool force = args.Contains("--force");
-        var pos = args.Where(a => !a.StartsWith('-')).ToList();
-        if (pos.Count == 0) { stderr.WriteLine("Usage: lyncs ui:add <ComponentName> [projectDir] [--force]"); return 1; }
-        string dest = UiKit.AddToProject(pos.Count > 1 ? pos[1] : ".", pos[0], force);
-        stdout.WriteLine("Added " + dest);
+        var (_, flags) = DirAndFlags(args);
+        bool force = flags.ContainsKey("force");
+        var pos = Positional(args);
+        if (pos.Count == 0)
+        {
+            stderr.WriteLine("Usage: lyncs ui:add <Component> [dir] [--force]   |   lyncs ui:add <owner/repo>:<path/Name.lyncs> [dir] [--branch=main] [--force]");
+            return 1;
+        }
+        using var project = LynProject.FromDir(pos.Count > 1 ? pos[1] : ".");
+        string dest = project.Config.ComponentsDir();
+        int colon = pos[0].IndexOf(':');
+        if (colon < 0)
+        {
+            stdout.WriteLine("Added " + UiKit.Add(pos[0], dest, force, project));
+            return 0;
+        }
+        var got = RemoteRegistry.InstallPinned(pos[0][(colon + 1)..], dest, pos[0][..colon], flags.GetValueOrDefault("branch", RemoteRegistry.DefaultBranch), null, force, project);
+        stdout.WriteLine($"Added {got.Path}");
+        stdout.WriteLine($"  from {got.Repo} at commit {got.Commit}, recorded in {Path.GetFileName(got.LockFile)}");
         return 0;
     }
 
+    /// <summary>One component as a .lyn-ui.json to share; without a component, everything in the app's components folder.</summary>
     private static int CmdUiExport(string[] args, TextWriter stdout, TextWriter stderr)
     {
-        var pos = args.Where(a => !a.StartsWith('-')).ToList();
-        string outFile = pos.Count > 0 ? pos[0] : "lyn-ui-bundle.json";
+        var (_, flags) = DirAndFlags(args);
+        var pos = Positional(args);
         string dir = pos.Count > 1 ? pos[1] : ".";
-        string written = UiKit.ExportBundle(dir, outFile);
-        stdout.WriteLine("Exported UI bundle to " + written);
+        if (pos.Count == 0 || pos[0].EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+        {
+            stdout.WriteLine("Exported UI bundle to " + UiKit.ExportBundle(dir, pos.Count > 0 ? pos[0] : "lyn-ui-bundle.json"));
+            return 0;
+        }
+        string file = pos[0].EndsWith(".lyncs", StringComparison.OrdinalIgnoreCase) ? pos[0] : Path.Combine(LynConfig.Load(dir).ComponentsDir(), pos[0] + ".lyncs");
+        var meta = new Dictionary<string, object?>();
+        foreach (string key in new[] { "name", "version", "author", "description" })
+            if (flags.TryGetValue(key, out string? v) && v.Length > 0) meta[key] = v;
+        if (flags.TryGetValue("tags", out string? tags) && tags.Length > 0)
+            meta["tags"] = tags.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList<object?>();
+        string outFile = flags.GetValueOrDefault("out") is { Length: > 0 } o ? o : Path.Combine("dist", "ui", Path.GetFileNameWithoutExtension(file) + ".lyn-ui.json");
+        UiKit.Export(file, outFile, meta);
+        stdout.WriteLine("Exported " + Path.GetFullPath(outFile));
         return 0;
     }
 
     private static int CmdUiInstall(string[] args, TextWriter stdout, TextWriter stderr)
     {
-        bool force = args.Contains("--force");
-        var pos = args.Where(a => !a.StartsWith('-')).ToList();
-        if (pos.Count == 0) { stderr.WriteLine("Usage: lyncs ui:install <bundle.json> [projectDir] [--force]"); return 1; }
-        var written = UiKit.InstallBundle(pos.Count > 1 ? pos[1] : ".", pos[0], force);
+        var pos = Positional(args);
+        if (pos.Count == 0) { stderr.WriteLine("Usage: lyncs ui:install <bundle.json> [dir] [--force]"); return 1; }
+        var written = UiKit.InstallBundle(pos.Count > 1 ? pos[1] : ".", pos[0], args.Contains("--force"));
         stdout.WriteLine($"Installed {written.Count} component(s).");
         return 0;
     }
@@ -1110,20 +945,23 @@ Usage: lyncs <command> [options]
 
 Commands:
   new <dir> [--minimal|--api|--saas]    Scaffold a new Lyn C# project
-  serve [dir] [--port 8085] [--prod]    Start standalone HTTP server + HMR + Studio + Admin
+  serve [dir] [--port 8080] [--prod]    Start standalone HTTP server + HMR + Studio + Admin
               [--service] [--worker]
               [--split | --split=billing,reports | --split=billing=http://host:port] [--replicas=N]
   check [dir] [--format text|json|github] Compile & type-check all .lyncs files via Roslyn
   list [dir] [--json]                   List discovered pages, [Route] endpoints, and RPCs
   compile <file.lyncs> [--js]           Inspect generated C# class or tree-shaken ES2020 JS
   cache [dir] / clear [dir]             Pre-compile or clear .lyn-cache
-  make:component|make:page <Name>       Scaffold a component or page
-  make:crud <name> [dir] [--fields=title:string,done:bool] [--auth]
-                                        A database-backed CRUD page and its migration
-  make:model <Name> [dir] [--fields=...] [--migration]   A LynDb.Model class in src/Models
-  make:migration <name> [dir]           A migration class in src/Migrations
-  make:job <Name> [dir]                 A queue job class in src/Jobs
-  migrate|migrate:rollback [--step=N]|migrate:status [dir]   Run, undo or list the app's migrations
+  make:component <Name> [dir]           A component in ui/components
+  make:page <path> [dir]                A page in ui/pages: about, users/[id], blog/[...slug]
+  make:crud <name> [dir] [--fields=title:string,done:bool] [--virtual] [--auth]
+                                        A page over a table, and the table's migration
+                                        (--virtual: one scrolling list instead of pages)
+  make:model <Name> [dir] [--fields=...] [--migration]   A LynDb.Model class in app/Models
+  make:migration <name> [dir]           A migration class in database/migrations
+  make:job <Name> [dir]                 A queue job class in app/Jobs
+  migrate|migrate:rollback [--step=N]|migrate:status [dir]
+                                        Run the migrations, undo the last batch (or N of them), list them
   queue:work [dir] [--stop-when-empty|--once] [--sleep=ms] [--max-jobs=N] [--lease=s]
                                         Work the app's queue (loads the app; loops until Ctrl+C)
   queue:status|failed [dir]             Inspect the app's jobs
@@ -1131,7 +969,11 @@ Commands:
   schedule:list|run [dir]               List the app's cron tasks, or run the due ones (for crontab)
   schedule:work [dir] [--once]          Run due tasks every minute in the foreground
   split:plan [dir]                      Inspect [Service] microservice split topology
-  ui:list|add|export|install            Manage pre-built UI Kit (DataTable, VirtualList, Pagination, CrudPanel)
+  ui:list                               The UI kit: DataTable, VirtualList, Pagination, CrudPanel
+  ui:add <Component> [dir]              Copy one into ui/components
+  ui:add <owner/repo>:<path> [dir] [--branch=main]   Install one from GitHub, pinned to its commit
+  ui:export <Component|file.lyncs> [dir] [--out=..] [--name=..] [--version=..] [--author=..] [--description=..]
+  ui:install <bundle.json> [dir]        Install the components of a .lyn-ui.json
   lsp                                   Start built-in LSP 3.17 server over stdio
   version / help                        Show version or help
 """);

@@ -1290,7 +1290,17 @@ public static partial class LynDb
                 .Select(r => new Ran(Convert.ToString(r.GetValueOrDefault("name"), CultureInfo.InvariantCulture) ?? "",
                     Convert.ToString(r.GetValueOrDefault("ran_at"), CultureInfo.InvariantCulture),
                     r.GetValueOrDefault("batch") is { } b and not DBNull ? Convert.ToInt32(b, CultureInfo.InvariantCulture) : null))
-                .Where(r => r.Name.Length > 0).ToList();
+                .Where(r => r.Name.Length > 0).Select(r => r with { Name = NowCalled(r.Name) }).ToList();
+        }
+
+        /// <summary>Before Lyn C# 0.9, lyncs migrate recorded M20260101_create_notes without its M.</summary>
+        private string NowCalled(string recorded) =>
+            _migrations.Any(m => m.Name == "M" + recorded) && _migrations.All(m => m.Name != recorded) ? "M" + recorded : recorded;
+
+        private void RenameOldRecords()
+        {
+            foreach (string name in _conn.QueryRows($"SELECT {_conn.Ident("name")} FROM {Table};").Select(r => Convert.ToString(r.GetValueOrDefault("name"), CultureInfo.InvariantCulture) ?? ""))
+                if (NowCalled(name) != name) _conn.Execute($"UPDATE {Table} SET {_conn.Ident("name")} = ? WHERE {_conn.Ident("name")} = ?;", new object?[] { NowCalled(name), name });
         }
 
         public List<string> Applied() => RanSoFar().Select(r => r.Name).ToList();
@@ -1308,6 +1318,7 @@ public static partial class LynDb
         public List<string> Up()
         {
             EnsureTable();
+            RenameOldRecords();
             var before = RanSoFar();
             var done = new HashSet<string>(before.Select(r => r.Name), StringComparer.Ordinal);
             int batch = (before.Max(r => r.Batch) ?? 0) + 1;
@@ -1330,6 +1341,7 @@ public static partial class LynDb
         public List<string> Down(int steps = 1)
         {
             var rolled = new List<string>();
+            if (_conn.HasTable("lyn_migrations")) RenameOldRecords();
             foreach (string name in Applied().AsEnumerable().Reverse().Take(steps))
             {
                 var mig = _migrations.FirstOrDefault(m => m.Name == name)

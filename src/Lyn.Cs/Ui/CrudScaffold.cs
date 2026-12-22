@@ -120,7 +120,13 @@ public static class CrudScaffold
     /// <summary>A new migration class in the project's migrations folder, named after the time so that it runs last.</summary>
     internal static string MigrationFile(LynConfig cfg, string name, string up, string down)
     {
-        string cls = $"M{DateTime.UtcNow.ToString("yyyyMMddHHmmss", CultureInfo.InvariantCulture)}_{name}";
+        // Later than every migration there, also than one made in the same second
+        var at = DateTime.UtcNow;
+        foreach (string f in LynConfig.FilesIn(cfg.MigrationsDir, "M*.cs"))
+            if (Regex.Match(Path.GetFileName(f), @"\AM(\d{14})_") is { Success: true } m
+                && DateTime.TryParseExact(m.Groups[1].Value, "yyyyMMddHHmmss", CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var last) && last.AddSeconds(1) > at)
+                at = last.AddSeconds(1);
+        string cls = $"M{at.ToString("yyyyMMddHHmmss", CultureInfo.InvariantCulture)}_{name}";
         string file = Path.Combine(cfg.MigrationsDir, cls + ".cs");
         UiKit.Write(file, $$"""
             using Lyn.Db;

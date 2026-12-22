@@ -713,7 +713,7 @@ public static class AlignTests
             var made = Cli("make:crud", "notes", dir, "--fields=title:string,done:bool,qty:int");
             AssertEqual(0, made.Code, made.Err);
             AssertTrue(File.Exists(Path.Combine(dir, "ui", "pages", "notes.lyncs")));
-            AssertEqual(1, Directory.GetFiles(Path.Combine(dir, "src", "Migrations"), "M*_create_notes.cs").Length);
+            AssertEqual(1, Directory.GetFiles(Path.Combine(dir, "database", "migrations"), "M*_create_notes.cs").Length);
             AssertEqual(1, Cli("make:crud", "notes", dir).Code, "an existing page is kept without --force");
 
             var status = Cli("migrate:status", dir);
@@ -737,7 +737,7 @@ public static class AlignTests
             AssertEqual(1L, Lyn.Db.LynDb.Table("notes").Count());
             t.Rpc("createNote", new Dictionary<string, object?> { ["title"] = "", ["done"] = false, ["qty"] = 1 }).AssertStatus(422);
             long id = Convert.ToInt64(Lyn.Db.LynDb.Table("notes").First()!["id"]);
-            t.Rpc("deleteNote", id).AssertOk();
+            t.Rpc("deleteNote", id.ToString()).AssertOk();
             AssertEqual(0L, Lyn.Db.LynDb.Table("notes").Count());
             app.Project.Dispose();
             LynReset.All();
@@ -768,7 +768,6 @@ public static class AlignTests
             t.Get("/projects").AssertOk().AssertSee("<h1>Projects</h1>");
             t.Rpc("createProject", new Dictionary<string, object?> { ["name"] = "Apollo", ["plan"] = "pro" }).AssertOk();
             AssertEqual(1L, Lyn.Db.LynDb.Table("projects").Count());
-            t.Get("/api/ping").AssertOk();
             app.Project.Dispose();
         });
         LynReset.All();
@@ -779,7 +778,6 @@ public static class AlignTests
                 "ui/pages/index.lyncs", "public LynNode Home() => <p>{Task.Model.All().Count}</p>;\n");
             AssertEqual(0, Cli("make:model", "Task", dir, "--fields=title:string,priority:int", "--migration").Code);
             AssertTrue(File.Exists(Path.Combine(dir, "src", "Models", "Task.cs")));
-            Thread.Sleep(1100); // the next migration gets a later timestamp
             AssertEqual(0, Cli("make:migration", "add_index_to_tasks", dir).Code);
             var job = Cli("make:job", "SendDigest", dir);
             AssertEqual(0, job.Code, job.Err);

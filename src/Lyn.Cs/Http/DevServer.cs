@@ -20,7 +20,7 @@ public sealed class DevServer : IDisposable
     public int Port { get; private set; }
     public string BaseUrl => $"http://{(_host == "0.0.0.0" ? "127.0.0.1" : _host)}:{Port}";
 
-    public DevServer(LynApp app, string host = "127.0.0.1", int port = 8085)
+    public DevServer(LynApp app, string host = "127.0.0.1", int port = LynConfig.DefaultPort)
     {
         _app = app;
         _host = string.IsNullOrWhiteSpace(host) ? "127.0.0.1" : host.Trim();

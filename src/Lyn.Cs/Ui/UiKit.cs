@@ -125,8 +125,9 @@ public static class UiKit
         if (new FileInfo(bundleFile).Length > (long)MaxBundleFiles * MaxBundleFileBytes / 10)
             throw new ArgumentException("UI bundle is too large");
         string raw = File.ReadAllText(bundleFile, Encoding.UTF8);
-        string dir = LynConfig.Load(projectDir).ComponentsDir();
-        return ParseBundle(raw).ContainsKey("files") ? InstallFiles(raw, dir, force) : new() { InstallText(raw, dir, force) };
+        using var project = LynProject.FromDir(projectDir);
+        string dir = project.Config.ComponentsDir();
+        return ParseBundle(raw).ContainsKey("files") ? InstallFiles(raw, dir, force) : new() { InstallText(raw, dir, force, project) };
     }
 
     private static Dictionary<string, object?> ParseBundle(string raw)
