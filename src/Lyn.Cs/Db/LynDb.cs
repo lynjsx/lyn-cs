@@ -1339,11 +1339,13 @@ public static partial class LynDb
         }
 
         /// <summary>Undoes the last <paramref name="steps"/> migrations, newest first. One whose class is gone is an error: nothing knows how to undo it.</summary>
-        public List<string> Down(int steps = 1)
+        public List<string> Down(int steps = 1) => Undo(Applied().AsEnumerable().Reverse().Take(steps).ToList());
+
+        private List<string> Undo(List<string> names)
         {
             var rolled = new List<string>();
-            if (_conn.HasTable("lyn_migrations")) RenameOldRecords();
-            foreach (string name in Applied().AsEnumerable().Reverse().Take(steps))
+            if (names.Count > 0) RenameOldRecords();
+            foreach (string name in names)
             {
                 var mig = _migrations.FirstOrDefault(m => m.Name == name)
                     ?? throw new InvalidOperationException($"Can't roll back {name}: no class in the migrations folder has this name");
@@ -1364,7 +1366,8 @@ public static partial class LynDb
             var ran = RanSoFar();
             if (ran.Count == 0) return new List<string>();
             int? last = ran[^1].Batch;
-            return Down(last is null ? 1 : ran.AsEnumerable().Reverse().TakeWhile(r => r.Batch == last).Count());
+            // The names, not their number: the second of two rollbacks at once must not go on with the batch before
+            return Undo(ran.AsEnumerable().Reverse().TakeWhile((r, i) => last is null ? i == 0 : r.Batch == last).Select(r => r.Name).ToList());
         }
 
         /// <summary>Each migration of the app and each one that ran: migration, status ("ran" or "pending"), batch and ran_at. Creates nothing.</summary>
