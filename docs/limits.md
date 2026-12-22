@@ -8,7 +8,7 @@ Read this page before starting a large production system so you never hit surpri
 
 ## 1. Browser Code Subset Inside `.lyncs`
 
-Code that runs **on the server** (lowercase server functions, `[Route]` endpoints, `src/*.cs` helpers, SSR initialization before `return`) has access to the **entire .NET BCL and any NuGet package** you add to your host project.
+Code that runs **on the server** (lowercase server functions, `[Route]` endpoints, `app/*.cs` helpers, SSR initialization before `return`) has access to the **entire .NET BCL and any NuGet package** you add to your host project.
 
 Code that compiles to **browser JavaScript** (reactive JSX expressions, derived locals, and `on*` event handlers) supports a focused C# subset, listed in [browser-stdlib.md](browser-stdlib.md#1-c-syntax-supported-in-browser-code):
 - `=>` lambdas, `$"..."` (with `:N2`, `:F1`, `:D3` formats), `@"..."`, `??`, `?.`, `is null` / `is not null`, `==` / `!=`, statements (`if`, `while`, `do`, `for`, `foreach`, `switch`, `try / catch / finally`, `throw`, local functions), typed locals, casts, tuple swaps, `Math.*`, string/collection members (`.Count`, `.Length`, `.Add()`, `.Contains()`, `.Select()`, ...), `dict(...)`, `list(...)`, `new List<T> { ... }`, `new Dict { ... }`, browser DOM constructors (`FormData`, `URL`, `Date`, `WebSocket`, etc.), calls to public server functions of any `.lyncs` file (as RPCs), and the tree-shaken `__pe.cs.*` helpers.
@@ -282,7 +282,7 @@ Most apps need no changes. Check these points:
 - **`str()` of a list or dict is JSON** on the server (it was the .NET type name), as in the browser.
 - **`call()`'s `.status` is a string** on the server too: `"idle"` before the call runs (it was the `int` `0`).
 - **A `LynRequest` parameter on a page** is the request being answered (it was `null`). It is not sent to the browser.
-- **`lyncs serve` runs a startup class** if `src/**/*.cs` has a `LynStartup` with `public static void Configure(LynApp app)` (or the class `"bootstrap"` names in `lyn.json`). If you have such a class for another purpose, rename it.
+- **`lyncs serve` runs a startup class** if `app/**/*.cs` has a `LynStartup` with `public static void Configure(LynApp app)` (or the class `"bootstrap"` names in `lyn.json`). If you have such a class for another purpose, rename it.
 - **Components nested deeper than 256 levels** get a `500` for that request instead of ending the process.
 - **A component that reads `Page.path` only in its markup** (`{Page.path}`, `class={eq(Page.path, "/") ? "active" : ""}`) is now an island that re-renders on SPA navigation, as documented; it used to stay static. SPA navigation also brings the runtime modules the new page needs.
 

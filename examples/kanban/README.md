@@ -5,16 +5,16 @@ A full-stack project management, sprint planning, and **HTML5 Drag-and-Drop Kanb
 ## Quick Start
 
 ```bash
-./bin/lyncs serve --dir examples/kanban --admin --port 8081
+./bin/lyncs serve --dir examples/kanban --admin
 ```
 
 Open:
-- `http://127.0.0.1:8081/` — Drag-and-Drop Kanban Board (`SFL`, `API`, `MOB` projects)
-- `http://127.0.0.1:8081/sprints` — Sprints & Backlog Drag-and-Drop + Capacity Auto-Balancer
-- `http://127.0.0.1:8081/team` — Team Story-Point Utilization & Email Digest Preview
-- `http://127.0.0.1:8081/insights` — Priority Breakdown, CSV Exports, Cron Audit & Live Activity
-- `http://127.0.0.1:8081/_lyn/studio` — Lyn Studio
-- `http://127.0.0.1:8081/_lyn/admin` — Auto-Generated Admin Console (4 groups, 8 panels)
+- `http://127.0.0.1:8080/` — Drag-and-Drop Kanban Board (`SFL`, `API`, `MOB` projects)
+- `http://127.0.0.1:8080/sprints` — Sprints & Backlog Drag-and-Drop + Capacity Auto-Balancer
+- `http://127.0.0.1:8080/team` — Team Story-Point Utilization & Email Digest Preview
+- `http://127.0.0.1:8080/insights` — Priority Breakdown, CSV Exports, Cron Audit & Live Activity
+- `http://127.0.0.1:8080/_lyn/studio` — Lyn Studio
+- `http://127.0.0.1:8080/_lyn/admin` — Auto-Generated Admin Console (4 groups, 8 panels)
 
 ## Capabilities Demonstrated
 

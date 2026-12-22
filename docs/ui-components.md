@@ -46,7 +46,7 @@ Run inside your project directory (or pass the project path as a positional argu
 ./bin/lyncs ui:add DataTable ./my-app --force
 ```
 
-Each command writes `ui/components/<Name>.lyncs`. You can also add components visually with one click from **Lyn Studio -> UI Kit** (`/_lyn/studio`).
+Each command writes `ui/components/<Name>.lyncs`. You can also add components visually with one click from **Lyn Studio -> UI & Generator** (`/_lyn/studio`).
 
 ### Step 3: Render Them in Any Page
 

@@ -28,6 +28,8 @@ internal static class LocalVisitor
     // The for= values of a Forwarded header (RFC 7239), each up to the next separator: what follows an address belongs
     // to it, and makes it one that can't be read
     private static readonly Regex ForwardedFor = new(@"(?:^|[;,])\s*for\s*=\s*((?:""[^""]*"")?[^;,]*)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    // Its host= values: the name the visitor asked for
+    private static readonly Regex ForwardedHost = new(@"(?:^|[;,])\s*host\s*=\s*((?:""[^""]*"")?[^;,]*)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     // 192.0.2.1:4711, [2001:db8::1]:4711 or localhost, the port optional
     private static readonly Regex WithPort = new(@"^(?:\[([^\[\]]+)\]|([^:\[\]]+))(?::[0-9]+)?\z", RegexOptions.CultureInvariant);
     private const string Byte = "(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])";
@@ -59,12 +61,11 @@ internal static class LocalVisitor
             case "forwarded":
                 // Without any for= a proxy doesn't say for whom it asks
                 var hops = ForwardedFor.Matches(value);
-                return hops.Count == 0 || !hops.All(m => IsLocalHop(m.Groups[1].Value));
+                return hops.Count == 0 || !hops.All(m => IsLocalHop(m.Groups[1].Value)) || ForwardedHost.Matches(value).Any(m => IsAnotherHost(m.Groups[1].Value, host));
             // A tunnel that asks for localhost here tells the name the visitor used. ASP.NET Core's forwarded-headers
             // middleware keeps the name asked for as X-Original-Host when it puts another one in Host
             case "x-forwarded-host" or "x-original-host":
-                return value.Split(',').Select(n => n.Trim(' ', '\t', '"'))
-                    .Any(n => n.Length > 0 && !IsLocalHost(n) && HostName(n) != HostName(host));
+                return value.Split(',').Any(n => IsAnotherHost(n, host));
             // That middleware has put an address from X-Forwarded-For in place of the one that connected, and may have
             // removed the visitor's from the list: nobody can say who is asking
             case "x-original-for":
@@ -72,6 +73,12 @@ internal static class LocalVisitor
             default:
                 return NamesAnAddress.IsMatch(name) && !value.Split(',').All(IsLocalHop);
         }
+    }
+
+    private static bool IsAnotherHost(string name, string? host)
+    {
+        string n = name.Trim(' ', '\t', '"');
+        return n.Length > 0 && !IsLocalHost(n) && HostName(n) != HostName(host);
     }
 
     // One hop: an address, maybe with a port, maybe in quotes. Anything else ("unknown", two addresses) is remote: a quote

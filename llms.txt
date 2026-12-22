@@ -17,7 +17,7 @@ Standard showcase apps: `examples/site` (Koto Tea & Craft storefront), `examples
 Project config (`lyn.json`):
 ```json
 {
-  "title": "my-app",
+  "name": "My App",
   "ui": "ui",
   "public": "public",
   "cache": ".lyn-cache",
@@ -76,8 +76,8 @@ public LynNode Home() {
   - `Page.redirect(url)` stays on the site: local paths, the request's own host, or hosts in `lyn.json` `"redirect_hosts"`; any other host goes to `/`. Use `Page.redirectExternal(url)` (http/https) to leave on purpose, and `Page.RedirectLocal(next, fallback)` for `?next=` values.
   - Validation: with `int`/`integer`/`numeric`/`number`/`float`/`double` in a field's rules, `min`/`max` compare the number (else string length / count). Unknown rules or non-numeric `min`/`max` arguments throw `ArgumentException`.
   - Limits: RPC and JSON bodies over 1 MiB (`max_json_bytes`) and more RPC arguments than parameters are rejected (413 / 400); a body that isn't valid JSON, is nested deeper than 64 levels or isn't an object is a 400 with `{"ok": false, "error": ...}`; a missing/`null` argument of a non-nullable parameter (`string text`) is a 400; a wrong method on a `[Route]` path is a JSON 405 with `Allow`; `[RateLimit]` applies to pages too (429 with `Retry-After`). Components nest at most 256 levels deep (500 for that request). Behind a proxy set `"trusted_proxies"` so `req.ClientIp` is the visitor; HSTS is opt-in (`"hsts": true`).
-  - Startup code under `lyncs serve`: `src/LynStartup.cs` with `public static void Configure(LynApp app)` (session middleware, `LynAuth.RegisterUsers`, `LiveHub.Allow`, disks), or the class `"bootstrap"` names in lyn.json. A `LynRequest req` parameter works on pages, server functions and endpoints; `req.QueryAll("tag")` reads repeated query keys.
-  - Production (`LYN_ENV`/`APP_ENV`/`ASPNETCORE_ENVIRONMENT`/`DOTNET_ENVIRONMENT=production`) forces `Dev` and `Studio` off for every config and requires a `LYN_APP_SECRET` of at least 32 bytes.
+  - Startup code under `lyncs serve`: `app/LynStartup.cs` with `public static void Configure(LynApp app)` (session middleware, `LynAuth.RegisterUsers`, `LiveHub.Allow`, disks), or the class `"bootstrap"` names in lyn.json. A `LynRequest req` parameter works on pages, server functions and endpoints; `req.QueryAll("tag")` reads repeated query keys.
+  - Production (`LYN_ENV`/`APP_ENV`/`ASPNETCORE_ENVIRONMENT`/`DOTNET_ENVIRONMENT=production`) forces `Dev` and `Studio` off for every config and requires an `APP_KEY` or `LYN_APP_SECRET` of at least 32 bytes.
   - `LynDb.Transaction(...)` is a real transaction on both the sqlite3 CLI and ADO.NET drivers (nested = savepoints); live table notifications are sent after COMMIT. Tests: call `Lyn.Testing.LynReset.All()` between differently configured tests.
 - **Attributes** (C# syntax):
   - `[Route("/api/tasks", Methods = new[] { "GET", "POST" })]` (also `[Route("/custom/{id}")]`)

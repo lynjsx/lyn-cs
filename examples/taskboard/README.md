@@ -17,7 +17,7 @@ A full-stack, **zero-custom-JavaScript** interactive Kanban board built 100% in 
 ```bash
 # From the lyn-cs repository root
 ./bin/lyncs check examples/taskboard
-./bin/lyncs serve --dir examples/taskboard --admin --port 8080
+./bin/lyncs serve --dir examples/taskboard --admin
 ```
 
 Then visit:

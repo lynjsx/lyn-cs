@@ -80,8 +80,8 @@ public LynResponse deleteApiTask(int id) {
 Test it right from your terminal with `curl`:
 
 ```bash
-curl http://127.0.0.1:8085/api/tasks?status=todo
-curl http://127.0.0.1:8085/api/tasks/1
+curl http://127.0.0.1:8080/api/tasks?status=todo
+curl http://127.0.0.1:8080/api/tasks/1
 ```
 
 ---

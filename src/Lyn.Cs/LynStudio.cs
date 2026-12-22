@@ -487,7 +487,6 @@ public sealed class LynStudio
             DBNull => null,
             long n and (> MaxSafe or < -MaxSafe) => n.ToString(CultureInfo.InvariantCulture),
             ulong n and > MaxSafe => n.ToString(CultureInfo.InvariantCulture),
-            decimal d => d.ToString(CultureInfo.InvariantCulture),
             double d when LynJson.NumberText(d) is { } exact && (Math.Abs(d) > MaxSafe || !double.IsFinite(d)) => exact,
             double d when !double.IsFinite(d) => d.ToString(CultureInfo.InvariantCulture),
             float f when !float.IsFinite(f) => f.ToString(CultureInfo.InvariantCulture),

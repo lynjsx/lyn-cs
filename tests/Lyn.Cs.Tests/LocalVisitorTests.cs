@@ -56,6 +56,9 @@ public static class LocalVisitorTests
         new[] { "Host", "localhost", "Forwarded", "for=127.0.0.1, for=\"[2001:db8::7]:4711\";proto=https" },
         new[] { "Host", "localhost", "Forwarded", "For=203.0.113.9;Proto=https" },
         new[] { "Host", "localhost", "Forwarded", "for=_hidden" },
+        new[] { "Host", "localhost", "Forwarded", "for=127.0.0.1;host=" + Name },
+        new[] { "Host", "localhost", "Forwarded", "for=127.0.0.1;Host = \"" + Name + ":443\";proto=https" },
+        new[] { "Host", "localhost", "Forwarded", "for=127.0.0.1;host=localhost, for=127.0.0.1;host=localhost@" + Name },
         new[] { "Host", "localhost", "Forwarded", "for=\"127.0.0.1:, for=\"203.0.113.9:4711\";host=\"localhost:8085\"" },
         new[] { "Host", "localhost", "Forwarded", "for=\"127.0.0.1:, for=203.0.113.9" },
         new[] { "Host", "localhost", "Forwarded", "for=127.0.0.1 for=203.0.113.9;proto=https" },
@@ -76,6 +79,7 @@ public static class LocalVisitorTests
         new[] { "Host", "app.localhost" },
         // Behind a proxy on this computer that says so
         new[] { "Host", "localhost:8085", "X-Forwarded-For", "127.0.0.1", "X-Forwarded-Host", "localhost:8085", "X-Forwarded-Proto", "http" },
+        new[] { "Host", "localhost:8085", "Forwarded", "for=127.0.0.1;host=\"localhost:8085\";proto=http" },
         new[] { "Host", "localhost", "Forwarded", "for=\"[::1]:4711\";proto=http", "X-Real-IP", "::1", "Via", "1.1 Caddy" },
         new[] { "Host", "localhost", "Forwarded", "proto=http ; for = \"127.0.0.1\" , For=127.0.0.1 ;by=\"203.0.113.1\"" },
         new[] { "Host", "localhost", "X-Forwarded-For", "127.0.0.1, , ::1, ::ffff:127.0.0.1", "X-Forwarded-Host", " , localhost" },

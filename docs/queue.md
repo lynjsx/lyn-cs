@@ -184,7 +184,7 @@ foreach (var f in failed) {
 
 The commands load the app first, as `serve` does (`LynStartup.Configure` runs), so they see the queue folder, job handlers and connections it sets up. Run them from the folder `serve` runs from, so relative paths such as `"storage/queue"` mean the same folder.
 
-You can also click **Work Queue** and **Retry Failed** visually inside **Lyn Studio -> Database & Queue** (`/_lyn/studio`).
+You can also work the queue, and retry or remove failed jobs, inside **Lyn Studio -> Database -> Queue** (`/_lyn/studio`).
 
 ---
 

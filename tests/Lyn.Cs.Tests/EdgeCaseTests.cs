@@ -40,6 +40,7 @@ public static class EdgeCaseTests
         ATest("Hot reload answers a stream with \"ask again\", and takes no POST", HotReload);
         ATest("A body that is too large or isn't JSON changes nothing, in Studio and the console", Bodies);
         ATest("Twice at once: migrations, rollback, retry, an installation, a CRUD page", TwiceAtOnce);
+        ATest("Two rollbacks at once undo one batch, not the one before it too", OneBatch);
         ATest("A folder that can't be written: Studio says so and leaves no half", ReadOnlyFolders);
         ATest("Rows of a database driver: each type as the page can show it", DriverTypes);
         ATest("Roles, groups and permission objects, in memory and in a database", RolesAndGroups);
@@ -242,6 +243,35 @@ public static class EdgeCaseTests
             AssertEqual(1, Directory.GetFiles(Path.Combine(dir, "database/migrations"), "*_create_books.cs").Length, "and one migration");
             Same(List(), Get(app, "diagnostics")["problems"], "everything compiles");
         });
+    }
+
+    private static void OneBatch()
+    {
+        // The server as the second one finds it: three migrations when it asks what ran, and one after that, because the
+        // first one has just undone the last batch
+        bool asked = false;
+        using var fake = new FakeAdoConnection();
+        fake.Answer = sql =>
+        {
+            if (sql.Contains("information_schema.columns")) return FakeAdoConnection.Rows("name", "id", "name", "ran_at", "batch");
+            if (sql.Contains("information_schema.tables")) return FakeAdoConnection.Rows("name", "lyn_migrations");
+            if (sql.Contains("WHERE")) return Equals(fake.Log[^1].Params.Single(), "M001_a") ? FakeAdoConnection.Rows("name", "M001_a") : null; // still recorded?
+            var t = new DataTable();
+            foreach (string c in new[] { "name", "batch" }) t.Columns.Add(c, typeof(object));
+            t.Rows.Add("M001_a", 1);
+            if (sql.Contains("ORDER BY") && !asked)
+            {
+                asked = true;
+                t.Rows.Add("M002_b", 2);
+                t.Rows.Add("M003_c", 2);
+            }
+            return t;
+        };
+        var undone = new List<string>();
+        var second = new LynDb.Migrator(LynDb.ConnectAdo(fake, "default", LynDb.SqlDialect.Postgres));
+        foreach (string name in new[] { "M001_a", "M002_b", "M003_c" }) second.Add(name, _ => { }, _ => undone.Add(name));
+        Same(List(), second.DownBatch(), "nothing is left of the batch it was asked to undo");
+        AssertTrue(asked && undone.Count == 0 && !fake.Log.Any(l => l.Sql.StartsWith("DELETE", StringComparison.Ordinal)), "and the first batch stays");
     }
 
     private static void ReadOnlyFolders()

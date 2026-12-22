@@ -243,7 +243,7 @@ var status = migrator.Status();          // [{ name, status: "applied" or "pendi
 List<string> rolled = migrator.Down(1);  // Rolls back the last 1 migration
 ```
 
-Or let `lyncs migrate` find them: any `LynDb.IMigration` class in `src/` (`lyncs make:migration create_posts_table` writes one).
+Or let `lyncs migrate` find them: any `LynDb.IMigration` class in `database/migrations/` or `app/` (`lyncs make:migration create_posts_table` writes one).
 
 ```csharp
 public sealed class M20261218093000_create_posts : LynDb.IMigration

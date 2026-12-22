@@ -103,14 +103,15 @@ Every showcase app ships inside `examples/` with full source code, **Lyn Studio*
 
 ## Anatomy of a Lyn C# Project
 
-Every Lyn C# application follows the same compact folder layout — no `webpack.config.js`, no `package.json`, and no generated `node_modules`:
+Every Lyn C# application follows the same compact folder layout as in the other Lyn ports ([Project structure and lyn.json](project-structure.md)) — no `webpack.config.js`, no `package.json`, and no generated `node_modules`:
 
 ```text
 my-app/
 ├── .env                    # Local secrets and config (never committed to Git)
-├── lyn.json                # Framework settings (title, ui, public, navigation, studio)
+├── lyn.json                # Framework settings (name, sources, navigation, database, port)
+├── app/                    # Plain C# classes compiled alongside ui/, with LynStartup.cs
+├── database/migrations/    # Migration classes
 ├── public/                 # Static assets served directly (/style.css, /logo.png)
-├── src/                    # Optional plain C# helper classes compiled alongside ui/
 └── ui/
     ├── api/                # [Route("/api/...")] JSON and multipart endpoints
     ├── components/         # Shared UI components + lyncs ui:add widgets

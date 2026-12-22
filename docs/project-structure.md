@@ -1,0 +1,165 @@
+# Project structure and lyn.json
+
+Every Lyn port (PHP, Go, Python, Ruby, and the rest) uses the same project layout and the same `lyn.json`
+keys, so a Lyn app looks the same whatever language runs it. This page is the same in every port; only the
+code-entry file and the namespace syntax change. In Lyn C# the code entry is `app/LynStartup.cs`, and the
+source folders need no namespace (a `.lyncs` file without one gets its own under `Lyn.Compiled`).
+
+## The layout
+
+`lyncs new my-app` creates:
+
+```
+my-app/
+├── lyn.json              the project's settings (below)
+├── .env                  APP_NAME, APP_ENV, APP_KEY (random), DB settings; never committed
+├── .gitignore            .env, keys, the cache, database/*.sqlite, storage/
+├── ui/
+│   ├── pages/            pages: ui/pages/index.lyncs is /, ui/pages/layout.lyncs wraps them
+│   └── components/       components the pages use
+├── public/               static files (images, CSS, favicon), served as they are
+├── database/
+│   ├── app.sqlite        the default SQLite database (created on first use, gitignored)
+│   └── migrations/       migrations, run in class-name order
+├── app/                  server code in C#, with the bootstrap (Lyn C#: app/LynStartup.cs)
+└── tests/                optional
+```
+
+Lyn C# needs no `.csproj` for this: `lyncs serve` compiles `ui/`, `app/` and `database/migrations/` in the
+process. An `app/` or `src/` folder that holds a `.csproj` is a .NET project of its own, which Lyn doesn't
+compile as app code.
+
+Other folders under `ui/` are yours: `ui/api/` for JSON endpoints, `ui/billing/` for a team's feature. Every
+`.lyncs` file under a source folder belongs to the project.
+
+## lyn.json
+
+```json
+{
+  "name": "My App",
+  "sources": { "ui": "" },
+  "pages": "ui/pages",
+  "components": "ui/components",
+  "public": "public",
+  "cache": ".lyn-cache",
+  "navigation": "spa",
+  "bootstrap": "app/LynStartup.cs",
+  "database": "database/app.sqlite",
+  "migrations": "database/migrations",
+  "port": 8080
+}
+```
+
+Every key may be left out; the default is used then. `lyncs new` writes them all so they are easy to find and
+change. Paths are relative to the folder lyn.json is in (absolute paths work too).
+
+A key with a value of the wrong type is named once on the command line and its default is used; the other keys
+still count, and `lyncs check` and `lyncs cache` fail until it is right. Only a wrong `sources` or `bootstrap`,
+or a file that is not a JSON object, stops the app: without its bootstrap it would run without its sign-in and
+access rules. Keys Lyn doesn't know are ignored.
+
+| Key | Meaning | Default |
+| --- | --- | --- |
+| `name` | The app's name: the Admin Console's title (`<name> Admin`) and the title of a page that sets none | none (`Lyn Admin`) |
+| `sources` | The source folders. Lyn C# reads the `.lyncs` files under each one; the value of a folder is unused, so `{"ui": ""}` and the list `["ui"]` mean the same. The `pages` and `components` folders are read too, wherever they are | `{"ui": ""}` |
+| `pages` | The pages folder; `false` for none (`[Route]` endpoints still work) | `pages` in the first source folder |
+| `components` | The components folder: where `lyncs make:component`, `lyncs ui:add`, Studio's UI kit and the generators put components | `components` in the first source folder |
+| `public` | Static files, served as they are (never dotfiles) | `public` |
+| `cache` | The generated C# files `lyncs cache` writes | `.lyn-cache` |
+| `navigation` | `"spa"`: links load the next page in the background and keep shared layouts alive; `"mpa"`: every link loads a whole page | `"spa"` |
+| `bootstrap` | The code every entry point runs first: sessions, middleware, the database, auth. A `.cs` file of `app/`, or a class name (`"MyStartup"`) | the class `LynStartup`, when there is one |
+| `database` | The default SQLite database: used when the bootstrap connects no database. Opened on the first query | none |
+| `migrations` | The migrations folder: `lyncs migrate`, `lyncs make:migration`, Studio's Migrations tab | `database/migrations` |
+| `port` | The port `lyncs serve` listens on unless `--port` is given | `8080` |
+
+Lyn C# also has settings of its own (`dev`, `studio`, `csrf`, `login_path`, `max_body_bytes` and more): see
+[Getting Started](getting-started.md#lynjson-reference).
+
+### .env
+
+The project's `.env` is read before `lyn.json`, wherever the app starts. A value the process environment
+already has wins over the file's. `APP_KEY` signs sessions and tokens (`LYN_APP_SECRET`, when set, is used
+instead); `APP_ENV=production` turns development mode and Studio off.
+
+### The database in Lyn C#
+
+`database` needs the `sqlite3` command-line tool on the `PATH`, and no NuGet package. To use PostgreSQL, MySQL
+or SQL Server, connect it with its ADO.NET provider in the bootstrap (`LynDb.ConnectAdo(...)`); `database` is
+then ignored. See [Database](database.md).
+
+## The code entry: app/LynStartup.cs
+
+```csharp
+// app/LynStartup.cs
+using Lyn.Http;
+
+public static class LynStartup
+{
+    public static void Configure(LynApp app)
+    {
+        app.Use(LynApp.SessionMiddleware());
+    }
+}
+```
+
+The `lyncs` commands that load the app run `Configure` once, before anything else: `serve`, `queue:*`,
+`schedule:*` and `migrate*`. In a program of your own (`LynApp.FromDir(...)`, ASP.NET Core, a test) call
+`app.RunStartup()`. `serve` doesn't run it again when a file changes: restart it after changing the bootstrap.
+
+Classes in other `.cs` files of `app/` are used from `.lyncs` files without a `using` unless they are in a
+namespace of their own. `.cs` files have no implicit usings, so each one names what it needs (`using System;`).
+
+## Folder names and case
+
+The standard folders are lowercase: `ui/pages`, `ui/components`. A port may keep another case only where its
+language has a hard rule that requires it.
+
+**Lyn C# has no such rule.** C# doesn't tie a class to its file's name or folder. A page's URL comes from its
+path (`ui/pages/about.lyncs` is `/about`, `ui/pages/users/[id].lyncs` is `/users/5`), so page files are
+lowercase; component files keep their component's name (`ui/components/Counter.lyncs` has `Counter`), and so
+do the classes in `app/` (`app/Models/Post.cs`).
+
+## Compatibility
+
+Projects made before this layout keep working unchanged. Lyn C# still reads these names and prints one line on
+stderr that says the new ones, such as
+`[lyn] lyn.json: "title" is now "name", "ui" is now "sources"; src/ is now app/ (migrations: database/migrations/) (the old names still work)`:
+
+| Before | Now |
+| --- | --- |
+| `"title"` | `"name"` |
+| `"ui": "ui"` | `"sources": {"ui": ""}` |
+| `"navigation": "ssr"` | `"navigation": "mpa"` |
+| `src/` | `app/` |
+| `src/Migrations/` | `database/migrations/` |
+
+When lyn.json has both an old key and the new one, the new one counts. Both `app/` and `src/` are compiled
+when both exist. In a project that has only `src/`, the generators go on writing there.
+
+`lyncs new` only writes the standard layout.
+
+## What `lyncs new` writes
+
+`lyn.json` with every key above, `.env` with a random `APP_KEY`, `.gitignore`, `app/LynStartup.cs`,
+`public/style.css`, `ui/pages/` (layout, index, not_found), `ui/components/Counter.lyncs` and
+`database/migrations/` (empty, with a `.gitkeep`). The presets `--minimal`, `--api` and `--saas` have the same
+folders with less or more in them: see the [CLI](cli.md#lyncs-new-app-name-preset). Add to an app with the
+generators.
+
+The app's name comes from its folder: `lyncs new my-shop` names it "My Shop" in `lyn.json` and `.env`. A folder
+that already has files is refused, so nothing is overwritten.
+
+## Upgrading an existing project
+
+Nothing has to change. To use the standard layout:
+
+1. `git mv src app`, and move the migrations: `mkdir -p database && git mv app/Migrations database/migrations`.
+   The classes keep their names, so migrations that ran stay recorded as run.
+2. In lyn.json, rename `"title"` to `"name"`, replace `"ui": "ui"` with `"sources": {"ui": ""}`, and add the
+   keys you want: `pages`, `components`, `bootstrap`, `database`, `migrations`, `port`.
+3. `lyncs serve` now listens on port 8080 instead of 8085 when neither `--port` nor `"port"` says another.
+   Add `"port": 8085` to keep the old one.
+4. `lyncs migrate:rollback` now undoes the last batch (everything the last `migrate` ran), as in the other
+   ports. `--step=1` undoes one migration, as before.
+5. Put `APP_KEY=<64 random hex characters>` in `.env` if sessions should survive a restart in development.
+   Production needs it, or `LYN_APP_SECRET`, as before.
