@@ -204,10 +204,12 @@ public static partial class LynDb
                 finally
                 {
                     // Whatever happened, the app gets its connection back as it was: read-only, it could not write any more
-                    RunInTxRaw(Dialect == SqlDialect.Sqlite ? $"PRAGMA query_only = {(queryOnly is "1" ? "ON" : "OFF")};" : Dialect == SqlDialect.SqlServer ? "IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;" : "ROLLBACK;");
+                    RunInTxRaw(Dialect == SqlDialect.Sqlite ? $"PRAGMA query_only = {(queryOnly is "1" ? "ON" : "OFF")};" : EndTransaction);
                 }
             });
         }
+
+        private string EndTransaction => Dialect == SqlDialect.SqlServer ? "IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;" : "ROLLBACK;";
 
         private static Dictionary<string, object?> AdoRow(DbDataReader reader)
         {
@@ -217,18 +219,24 @@ public static partial class LynDb
             return row;
         }
 
-        /// <summary>Whether this SQL begins, ends or undoes a transaction.</summary>
-        public static bool ControlsTransactions(string sql) => TxControlRe.IsMatch(sql) || Regex.IsMatch(sql, @"^\s*START\s+TRANSACTION\b", RegexOptions.IgnoreCase);
-
-        /// <summary>Runs SQL as it is written and says how many rows it changed. At most 30 seconds.</summary>
+        /// <summary>Runs SQL as it is written and says how many rows it changed. At most 30 seconds. A transaction
+        /// that it leaves open is rolled back: with a driver, the app's own later writes would end up in it.</summary>
         public long Statement(string sql)
         {
             if (_ado is null) return ChangesIn(CliRunner("", sql + "\n;\nSELECT changes() AS lyn_changes;").Trim());
             return WithAdo(() =>
             {
-                using var cmd = CreateAdoCommand(sql, null);
-                cmd.CommandTimeout = RunnerSeconds;
-                return Math.Max(0L, cmd.ExecuteNonQuery());
+                try
+                {
+                    using var cmd = CreateAdoCommand(sql, null);
+                    cmd.CommandTimeout = RunnerSeconds;
+                    return Math.Max(0L, cmd.ExecuteNonQuery());
+                }
+                finally
+                {
+                    if (!InTransaction)
+                        try { RunInTxRaw(EndTransaction); } catch (Exception) { /* none was open */ }
+                }
             });
         }
 

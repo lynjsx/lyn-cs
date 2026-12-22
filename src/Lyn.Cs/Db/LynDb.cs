@@ -462,7 +462,8 @@ public static partial class LynDb
                             break;
                     }
                     object? v = row?.Values.FirstOrDefault();
-                    return v is null or DBNull ? 0 : Convert.ToInt64(v, CultureInfo.InvariantCulture);
+                    // 0 for an id that is no number: a uuid, a text
+                    return long.TryParse(Convert.ToString(v, CultureInfo.InvariantCulture), NumberStyles.AllowLeadingSign | NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out long id) ? id : 0;
                 });
             }
             EnsureWal();
