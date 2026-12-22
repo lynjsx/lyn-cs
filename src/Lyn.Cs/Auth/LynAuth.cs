@@ -247,6 +247,28 @@ public static class LynAuth
         return clean;
     }
 
+    /// <summary>As <see cref="Attempt"/>, for the Admin Console's one field: an account by its email in any case, or by its username.</summary>
+    internal static Dictionary<string, object?>? AttemptByEmailOrUsername(string identifier, string password)
+    {
+        var registered = RegisteredUsersRaw();
+        bool Registered(string column) => registered.Any(u => string.Equals(u.GetValueOrDefault(column)?.ToString(), identifier, StringComparison.OrdinalIgnoreCase));
+        var inTable = new List<(string Column, string Value)>();
+        if (LynDb.HasConnection() && LynDb.HasTable(TableName))
+        {
+            var columns = LynDb.Connection().ColumnDetails(TableName).Select(c => c.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            foreach (string column in new[] { "email", "username" }.Where(columns.Contains))
+                foreach (string value in new[] { identifier, identifier.ToLowerInvariant() }.Distinct()) inTable.Add((column, value));
+            foreach (var (column, value) in inTable)
+                if (LynDb.Table(TableName).Where(column, value).Exists()) return Attempt(value, password, column);
+            if (!columns.Contains("email") && !Registered("email") && !Registered("username")) // (Attempt would ask for the column)
+            {
+                DummyVerify(password);
+                return null;
+            }
+        }
+        return Attempt(identifier, password, !Registered("email") && Registered("username") ? "username" : "email");
+    }
+
     private static readonly Lazy<string> DummyHashValue = new(() => HashPassword("lyn-dummy-timing-password"));
 
     /// <summary>Runs a password check against a dummy hash at the default cost (for unknown accounts).</summary>

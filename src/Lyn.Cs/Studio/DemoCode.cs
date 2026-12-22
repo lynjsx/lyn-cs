@@ -1,6 +1,7 @@
 using System.Reflection.Metadata;
 using System.Reflection.Metadata.Ecma335;
 using System.Reflection.PortableExecutable;
+using System.Text.RegularExpressions;
 
 namespace Lyn.Studio;
 
@@ -85,6 +86,17 @@ internal static class DemoCode
         ["System.Runtime.InteropServices.CollectionsMarshal"] = new() { "SetCount", "AsSpan" } // what it makes of `[1, 2]` for a List
     };
 
+    /// <summary>
+    /// What the compiler puts into its own class, &lt;PrivateImplementationDetails&gt;, for spans of a few values (string.Concat of
+    /// five). They can reach any memory, so the demo's own methods may not use them; its source can't name that class.
+    /// </summary>
+    private static readonly Dictionary<string, HashSet<string>> CompilersOwn = new(StringComparer.Ordinal)
+    {
+        ["System.Runtime.CompilerServices.Unsafe"] = new() { "As", "Add", "AsRef" },
+        ["System.Runtime.InteropServices.MemoryMarshal"] = new() { "CreateSpan", "CreateReadOnlySpan" }
+    };
+    private const string CompilersClass = "<PrivateImplementationDetails>";
+
     /// <summary>The helpers every .lyncs file has, without the ones for settings, database, queue and events; and those the generated code calls (_...).</summary>
     private static readonly HashSet<string> Helpers = new(StringComparer.Ordinal)
     {
@@ -122,6 +134,7 @@ internal static class DemoCode
             string type = NameOf(md, h);
             if (!Known(type)) return type;
         }
+        var compilers = new HashSet<EntityHandle>();
         foreach (var h in md.MemberReferences)
         {
             var member = md.GetMemberReference(h);
@@ -134,13 +147,39 @@ internal static class DemoCode
                 _ => "native libraries"
             };
             if (type is null) continue;
+            if (CompilersOwn.TryGetValue(type, out var own))
+            {
+                if (!own.Contains(name)) return $"{type}.{name}";
+                compilers.Add(h);
+            }
             if (type == "Lyn.Runtime.LynBase" ? !Helpers.Contains(name) : Members.TryGetValue(type, out var only) && !only.Contains(name)) return $"{type}.{name}";
+        }
+        return compilers.Count == 0 ? null : OutsideCompilersClass(pe, md, compilers);
+    }
+
+    /// <summary>The first method that isn't in the compiler's own class and names one of these members; null when there is none.</summary>
+    private static string? OutsideCompilersClass(PEReader pe, MetadataReader md, HashSet<EntityHandle> members)
+    {
+        var tokens = members.Select(m => MetadataTokens.GetToken(m)).ToList();
+        for (int row = 1; row <= md.GetTableRowCount(TableIndex.MethodSpec); row++)
+        {
+            var spec = MetadataTokens.MethodSpecificationHandle(row);
+            if (members.Contains(md.GetMethodSpecification(spec).Method)) tokens.Add(MetadataTokens.GetToken(spec));
+        }
+        foreach (var h in md.MethodDefinitions)
+        {
+            var m = md.GetMethodDefinition(h);
+            if (m.RelativeVirtualAddress == 0 || md.GetString(md.GetTypeDefinition(m.GetDeclaringType()).Name) == CompilersClass) continue;
+            // An instruction holds the token of what it uses as four bytes: looked for at every place, instruction or not
+            byte[] code = pe.GetMethodBody(m.RelativeVirtualAddress).GetILBytes() ?? Array.Empty<byte>();
+            for (int i = 0; i + 4 <= code.Length; i++)
+                if (tokens.Contains(BitConverter.ToInt32(code, i))) return "unsafe memory access (" + md.GetString(m.Name) + ")";
         }
         return null;
     }
 
     private static bool Known(string type) =>
-        Types.Contains(type) || Members.ContainsKey(type) || type == "Lyn.Runtime.LynBase" || Namespaces.Contains(type[..Math.Max(0, type.LastIndexOf('.'))])
+        Types.Contains(type) || Regex.IsMatch(type, @"\ASystem\.Runtime\.CompilerServices\.InlineArray\d+`1\z") || CompilersOwn.ContainsKey(type) || Members.ContainsKey(type) || type == "Lyn.Runtime.LynBase" || Namespaces.Contains(type[..Math.Max(0, type.LastIndexOf('.'))])
         || type.StartsWith("System.Func`", StringComparison.Ordinal) || type.StartsWith("System.Action`", StringComparison.Ordinal)
         || type.StartsWith("System.ValueTuple", StringComparison.Ordinal) || type.StartsWith("System.Tuple", StringComparison.Ordinal);
 

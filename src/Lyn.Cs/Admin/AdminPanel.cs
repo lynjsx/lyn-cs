@@ -134,7 +134,7 @@ public sealed class AdminPanel
                 case MadeByQuickSignIn:
                     if (!QuickSignInAllowed(req!) || fingerprint is null) return null;
                     var known = DevAdminAccounts().FirstOrDefault(u => Str(u["id"]) == id);
-                    return known is not null && LynAuth.SecureCompare(AccountMark(id), fingerprint) ? known : null;
+                    return known is not null && LynAuth.SecureCompare(AccountMark(id), fingerprint) ? WithOwnId(known) : null;
                 case MadeByEnvironment:
                     if (_cfg.Authenticate is not null || !HasEnvCredentials() || fingerprint is null || !LynAuth.SecureCompare(EnvironmentMark(), fingerprint)) return null;
                     decoded.Remove(AccountClaim);
@@ -828,7 +828,7 @@ public sealed class AdminPanel
                 claims = new(user) { [AccountClaim] = EnvironmentMark() };
             }
         }
-        else if (LynAuth.Attempt(identifier, password) is { } found) // (an unknown account takes as long: a dummy check)
+        else if (LynAuth.AttemptByEmailOrUsername(identifier, password) is { } found) // (an unknown account takes as long: a dummy check)
         {
             user = NormalizeUser(found);
             string id = Str(found.GetValueOrDefault(LynAuth.IdColumn));
@@ -874,7 +874,7 @@ public sealed class AdminPanel
         var chosen = DevAdminAccounts().FirstOrDefault(u => Str(u["id"]) == id);
         if (chosen is null) return Error("Quick sign-in is only for the accounts of administrators", 403);
         LynAuth.RevokeToken(req.Cookie(SessionCookie));
-        return SignedIn(req, chosen, SessionToken(new() { ["id"] = id, [AccountClaim] = AccountMark(id) }, MadeByQuickSignIn));
+        return SignedIn(req, WithOwnId(chosen), SessionToken(new() { ["id"] = id, [AccountClaim] = AccountMark(id) }, MadeByQuickSignIn));
     }
 
     private static LynResponse ApiLogout(LynRequest req)
@@ -1040,6 +1040,10 @@ public sealed class AdminPanel
     /// </summary>
     private bool QuickSignInAllowed(LynRequest req) =>
         !HasExplicitAuth() && IsLocalDevRequest(req) && LocalVisitor.IsLocalHost(req.Header("host"));
+
+    /// <summary>The page's lists have ids as text; who is signed in has the account's own, as after a sign-in with a password.</summary>
+    private static Dictionary<string, object?> WithOwnId(Dictionary<string, object?> listed) =>
+        LynAuth.FindAccount(Str(listed["id"]))?.GetValueOrDefault(LynAuth.IdColumn) is { } id ? new(listed) { ["id"] = id } : listed;
 
     private List<Dictionary<string, object?>> DevAdminAccounts() =>
         RbacUsers().Where(u => AdminRoles.Contains(Str(u.GetValueOrDefault("role")))).ToList();

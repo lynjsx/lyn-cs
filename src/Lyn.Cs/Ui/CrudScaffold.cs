@@ -269,12 +269,12 @@ public static class CrudScaffold
         @CLEAN@    return clean;
         }
 
-        /// The id as the table has it: a browser sends text.
+        // The id as the table has it: a browser sends text.
         private object @LOWER@Key(string id) {
             return @KEY@;
         }
 
-        /// One page of @TABLE@: the rows that contain the search text, sorted by a column of the table.
+        // One page of @TABLE@: the rows that contain the search text, sorted by a column of the table.
         @AUTH@public Dict list@PLURAL@(string search = "", string sortBy = "id", string sortDir = "desc", int page = 1, int perPage = @PER_PAGE@) {
             string by = listOf(@SORTABLE@).Contains(sortBy) ? sortBy : "id";
             int size = Math.Max(1, Math.Min(@MAX_PER_PAGE@, perPage));
