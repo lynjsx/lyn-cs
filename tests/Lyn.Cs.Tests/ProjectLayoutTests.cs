@@ -117,6 +117,7 @@ public static class ProjectLayoutTests
         ATest("ui:add from a repository, ui:export and ui:install", UiCommands);
         ATest("lyncs serve: lyn.json's port, a port that is taken, one that can't be", Serve);
         ATest("lyncs serve keeps the guard of the console that the app configured", ServeKeepsGuard);
+        ATest("lyncs help names every command, and docs/project-structure.md the layout and keys that lyncs new writes", HelpAndDocs);
         ATest("lyncs clear never deletes the app; lyncs compile knows the functions of the whole project", ClearAndCompile);
     });
 
@@ -684,6 +685,41 @@ public static class ProjectLayoutTests
                 AssertEqual(200, (int)ok.StatusCode);
                 AssertContains(ok.Content.ReadAsStringAsync().GetAwaiter().GetResult(), "\"title\":\"Ours\"");
             });
+    }
+
+    private static void HelpAndDocs()
+    {
+        string source = File.ReadAllText(Path.Combine(RepoRoot, "src/Lyn.Cs/Cli/LynCli.cs"));
+        var commands = Regex.Matches(source, "^ {16}\"([a-z]+(?::[a-z]+)?)\"", RegexOptions.Multiline).Select(m => m.Groups[1].Value).ToList();
+        AssertTrue(commands.Count >= 28, "the commands: " + string.Join(' ', commands));
+        string help = Done("help").Out, docs = File.ReadAllText(Path.Combine(RepoRoot, "docs/cli.md"));
+        foreach (string command in commands)
+        {
+            string group = command.Split(':')[0];
+            AssertTrue(help.Contains("  " + command) || (command.Contains(':') && Regex.IsMatch(help, $@"\b{group}:?[\w:|\[\]= -]*\b{command.Split(':')[1]}\b")) || Regex.IsMatch(help, $@"/ {command}\b"), "help says " + command);
+            AssertContains(docs, "`lyncs " + command, "docs/cli.md says " + command);
+        }
+        var unknown = Cli("migrat");
+        AssertTrue(unknown.Code == 1 && unknown.Err.Contains("Unknown command: migrat") && unknown.Err.Contains("migrate:rollback"), "a mistyped command: " + unknown.Err);
+
+        string dir = Temp("my-app");
+        Done("new", dir);
+        string layout = File.ReadAllText(Path.Combine(RepoRoot, "docs/project-structure.md"));
+        string json = Regex.Match(layout, "```json\n(.*?)```", RegexOptions.Singleline).Groups[1].Value;
+        Same(LynJson.Parse(json), LynJson.Parse(File.ReadAllText(Path.Combine(dir, "lyn.json"))), "the lyn.json of the docs");
+        foreach (string f in FilesOf(dir)) AssertContains(layout, Path.GetFileName(f) is ".gitkeep" or "layout.lyncs" or "not_found.lyncs" or "index.lyncs" ? Path.GetFileName(f).Split('.')[0] : Path.GetFileName(f), "the docs name " + f);
+        string code = Regex.Match(layout, "```csharp\n(.*?)```", RegexOptions.Singleline).Groups[1].Value;
+        var app = LynApp.FromDir(App("app/LynStartup.cs", code, "ui/pages/index.lyncs", Page));
+        AssertTrue(app.RunStartup(), "the startup class of the docs runs");
+        app.Project.Dispose();
+
+        // The examples have the same keys, and nothing by its old name
+        foreach (string example in Directory.GetDirectories(Path.Combine(RepoRoot, "examples")))
+        {
+            var cfg = LynConfig.Load(example);
+            AssertTrue(cfg.OldNamesNotice() is null && cfg.WrongTypesNotice() is null && cfg.Name is { Length: > 0 }, example);
+            Same(LynJson.ParseObject(json).Keys.Except(new[] { "bootstrap", "database" }), LynJson.ParseObject(File.ReadAllText(Path.Combine(example, "lyn.json"))).Keys, example);
+        }
     }
 
     private static void ClearAndCompile()

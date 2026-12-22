@@ -1083,8 +1083,8 @@ public static class DocChallengeTests
 
         Test("DC-21 docs/auth-and-middleware.md: the LynStartup example signs Ada in under serve's startup", () =>
         {
-            string code = DocSnippet("auth-and-middleware.md", "// src/LynStartup.cs");
-            var app = LynApp.FromDir(Project("src/LynStartup.cs", code, "ui/pages/index.lyncs", "public LynNode Home() => <p>hi</p>;\n"));
+            string code = DocSnippet("auth-and-middleware.md", "// app/LynStartup.cs");
+            var app = LynApp.FromDir(Project("app/LynStartup.cs", code, "ui/pages/index.lyncs", "public LynNode Home() => <p>hi</p>;\n"));
             AssertTrue(app.RunStartup());
             var user = Lyn.Auth.LynAuth.Attempt("ada@example.com", "secret123", identifierCol: "email");
             AssertTrue(user is not null, "the user registered at startup can't sign in");
