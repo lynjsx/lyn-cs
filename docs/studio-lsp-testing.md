@@ -6,46 +6,61 @@
 
 ## 1. Lyn Studio (`/_lyn/studio`) & `.lyncs`-Mapped Dev Error Page
 
-Whenever `Config.Dev == true` and `Config.Studio == true` (the default with `./bin/lyncs serve`), **Lyn Studio** is served automatically at `http://127.0.0.1:8085/_lyn/studio`.
+Whenever `Config.Dev == true` and `Config.Studio == true` (the default with `./bin/lyncs serve`), **Lyn Studio** is served automatically at `http://127.0.0.1:8080/_lyn/studio`.
 
-### Built-In Studio Workspaces
+The page and its JSON API are [the same in every Lyn port](https://github.com/lynjsx/lyn-php/blob/main/docs/studio-api.md).
 
-| Studio Tab | What You Can Inspect & Run |
+### What Is in It
+
+| Tab | What you can see and run |
 | --- | --- |
-| **Overview** | .NET version, `lyn-cs` version, root path, SPA/MPA mode, static vs. interactive component counts, `LiveHub` cursor, recent error count, and the **Environment** view: every variable loaded from a `.env` file, plus the process's `LYN_*`, `ASPNETCORE_*`, `DOTNET_*`, `PORT`, `HOST` and `APP_ENV`. A secret's value arrives with its middle hidden (`sk_l••••••••3f9a`; values under 8 characters are hidden whole). **Unmask** shows the full value and **Copy** copies it; both fetch it then from `POST /_lyn/studio/api/env/reveal`, which only Studio's own page can call and which only gives values loaded from `.env` files, not the process environment |
-| **Routes & RPC Playground** | Every discovered page route, `[Route]` endpoint, and server RPC (with typed parameter signatures and attributes) — plus interactive RPC execution |
+| **Overview** | Health & Summary: .NET and `lyn-cs` versions, counts of pages, endpoints, server functions and components, build time. Environment: the variables loaded from `.env`, with the middle of secrets hidden (below). Cache: the entries of the `LynCache` store, delete one or all |
+| **Routes & RPC** | Every page, `[Route]` endpoint and server function with its parameters and guards, `[Service]` functions and where they run, and the RPC Playground that calls a function |
 | **Components** | The component graph: every component with its props, what it renders, the pages and their layouts, and who reads or writes each context (see below) |
-| **Auth & Middleware** | Global middleware list, route-by-route protection matrix (`[Auth]`, `[Permission]`, `[RateLimit]`, `[Admin]`), and one-click **Account Impersonation** (`start`/`stop`) for testing roles |
-| **Database & Queue** | Connected table browser with paginated row previews, safe read-only SQL runner (explicitly requires enabling **"Allow write queries"** for mutations) whose results show as a table, one column per field (the first 200 rows; `NULL` marked, JSON values shown inline; switch to **JSON** to see the raw response), migration status, and live `LynQueue` stats with **Work** and **Retry** buttons |
-| **UI Kit & CRUD Generator** | Browse built-in UI Kit components, install them with one click, generate a ready-to-run `CrudPanel` page for any model, and export/import JSON component bundles |
-| **Request Profiler** | Rolling log of the last 100 requests showing method, path, status, duration (ms), memory usage, query params, and redacted JSON headers/bodies |
-| **Diagnostics** | Live compile diagnostics (`lyncs check` inside the browser) and `LiveHub` event history + test broadcast trigger |
+| **Auth & Middleware** | Sign in as another user, the protection of each route (`[Auth]`, `[Permission]`, `[RateLimit]`, `[Middleware]`), and the `app.Use(...)` stack |
+| **Database** | Tables with their columns and rows, the SQL Runner, migrations (run, roll back the last batch), and Queue & Jobs (work, retry, remove) |
+| **UI & Generator** | The built-in components, components from GitHub, the CRUD generator, and exporting and installing one component |
+| **Profiler** | The last 80 requests: status, time, SQL queries with their times, session and `live()` details; page loads, server functions and errors apart |
+| **Diagnostics** | Every file that doesn't compile, with its line; per file the size of its browser code |
+
+### Environment, SQL Runner and Profiler
+
+- **Environment** lists what was read from `.env`. A sensitive value arrives with its middle hidden (`sk_l••••••••3f9a`; values under 8 characters are hidden whole). **Unmask** and **Copy** fetch it from `POST /_lyn/studio/api/env/reveal`, which only Studio's own page can call and which gives only values that came from `.env`.
+- **SQL Runner** runs one read-only statement (`SELECT`, `WITH`, `VALUES`, `EXPLAIN`, read-only `PRAGMA`s) and shows its first 200 rows. Anything that could change data isn't run until you tick **Allow write queries**. A transaction you `BEGIN` and don't end in the same statement is rolled back, so it can't stay open in the app's connection.
+- **Profiler** keeps its entries in memory. Values bound to a sensitive column, and sensitive fields in bodies, headers and addresses, are hidden.
+
+### Components from GitHub
+
+- **UI & Generator** lists the components of [lynjsx/cs-components](https://github.com/lynjsx/cs-components) or of another public repository: from its `registry.json`, or else from its files (`components/<Category>/<Name>/component/<Name>.lyncs`, with `demo/`, `docs/` and `faq/` beside it).
+- **Install** writes the version you looked at, not what the branch has become since, and records its commit and SHA-256 in `lyn-ui.lock.json`. A download that doesn't match that record is refused. `lyncs ui:add owner/repo:path` does the same.
+- **A demo is somebody else's code, and showing it runs it.** Studio asks first when the repository isn't the default one. The demo runs in a process of its own, in an empty folder, without your `.env`, environment variables or database. What it may use is a list that is checked before any of it is loaded (no files, network, programs, reflection or native code), its time, memory and output are limited, and its page is shown in a sandboxed frame that can't reach Studio. On macOS the system's sandbox also takes the network and your files away. These are layers, not a container: read the source first, which the preview shows.
 
 ### Components: the component graph
 
 - Every component of the project as a box: pages (with their route), layouts and components, in columns from the pages to what they render.
 - **Renders**: an arrow from a component to each component it uses, labelled with the props it passes (`title, count, children`). Tags inside `{...}` count too (`{map(rows, r => <Row item={r} />)}`). A layout's dashed arrow points to the pages it wraps.
 - **Contexts**: shared browser state (`List<Dict> cart = context("cart", new List<Dict>())`) and values that stay on the server as round boxes. An orange arrow goes from each component that writes a context (a handler assigns to the variable: `cart = concat(cart, item)`), a dotted one to each component that only reads it.
-- A key is server context when `ContextStore.Define("key", ..., serverOnly: true)` keeps it out of the browser, or when code only uses it through the store (`ComponentContext.Current.ContextStore.Get("key")` reads, `.Set(...)` writes). `ContextStore.Define` in your startup class (`src/LynStartup.cs`) counts as a writer, with its default value.
+- A key is server context when `ContextStore.Define("key", ..., serverOnly: true)` keeps it out of the browser, or when code only uses it through the store (`ComponentContext.Current.ContextStore.Get("key")` reads, `.Set(...)` writes). `ContextStore.Define` in your startup class (`app/LynStartup.cs`) counts as a writer, with its default value.
 - Click a box for its details: the props with their types and defaults, what it renders and with which props, who renders it (and a required prop they leave out), the layouts around it, and its contexts. Clicking a context lists who writes and who reads it.
 - The list on the left filters by name, route or file; scroll to zoom and drag to move. Components that nothing renders, and files that don't compile, are listed when nothing is selected (the rest of the graph is still drawn).
 - `GET /_lyn/studio/api/graph` answers the same data as JSON: `{components: [{id, name, file, line, kind, route, layouts, props: [{name, type, required, default}], renders: [{component, tag, props, line}], contexts: [{id, key, kind, access, variable}]}], contexts: [{id, key, kind, default, readers, writers}], problems: [{file, line, message}]}`. A component's `id` is its name (component names are unique in a Lyn C# app). Every Lyn port answers it in this shape and draws it with the same view.
 
 ### Studio Security Defaults
 
-- **Strictly development-only**: `Config.StudioEnabled()` evaluates `Dev && Studio && !IsProductionEnv()`. Setting `LYN_ENV=production` or passing `--prod` removes `/_lyn/studio` completely.
-- **Only for you, at this computer**: Studio answers only a visitor [at this computer](#who-counts-as-this-computer) who opens it at `localhost`, `*.localhost`, a loopback address or a name in `"studio_hosts"`, unless `"studio_remote": true` is explicitly configured. Anyone else gets a `404`.
+- **Strictly development-only**: `Config.StudioEnabled()` evaluates `Dev && Studio && !IsProductionEnv()`. Setting `LYN_ENV=production` or passing `--prod` removes `/_lyn/studio` completely, unless the app opens it with a guard (below).
+- **Only for you, at this computer**: Studio answers only a visitor [at this computer](#who-counts-as-this-computer) who opens it at `localhost`, `*.localhost`, a loopback address or a name in `"studio_hosts"`, unless `"studio_remote": true` is explicitly configured. Anyone else gets a `403` that says why. `LYN_STUDIO_HOSTS` in `.env` (comma-separated) adds names too.
+- **For others, or in production, only with a guard of yours**: `app.UseStudio(req => LynAuth.Can("studio"), "admin.example.com");` in the startup class. The host names are optional. Studio runs SQL, signs in as other users and writes files into the project, so ask for more than a signed-in user.
 - **No requests from other sites**: Studio refuses any request (GETs included) marked `Sec-Fetch-Site: cross-site` or carrying an `Origin` that isn't a local host, so a web page you visit can't read or drive Studio. `Access-Control-*` headers added by your app's CORS middleware are removed from Studio responses.
-- **Impersonation stays in your browser**: it is kept in a signed cookie for one hour and applies only to the browser that started it, not to everyone using the dev server.
-- **CSRF header guard**: All `POST` Studio API calls (`db/query`, `env/reveal`, `queue/*`, `impersonation/*`, `ui/*`, `profiler/clear`, `live/notify`) require `X-Lyn-Studio: 1` from the same site.
-- **Automatic secret redaction**: Environment keys and JSON body fields matching `SECRET`, `TOKEN`, `PASS`, `PWD`, `KEY`, `CREDENTIAL`, `AUTH`, `PRIVATE`, `DSN`, `DATABASE_URL`, `CONNECTION`, `SALT`, `SIGN`, `COOKIE`, `SESSION`, or `CERT` — plus credentials inside `scheme://user:pass@host` URLs — are masked with `••••••••` (in the Environment view, only the middle of a secret is hidden; see above).
+- **Impersonation stays in your browser**: it is kept in a signed cookie for one hour and applies only to the browser that started it, not to everyone using the dev server. It ends when the account is deleted.
+- **CSRF header guard**: Everything that changes something takes only `POST` with `X-Lyn-Studio: 1` from the same site. A body that isn't a JSON object is a `400`, and a field of the wrong type a `422` that names it; `allowWrite` and `force` are on only for `true`.
+- **Automatic secret redaction**: Environment keys and JSON body fields matching `SECRET`, `TOKEN`, `PASS`, `PWD`, `KEY`, `CREDENTIAL`, `AUTH`, `PRIVATE`, `DSN`, `DATABASE_URL`, `CONNECTION`, `SALT`, `SIGN`, `COOKIE`, `SESSION`, or `CERT` — plus credentials inside `scheme://user:pass@host` URLs — are masked with `••••••••` (in the Environment view, only the middle of a secret is hidden).
 
 ### Who Counts as This Computer
 
 Studio, hot reload (`/_lyn/hmr`), the Admin Console without a sign-in and its quick sign-in answer only a visitor at this computer:
 
 - the connection comes from `127.x.x.x` or `::1`, **and**
-- every address in the headers that tunnels and proxies send is this computer's too: `X-Forwarded-For`, `X-Real-IP`, `CF-Connecting-IP`, `True-Client-IP`, `X-Client-IP`, `X-Cluster-Client-IP`, `Fly-Client-IP`, `Forwarded`, and other names that end like these. A value that isn't an address counts as someone else. `X-Forwarded-Host`, if sent, must be a local name or the same as `Host`.
+- every address in the headers that tunnels and proxies send is this computer's too: `X-Forwarded-For`, `X-Real-IP`, `CF-Connecting-IP`, `True-Client-IP`, `X-Client-IP`, `X-Cluster-Client-IP`, `Fly-Client-IP`, `Forwarded`, and other names that end like these. A value that isn't an address counts as someone else. `X-Forwarded-Host` and the `host=` of `Forwarded`, if sent, must be a local name or the same as `Host`.
 
 A tunnel such as ngrok or cloudflared connects from `127.0.0.1` for visitors anywhere, and these headers tell. A header never makes a visitor local, and `trusted_proxies` plays no part in this.
 
@@ -77,10 +92,10 @@ Saving a `.lyncs` file during `./bin/lyncs serve` updates your running server an
 
 ### What Happens Step-by-Step When You Save a `.lyncs` File
 
-1. **Change detection**: `LynProject.ReloadIfChanged()` compares file modification timestamps across `ui/**/*.lyncs`.
-2. **In-process Roslyn compilation**: `RoslynCompiler.Compile(...)` compiles all `.lyncs` files (plus `src/*.cs`) in memory using the .NET SDK's `Microsoft.CodeAnalysis.CSharp.dll` into a fresh `CollectibleContext` (`AssemblyLoadContext(isCollectible: true)`).
-3. **Zero-leak unload**: The previous `AssemblyLoadContext` is unloaded cleanly (`prev.Unload()`), freeing old compiled types, and `Project.VersionHash` updates (exposed at `GET /_lyn/hmr` as `{ "version": "..." }`, in development and [at this computer](#who-counts-as-this-computer) only).
-4. **In-place browser swap (`hmr.js`)**: In development (`Config.Dev == true`), `BrowserRuntime` automatically loads `nav.js` and `hmr.js`. When a change arrives:
+1. **Change detection**: `LynProject.ReloadIfChanged()` compares file modification timestamps across the source folders, `app/` and the migrations. (`lyn.json` is read once: restart `serve` after changing it.)
+2. **In-process Roslyn compilation**: `RoslynCompiler.Compile(...)` compiles all `.lyncs` files (plus the C# files of `app/`) in memory using the .NET SDK's `Microsoft.CodeAnalysis.CSharp.dll` into a fresh `CollectibleContext` (`AssemblyLoadContext(isCollectible: true)`).
+3. **Zero-leak unload**: The previous `AssemblyLoadContext` is unloaded cleanly (`prev.Unload()`), freeing old compiled types, and the fingerprint at `GET /_lyn/hmr` changes (`{ "code": "...", "css": "..." }`; in development and [at this computer](#who-counts-as-this-computer) only).
+4. **In-place browser swap (`hmr.js`)**: A page rendered for you in development carries `<meta name="lyn-hmr" content="/_lyn/hmr">` and `hmr.js`, which asks for the fingerprint twice a second while the tab is visible. When it changes:
    - **Island state is preserved**: Each interactive island's current state is captured by component name and page position. Any state variable whose key still exists and kept the same JSON shape (e.g. counter value, typed draft text, open tab) is restored automatically; brand-new state variables start at their new initial values.
    - **Shared `context()` and scroll position stay intact**: Your dark mode toggle, open drawer, and scroll offset (`scrollX`, `scrollY`) remain right where you left them.
    - **CSS-only edits reload styles in place**: Changing a stylesheet in `public/` refreshes `<link rel="stylesheet">` URLs without replacing the DOM.

@@ -316,6 +316,22 @@ A security fix for development servers that others can reach (`--host 0.0.0.0`, 
 
 ---
 
+## 14. Upgrading: Standard Project Layout, Studio and Admin Console (after v0.8.1)
+
+Studio, the Admin Console, the project layout and `lyn.json` are now the same as in every other Lyn port. Existing projects keep working; [Project structure](project-structure.md#upgrading-an-existing-project) says how to move one to the standard layout. What behaves differently:
+
+- **`lyncs serve`** listens on port 8080 (it was 8085) unless `--port` or `"port"` says another.
+- **`lyncs migrate:rollback`** undoes the last batch: everything the last `migrate` ran. `--step=1` undoes one migration.
+- **`lyn.json`**: a file that isn't a JSON object, or a wrong `"sources"` or `"bootstrap"`, stops the app. Another key with a wrong value is named and ignored.
+- **`lyncs new`** refuses a folder that already has files.
+- **The Admin Console in development** asks for a sign-in when the app has accounts (a `users` table or `LynAuth.RegisterUsers`); it offers the quick sign-in. Without accounts it opens as before.
+- **The console's and Studio's APIs** no longer convert values: a field of the wrong type is a `422`, and `allowWrite` is on only for `true`.
+- **Studio** answers visitors it refuses with `403` (it was `404`), and shows the variables of `.env` only, not the process environment's. The live hub has no tab any more; `GET /_lyn/studio/api/live` still answers.
+- **Hot reload** starts by itself in the browser, as these docs always said.
+- **`APP_KEY`** signs sessions when `LYN_APP_SECRET` isn't set.
+
+---
+
 ## Common Mistakes & Troubleshooting
 
 **Every user was signed out after upgrading**

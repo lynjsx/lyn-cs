@@ -58,8 +58,9 @@ To inspect your installed version or print help:
 | `lyncs ui:list` | — | List built-in UI Kit components |
 | `lyncs ui:add <Name> [dir]` | — | Copy a UI Kit component into `ui/components/` (`--force`) |
 | `lyncs ui:add <owner/repo>:<path> [dir]` | — | Install a component from a GitHub repository, pinned to its commit in `lyn-ui.lock.json` (`--branch=main`, `--force`) |
-| `lyncs ui:export <Component or file> [dir]` | — | Export one component as `<name>.lyn-ui.json` (`--out`, `--name`, `--version`, `--author`, `--description`, `--tags`) |
-| `lyncs ui:install <bundle> [dir]` | — | Install the components of a `.lyn-ui.json` into `ui/components/` (`--force`) |
+| `lyncs ui:export <Component or file> [dir]` | — | Export one component as `dist/ui/<name>.lyn-ui.json` (`--out`, `--name`, `--version`, `--author`, `--description`, `--tags`) |
+| `lyncs ui:export <bundle.json> [dir]` | — | Export all of `ui/components/*.lyncs` into one bundle |
+| `lyncs ui:install <bundle.json> [dir]` | — | Install the components of either bundle into `ui/components/` (`--force`) |
 | `lyncs queue:work [dir]` | — | Load the app and work its queue until Ctrl+C (`--stop-when-empty`, `--once`, `--sleep=ms`, `--max-jobs=N`, `--lease=s`) |
 | `lyncs queue:status [dir]` | — | Print JSON queue statistics (`queued`, `running`, `completed`, `failed`) |
 | `lyncs queue:failed [dir]` | — | Print JSON list of dead-letter failed jobs |
@@ -238,11 +239,12 @@ See [Pre-Built UI Components](ui-components.md) for full prop references.
 # Install one from a GitHub repository; lyn-ui.lock.json records the commit
 ./bin/lyncs ui:add acme/ui:components/Card.lyncs my-app
 
-# Package a component as badge.lyn-ui.json to share it
-./bin/lyncs ui:export Badge my-app --author="Ada" --version=1.0.0
+# Package a component as Badge.lyn-ui.json to share it, or all of them as one bundle
+./bin/lyncs ui:export Badge my-app --author="Ada" --version=1.0.0 --out=Badge.lyn-ui.json
+./bin/lyncs ui:export team-kit.json my-app
 
 # Install a bundle into another project
-./bin/lyncs ui:install badge.lyn-ui.json other-app
+./bin/lyncs ui:install Badge.lyn-ui.json other-app
 ```
 
 ---

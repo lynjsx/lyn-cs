@@ -180,7 +180,7 @@ You can also implement `ILiveTransport` (`Publish` and `Poll`) to plug in Postgr
 | `hub.Channel(pattern, guard)` | Allows `pattern` (`"orders"` or `"orders:*"`) and attaches a `(channel, user) => bool` guard |
 | `hub.Authorize(check)` | Sets fallback global `(channel, user) => bool` authorizer |
 | `hub.UseRedis(...)` / `hub.UseMercure(...)` / `hub.UseTransport(...)` | Attaches a multi-node scale-out transport |
-| `hub.Stats()` | Returns `{ cursor, channels, events }` (also displayed in `/_lyn/studio`) |
+| `hub.Stats()` | Returns `{ cursor, channels, events }` (also at `GET /_lyn/studio/api/live` in development) |
 
 ---
 
@@ -204,7 +204,7 @@ Ensure Nginx respects `X-Accel-Buffering: no` (which Lyn sends automatically) or
 
 1. Open `examples/taskboard` in two browser windows side by side (`./bin/lyncs serve --dir examples/taskboard --port 8080`).
 2. Add or drag a task in Window 1 and watch Window 2 update automatically.
-3. Open **Lyn Studio** (`/_lyn/studio`) -> **Overview** and watch `liveCursor` increment each time you move a card.
+3. Open **Lyn Studio** (`/_lyn/studio`) -> **Profiler** and look at a `moveTask` request: the server function that wakes the other window.
 
 ---
 

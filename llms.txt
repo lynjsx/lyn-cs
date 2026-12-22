@@ -18,14 +18,20 @@ Project config (`lyn.json`):
 ```json
 {
   "name": "My App",
-  "ui": "ui",
+  "sources": { "ui": "" },
+  "pages": "ui/pages",
+  "components": "ui/components",
   "public": "public",
   "cache": ".lyn-cache",
   "navigation": "spa",
-  "dev": true,
-  "studio": true
+  "bootstrap": "app/LynStartup.cs",
+  "database": "database/app.sqlite",
+  "migrations": "database/migrations",
+  "port": 8080
 }
 ```
+
+Layout (the same in every Lyn port, `docs/project-structure.md`): `ui/pages`, `ui/components`, `ui/api`, `app/*.cs` (with `app/LynStartup.cs`), `database/migrations`, `public`.
 
 ## Example `.lyncs` Page
 
