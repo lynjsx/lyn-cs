@@ -235,6 +235,20 @@ public static class AppStore
                         AssertEqual(0, Diags(uses).Count, "after saving it: clean");
                         File.WriteAllText(extra, "namespace Lyn.Compiled;\npublic static class Extra { public static string Label() => \"x\"; static int Broken = \"no\"; }\n");
                         AssertEqual(0, Diags(uses).Count, "a helper's own error is not the page's");
+                        File.WriteAllText(extra, "namespace Lyn.Compiled;\npublic static class Extra { public static string Label() => \"x\"; }\n");
+                        if (!OperatingSystem.IsWindows())
+                        {
+                            // a .cs file that can't be read is left out (here: the page then misses Extra)
+                            File.SetUnixFileMode(extra, UnixFileMode.None);
+                            bool unreadable;
+                            try { File.ReadAllText(extra); unreadable = false; } catch (UnauthorizedAccessException) { unreadable = true; }
+                            if (unreadable)
+                            {
+                                var locked = Diags(uses);
+                                AssertTrue(locked.Count == 1 && locked[0]["message"]!.ToString()!.Contains("Extra"), "an unreadable .cs file is skipped (" + Describe(locked) + ")");
+                            }
+                            File.SetUnixFileMode(extra, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+                        }
                     }
                     finally { File.Delete(extra); }
                 });
