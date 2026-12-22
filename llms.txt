@@ -1,6 +1,6 @@
-# Lyn C# (.lyncs · v0.8.0)
+# Lyn C# (.lyncs · v0.8.1)
 
-> Version: v0.8.0 · Canonical: https://lynjsx.com/cs/llms.txt · Pinned: https://lynjsx.com/cs/v0.8.0/llms.txt · Umbrella: https://lynjsx.com/llms.txt
+> Version: v0.8.1 · Canonical: https://lynjsx.com/cs/llms.txt · Pinned: https://lynjsx.com/cs/v0.8.1/llms.txt · Umbrella: https://lynjsx.com/llms.txt
 > Full-stack reactive web framework for C# / .NET with zero external NuGet dependencies and no bundler or Node.js required at runtime. Components are capitalized C# methods returning JSX inside `.lyncs` files, compiled in-process by the local .NET SDK's Roslyn compiler into collectible `AssemblyLoadContext`s. Static components ship 0 bytes of JavaScript; interactive components compile reactive state, derived locals, C# interpolated strings, lambdas, and RPC calls to minimal ES2020 JS backed by tree-shaken `__pe.cs.*` helpers.
 
 ## Quickstart
@@ -72,6 +72,7 @@ public LynNode Home() {
   - URL attributes (`href`, `src`, `action`, `srcset`...) automatically block `javascript:` / `data:text/html` (`about:invalid#lyn-blocked`); `data:image/*` is kept only on image-loading attributes (`src`, `srcset`, `poster`), never on `href`/`action`.
   - A public server function that browser code calls is an HTTP endpoint (`POST /_lyn/rpc`; uncalled, `[Admin]` and `[Route]` functions are not) with CSRF header (`X-Lyn-Rpc: 1`), strict JSON type coercion (`400`), and optional `[Auth]`, `[Permission("key")]`, `[RateLimit(Max = 60, Per = 60)]`, `[Middleware(typeof(MyMw))]`.
   - `app.Admin(...)` is **fail-closed in production** (`Config.Dev == false`) unless `guard`, `ability`, `authenticate`, or `LYN_ADMIN_PASSWORD` / `LYN_ADMIN_PASSWORD_HASH` is configured.
+  - In development, `/_lyn/studio`, `/_lyn/hmr`, the Admin Console without a sign-in and its quick sign-in answer only a visitor at this computer: a loopback connection, and no other computer's address in `X-Forwarded-For`, `X-Real-IP`, `CF-Connecting-IP`, `Forwarded`, ... Raw TCP forwards (`ssh -R`, `ngrok tcp`) can't be detected. The quick sign-in also needs `localhost` or a loopback IP as the Host and no admin password, guard, ability or authenticator.
   - `Page.redirect(url)` stays on the site: local paths, the request's own host, or hosts in `lyn.json` `"redirect_hosts"`; any other host goes to `/`. Use `Page.redirectExternal(url)` (http/https) to leave on purpose, and `Page.RedirectLocal(next, fallback)` for `?next=` values.
   - Validation: with `int`/`integer`/`numeric`/`number`/`float`/`double` in a field's rules, `min`/`max` compare the number (else string length / count). Unknown rules or non-numeric `min`/`max` arguments throw `ArgumentException`.
   - Limits: RPC and JSON bodies over 1 MiB (`max_json_bytes`) and more RPC arguments than parameters are rejected (413 / 400); a body that isn't valid JSON, is nested deeper than 64 levels or isn't an object is a 400 with `{"ok": false, "error": ...}`; a missing/`null` argument of a non-nullable parameter (`string text`) is a 400; a wrong method on a `[Route]` path is a JSON 405 with `Allow`; `[RateLimit]` applies to pages too (429 with `Retry-After`). Components nest at most 256 levels deep (500 for that request). Behind a proxy set `"trusted_proxies"` so `req.ClientIp` is the visitor; HSTS is opt-in (`"hsts": true`).

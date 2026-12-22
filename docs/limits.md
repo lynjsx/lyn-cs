@@ -298,6 +298,20 @@ The browser runtime files Lyn C# shares with Lyn PHP (`call.js`, `components.js`
 - **The browser never makes a `<script>` or `<base>`** (any case, SVG too) or an element for a name that isn't a tag name when an island renders: it renders nothing there and is reported once (`rendering <script>`). Markup that re-renders a `<script>` inside an island's `{cond ? ... : null}` or list should move it out of the island.
 - **A keyed row keeps the focus when it moves**: an input inside a `key={...}` row keeps its focus and caret when the list is reordered.
 - **Hot reload** works with servers that answer `/_lyn/hmr` with a `poll` event as well as with plain JSON.
+
+---
+
+## 13. Upgrading: Development Tools Only at This Computer (v0.8.1)
+
+A security fix for development servers that others can reach (`--host 0.0.0.0`, a tunnel, a proxy). See [Who Counts as This Computer](studio-lsp-testing.md#who-counts-as-this-computer).
+
+- **Studio, `/_lyn/hmr`, the Admin Console without a sign-in and the quick sign-in** look at every common header in which tunnels and proxies name their visitor, not only `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host` and `X-Real-IP`. A proxy on your own computer that names only local addresses is no longer refused.
+- **`/_lyn/hmr` was open to everyone**, in production too. It now answers only you, in development.
+- **Everyone signs in to the Admin Console once more**, in production too: older sessions don't say how they were made.
+- **The quick sign-in** needs `localhost`, `*.localhost` or a loopback address in the address bar (a test must send a `Host`), and is off once a password, `Guard`, `Ability` or `Authenticate` is set. Its sessions work only at this computer and end when a password is set.
+- **`LYN_ADMIN_PASSWORD` is asked for in development as well**, in the console that every app has there. `RequireLogin = false` with `AllowLoopbackDev = true` brings the old behaviour back.
+- **In ASP.NET Core with `UseForwardedHeaders`**, a request whose address the middleware replaced isn't yours any more: open Kestrel's own port in development.
+- **`new LynRequest(..., remoteAddr: null)`** (or `""`) has the address `"unknown"`, which isn't local; it was `127.0.0.1`. A server of your own that passes requests to `LynApp` must give the address that connected. `LynApp.IsLoopback` takes only addresses written in full: not `127.1`, nor a name such as `127.example.com` (`SmtpDriver` no longer sends a password in plain text to one).
 - **Test harnesses with a fake DOM**: SPA navigation waits for each new `<script src>` to load. A fake DOM that never fires a script's `onload` must set `__lyn.loadScript = async (src) => ...` (as `test/js/fake-browser.cjs` and the tests do).
 
 ---

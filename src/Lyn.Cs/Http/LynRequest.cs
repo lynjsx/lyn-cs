@@ -18,13 +18,19 @@ public sealed class LynRequest
     /// <summary>
     /// The client's address: the socket peer, or with a trusted proxy in front (lyn.json "trusted_proxies" /
     /// LYN_TRUSTED_PROXIES) the address that proxy reports in X-Forwarded-For. Rate limits key on this.
-    /// RemoteAddr stays the real peer (Studio and the Admin dev sign-in check that one).
+    /// RemoteAddr stays the one that connected.
     /// </summary>
     public string ClientIp
     {
         get => _clientIp ?? RemoteAddr;
         set => _clientIp = value;
     }
+
+    /// <summary>
+    /// The address that connected, whatever RemoteAddr and ClientIp are set to later: Studio and the other tools for the
+    /// developer at this computer start from this one (LocalVisitor). "unknown" when there is none.
+    /// </summary>
+    internal string PeerAddr { get; set; }
 
     /// <summary>True when the request came over HTTPS: set by the host (ASP.NET Core), or from
     /// X-Forwarded-Proto: https sent by a trusted proxy.</summary>
@@ -54,6 +60,8 @@ public sealed class LynRequest
     private const int MaxBoundaryLength = 70;
     private const int MaxPartHeaderBytes = 16 * 1024;
 
+    /// <param name="remoteAddr">The address that connected. A server that passes requests on to LynApp must give it: the
+    /// default is for requests made in this process (tests), and null or "" means nobody knows it, which isn't local.</param>
     public LynRequest(
         string method,
         string path,
@@ -84,7 +92,7 @@ public sealed class LynRequest
             foreach (var kv in headers) Headers[kv.Key] = kv.Value;
         }
         RawBytes = rawBytes ?? Array.Empty<byte>();
-        RemoteAddr = string.IsNullOrWhiteSpace(remoteAddr) ? "127.0.0.1" : remoteAddr;
+        RemoteAddr = PeerAddr = string.IsNullOrWhiteSpace(remoteAddr) ? "unknown" : remoteAddr;
         User = user;
     }
 

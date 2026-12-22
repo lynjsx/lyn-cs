@@ -7,7 +7,7 @@ Write reactive UI components as typed C# methods with JSX-style markup (`.lyncs`
 - **LynJSX Ecosystem Umbrella**: https://lynjsx.com (Lyn PHP, Lyn Ruby, Lyn Go, Lyn Perl, Lyn Python, Lyn Java, **Lyn C#**)
 - **Website & Docs**: https://lynjsx.com/cs · https://lynjsx.com/cs/docs · https://lynjsx.com/cs/docs/snippets · [llms.txt](llms.txt) (https://lynjsx.com/cs/llms.txt)
 - **Repository**: https://github.com/lynjsx/lyn-cs
-- **NuGet / CLI**: `Lyn.Cs` & `Lyn.Cs.Cli` (`lyncs`)
+- **Library / CLI**: `Lyn.Cs` & `Lyn.Cs.Cli` (`lyncs`), from this repository; not on NuGet
 
 ```csharp
 // ui/pages/index.lyncs
@@ -97,7 +97,7 @@ Try any of the included standard showcase apps right now (each ships with **Lyn 
 - **Caching, Uploads, Storage & Mail**: `LynCache` (`MemoryStore`, `FileStore`, pure-C# TCP RESP2 `RedisStore`), `UploadedFile` with magic-byte MIME sniffing, traversal-safe `LocalDisk` + HMAC signed `TemporaryUrl`, pure-C# AWS SigV4 `S3Disk` (S3/R2/MinIO), and `LynMail` (pure-C# TCP `SmtpDriver` with STARTTLS/SSL + `HttpApiDriver` for Resend/Postmark + `.lyncs` component HTML emails + `Fake()`).
 - **Auth, OAuth 2.0 PKCE, Validation & Middleware**: `LynAuth` (PBKDF2-HMAC-SHA256 600k iterations + `NeedsRehash`, HMAC sessions with expiry, revocable Bearer tokens + `FileTokenRevocations`, tokens bound to one purpose (`SignToken`/`VerifyToken`), CSRF, Gates, OAuth 2.0 PKCE `S256` for GitHub/Google/Discord/Microsoft), `Validator.Validate()` (HTTP `422`), `[Auth]`, `[RateLimit]`, `[Middleware]`, `CorsMiddleware`, and `SecurityHeadersMiddleware`.
 - **Application Admin Console (`/_lyn/admin`) & Granular RBAC**: enable `app.Admin(...)` (fail-closed in production without an auth guard) to auto-discover `[Admin]` endpoints/RPCs and `AdminGroups`/`AdminRegistry` handlers into grouped tabbed workspaces with 9 renderers (`table`, `stats`, `chart`, `log`, `detail`, `form`, `import` CSV, `action`, `custom`), built-in Login + Localhost Quick Sign-In, interactive CSV Import/Export, and **Granular RBAC Permission Objects** auto-discovered from `<div permission="key">`, `[Permission("key")]`, `isAllowed("key")`, and `Permissions.Define(...)` — with Roles, User Groups, wildcards (`*`, `tasks.*`, `a|b`), SSR stripping (never leaks `permission=` to HTML), and `<meta name="lyn-permissions">` hydration.
-- **Lyn Studio (`/_lyn/studio`) & Dev Error Page**: loopback-protected dev dashboard with Overview, Routes, RPC Playground, a component graph (props, what renders what, and who reads or writes each context), Impersonation, RBAC/Permissions Inspector, Queue Monitor, and `.lyncs`-line-mapped error overlays.
+- **Lyn Studio (`/_lyn/studio`) & Dev Error Page**: dev dashboard only for you, at this computer, with Overview, Routes, RPC Playground, a component graph (props, what renders what, and who reads or writes each context), Impersonation, RBAC/Permissions Inspector, Queue Monitor, and `.lyncs`-line-mapped error overlays.
 - **Testing & ASP.NET Core / Razor Integration**: `LynAppTester` (`ActingAs`, `Rpc`, `PostMultipart`, fluent assertions), `BrowserSession` (offline headless Node.js DOM hydration + DnD + zero-error assertions), and `AspNetCoreAdapter` (embed `.lyncs` islands into existing ASP.NET Core Minimal APIs, MVC, or Razor Pages with `@Html.Raw(lyn.Render("TaskBoard"))`).
 
 ---

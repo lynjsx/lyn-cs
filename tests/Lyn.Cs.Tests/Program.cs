@@ -18,6 +18,7 @@ foreach (var (name, run) in new (string, Action)[]
     ("DemoAppsTests", DemoAppsTests.Run),
     ("CommonHardeningTests", CommonHardeningTests.Run),
     ("HardeningRound2Tests", HardeningRound2Tests.Run),
+    ("LocalVisitorTests", LocalVisitorTests.Run),
     ("DocChallengeTests", DocChallengeTests.Run),
     ("ConditionsTests", ConditionsTests.Run),
     ("AlignTests", AlignTests.Run),

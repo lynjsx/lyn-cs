@@ -64,6 +64,7 @@ public sealed class AspNetCoreAdapter
         // No address (a Unix socket, a test host) is not the local machine: "127.0.0.1" would open the dev tools to it
         string remoteIp = connection?.GetType().GetProperty("RemoteIpAddress")?.GetValue(connection)?.ToString() ?? "unknown";
         var lynReq = new LynRequest(method, path, rawQs, headers, bodyBytes, remoteIp, currentUser);
+        lynReq.PeerAddr = ConnectedAddress(ctxType.GetProperty("Features")?.GetValue(httpContext)) ?? lynReq.RemoteAddr;
         if (reqType.GetProperty("IsHttps")?.GetValue(request) is bool https && https) lynReq.IsHttps = true;
         var lynRes = App.Handle(lynReq);
 
@@ -91,6 +92,21 @@ public sealed class AspNetCoreAdapter
                 await outStream.WriteAsync(lynRes.BodyBytes, aborted);
         }
         return true;
+    }
+
+    /// <summary>
+    /// The address of the socket, which Kestrel knows whatever a middleware has put in Connection.RemoteIpAddress since
+    /// (forwarded headers, an app's own X-Real-IP code). "unknown" for a Unix socket; null on a server that doesn't tell.
+    /// </summary>
+    private static string? ConnectedAddress(object? features)
+    {
+        const string name = "Microsoft.AspNetCore.Connections.Features.IConnectionEndPointFeature";
+        Type? feature = Type.GetType(name + ", Microsoft.AspNetCore.Connections.Abstractions");
+        var indexer = features?.GetType().GetInterfaces()
+            .FirstOrDefault(i => i.FullName == "Microsoft.AspNetCore.Http.Features.IFeatureCollection")?.GetProperty("Item");
+        object? found = feature is null ? null : indexer?.GetValue(features, new object[] { feature });
+        if (found is null) return null;
+        return feature!.GetProperty("RemoteEndPoint")?.GetValue(found) is System.Net.IPEndPoint peer ? peer.Address.ToString() : "unknown";
     }
 
     /// <summary>

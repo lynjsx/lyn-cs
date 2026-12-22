@@ -467,7 +467,7 @@ With a trusted proxy in front:
 | --- | --- |
 | `req.ClientIp` | The visitor's IP, read from `X-Forwarded-For` right to left, skipping your own trusted proxies (or `X-Real-IP` if there is no `X-Forwarded-For`). `[RateLimit]` and the Admin login limit use this |
 | `req.IsHttps` | `true` when the proxy says `X-Forwarded-Proto: https` (or ASP.NET Core saw HTTPS directly). Decides `Secure` cookies and HSTS |
-| `req.RemoteAddr` | Always the machine that actually connected (the proxy). Studio and Admin's localhost sign-in check this one |
+| `req.RemoteAddr` | Always the machine that actually connected (the proxy). `trusted_proxies` doesn't decide [who may open Studio](studio-lsp-testing.md#who-counts-as-this-computer) |
 
 > **If you skip this step** behind a proxy: all visitors share the proxy's IP, so one busy user can use up everyone's `[RateLimit]`, and Lyn doesn't know the site is on HTTPS. Never list a range that ordinary visitors can connect from.
 

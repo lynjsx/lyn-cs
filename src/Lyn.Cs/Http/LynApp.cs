@@ -41,8 +41,6 @@ public sealed class LynApp
     };
 
     private static readonly Regex AssetRe = new(@"^/_lyn/assets/([A-Za-z0-9_-]+)\.js\z", RegexOptions.Compiled);
-    private static readonly Regex LoopbackV4Re = new(@"^127\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\z", RegexOptions.Compiled);
-    private static readonly string[] ProxyHeaders = { "forwarded", "x-forwarded-for", "x-forwarded-host", "x-real-ip" };
 
     public LynConfig Config { get; }
     public LynProject Project { get; }
@@ -276,34 +274,14 @@ public sealed class LynApp
         return res.SanitizeHeaders();
     }
 
-    public static bool IsLoopback(string? ip)
-    {
-        if (string.IsNullOrWhiteSpace(ip)) return false;
-        string a = ip.Trim();
-        if (a.StartsWith('[') && a.EndsWith(']')) a = a[1..^1];
-        return a.StartsWith("127.", StringComparison.Ordinal)
-            || a is "::1" or "0:0:0:0:0:0:0:1" or "localhost"
-            || a.StartsWith("::ffff:127.", StringComparison.OrdinalIgnoreCase);
-    }
+    /// <summary>Whether an address is this computer's. It doesn't say where a request's visitor is: a tunnel or proxy on
+    /// this computer connects from 127.0.0.1 too.</summary>
+    public static bool IsLoopback(string? ip) => LocalVisitor.IsLoopback(ip);
 
     public static bool IsLocalHostHeader(string? hostHeader, List<string>? extra = null)
     {
         if (hostHeader is null) return true;
-        string h = hostHeader.Trim().ToLowerInvariant();
-        if (h.StartsWith('['))
-        {
-            int end = h.IndexOf(']');
-            h = end > 0 ? h[1..end] : h;
-        }
-        else
-        {
-            int colon = h.LastIndexOf(':');
-            if (colon >= 0 && h.IndexOf(':') == colon) h = h[..colon];
-        }
-        if (h.EndsWith('.')) h = h[..^1];
-        if (h is "localhost" or "::1" or "0:0:0:0:0:0:0:1" || h.EndsWith(".localhost", StringComparison.Ordinal)) return true;
-        if (LoopbackV4Re.IsMatch(h)) return true;
-        return extra is not null && extra.Contains(h);
+        return LocalVisitor.IsLocalHost(hostHeader) || (extra is not null && extra.Contains(LocalVisitor.HostName(hostHeader)));
     }
 
     private bool IsCrossSite(LynRequest req)
@@ -340,14 +318,17 @@ public sealed class LynApp
     private static LynResponse Forbidden(string msg) =>
         LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = msg }, 403);
 
-    private bool StudioAllowed(LynRequest req)
+    private bool StudioAllowed(LynRequest req) => Config.StudioEnabled() && (Config.StudioRemote || IsDeveloper(req));
+
+    /// <summary>
+    /// Whether the developer at this computer asks (see LocalVisitor), under a local name (DNS rebinding sends the other
+    /// site's) and not through another site's page.
+    /// </summary>
+    private bool IsDeveloper(LynRequest req)
     {
-        if (!Config.StudioEnabled()) return false;
-        if (Config.StudioRemote) return true;
-        if (!IsLoopback(req.RemoteAddr)) return false;
-        foreach (string h in ProxyHeaders) if (req.Header(h) is not null) return false;
+        if (!Config.Dev || LynConfig.IsProductionEnv() || !LocalVisitor.IsLocal(req)) return false;
         if (!IsLocalHostHeader(req.Header("host"), Config.StudioHosts)) return false;
-        // Another site's page (a fetch, an <img>, a form) never reaches Studio, GETs included
+        // Another site's page (a fetch, an <img>, a form) never gets there, GETs included
         string? site = req.Header("sec-fetch-site");
         if (site is not null && site.Trim().Equals("cross-site", StringComparison.OrdinalIgnoreCase)) return false;
         string? origin = req.Header("origin");
@@ -405,7 +386,7 @@ public sealed class LynApp
             }, Encoding.UTF8.GetBytes(js));
         }
 
-        if (path == "/_lyn/hmr")
+        if (path == "/_lyn/hmr" && IsDeveloper(req))
         {
             return LynResponse.Json(
                 new Dictionary<string, object?> { ["version"] = Project.VersionHash },

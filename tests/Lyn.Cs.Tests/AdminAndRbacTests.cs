@@ -136,8 +136,9 @@ public LynNode Dashboard() {
                     AssertEqual(true, chk!["allowed"]);
 
                     // Built-in login & localhost dev quick sign-in
-                    tester.Get("/_lyn/admin/login").AssertOk().AssertSee("Quick Admin Sign-In");
-                    var devLogin = tester.AdminPost("/api/dev-login", new Dictionary<string, object?> { ["userId"] = "1" }).AssertOk().Json();
+                    var here = new Dictionary<string, string> { ["Host"] = "localhost:8085", ["X-Lyn-Admin"] = "1" };
+                    tester.Get("/_lyn/admin/login", here).AssertOk().AssertSee("Quick Admin Sign-In");
+                    var devLogin = tester.PostJson("/_lyn/admin/api/dev-login", new Dictionary<string, object?> { ["userId"] = "1" }, here).AssertOk().Json();
                     AssertEqual(true, devLogin["ok"]);
                     tester.AdminPost("/api/logout", new Dictionary<string, object?>()).AssertOk();
                 });

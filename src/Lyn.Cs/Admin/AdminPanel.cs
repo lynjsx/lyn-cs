@@ -35,7 +35,6 @@ public sealed class AdminPanel
     {
         "admin", "super", "superadmin", "super_admin", "owner"
     };
-    private static readonly string[] ProxyHeaders = { "forwarded", "x-forwarded-for", "x-forwarded-host", "x-real-ip" };
     private static readonly ConcurrentDictionary<string, Queue<long>> LoginAttempts = new(StringComparer.Ordinal);
     // Failed sign-ins per account, whatever address they came from
     private static readonly ConcurrentDictionary<string, Queue<long>> AccountFailures = new(StringComparer.Ordinal);
@@ -117,6 +116,11 @@ public sealed class AdminPanel
             // Only a token minted for the Admin cookie: an app session or a Bearer API token is refused
             var decoded = LynAuth.VerifyToken(LynAuth.AdminPurpose, token);
             if (decoded is null) return null;
+            // A quick sign-in counts only where, and while, it could be made. A session that doesn't say how it was made
+            // (before v0.8.1) may be one, so it is over
+            decoded.Remove(MadeByClaim, out object? madeBy);
+            if (madeBy as string is not (MadeByPassword or MadeByQuickSignIn)) return null;
+            if (madeBy as string == MadeByQuickSignIn && !QuickSignInAllowed(req!)) return null;
             if (decoded.GetValueOrDefault(AccountClaim) is not string fingerprint) return NormalizeUser(decoded);
 
             // Signed in with a stored account: look it up again, so a deleted account, a changed password or a lowered
@@ -130,6 +134,12 @@ public sealed class AdminPanel
     }
 
     private const string AccountClaim = "_account";
+    private const string MadeByClaim = "_made_by";
+    private const string MadeByPassword = "password";
+    private const string MadeByQuickSignIn = "quick";
+
+    private static string SessionToken(Dictionary<string, object?> claims, string madeBy) =>
+        LynAuth.SignToken(LynAuth.AdminPurpose, new Dictionary<string, object?>(claims) { [MadeByClaim] = madeBy }, SessionTtlSeconds);
 
     public LynResponse Handle(LynRequest req)
     {
@@ -838,7 +848,7 @@ public sealed class AdminPanel
         if (!isAdmin)
             return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = "Forbidden" }, 403);
 
-        string token = LynAuth.SignToken(LynAuth.AdminPurpose, claims ?? user, SessionTtlSeconds);
+        string token = SessionToken(claims ?? user, MadeByPassword);
         return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = true, ["user"] = user })
             .WithCookie(SessionCookie, token, (int)SessionTtlSeconds, "/", httpOnly: true, secure: LynResponse.SecureCookieFor(req), sameSite: "Lax");
     }
@@ -847,8 +857,8 @@ public sealed class AdminPanel
     {
         if (req.Method != "POST")
             return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = "Method Not Allowed" }, 405);
-        if (!IsLocalDevRequest(req))
-            return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = "Localhost quick sign-in is disabled outside local development" }, 403);
+        if (!QuickSignInAllowed(req))
+            return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = "Localhost quick sign-in is disabled outside local development, and when an admin password, guard, ability or authenticator is set" + LocalVisitor.Reason(req) }, 403);
 
         var body = req.JsonMap();
         string userId = Str(body.GetValueOrDefault("id") ?? body.GetValueOrDefault("userId")).Trim();
@@ -859,7 +869,7 @@ public sealed class AdminPanel
         if (chosen is null)
             return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = "Admin account not found" }, 404);
 
-        string token = LynAuth.SignToken(LynAuth.AdminPurpose, chosen, SessionTtlSeconds);
+        string token = SessionToken(chosen, MadeByQuickSignIn);
         return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = true, ["user"] = chosen })
             .WithCookie(SessionCookie, token, (int)SessionTtlSeconds, "/", httpOnly: true, secure: LynResponse.SecureCookieFor(req), sameSite: "Lax");
     }
@@ -980,11 +990,16 @@ public sealed class AdminPanel
 
     private bool IsLocalDevRequest(LynRequest req)
     {
-        if (LynConfig.IsProductionEnv() || !_project.Config.Dev) return false;
-        if (!LynApp.IsLoopback(req.RemoteAddr)) return false;
-        foreach (string h in ProxyHeaders) if (req.Header(h) is not null) return false;
+        if (LynConfig.IsProductionEnv() || !_project.Config.Dev || !LocalVisitor.IsLocal(req)) return false;
         return LynApp.IsLocalHostHeader(req.Header("host"), _project.Config.StudioHosts);
     }
+
+    /// <summary>
+    /// Signing in without a password: only while nothing else says who may come in, and only at localhost or a loopback
+    /// address. A name in studio_hosts or LYN_ADMIN_HOSTS doesn't do: a tunnel's name is one.
+    /// </summary>
+    private bool QuickSignInAllowed(LynRequest req) =>
+        !HasExplicitAuth() && IsLocalDevRequest(req) && LocalVisitor.IsLocalHost(req.Header("host"));
 
     private List<Dictionary<string, object?>> DevAdminAccounts() =>
         RbacUsers().Where(u => AdminRoles.Contains(Str(u.GetValueOrDefault("role")))).ToList();
@@ -1027,7 +1042,8 @@ public sealed class AdminPanel
             return null;
         }
 
-        bool mustLogin = _cfg.RequireLogin ?? (HasExplicitAuth() && !_cfg.AllowLoopbackDev);
+        // (a password that is set is asked for, also by the console every app has in development)
+        bool mustLogin = _cfg.RequireLogin ?? (HasEnvCredentials() || (HasExplicitAuth() && !_cfg.AllowLoopbackDev));
         // Being signed in to the app doesn't make someone an admin: without an Ability that says who is, it takes the
         // console's own session (Authenticate, LYN_ADMIN_PASSWORD, an admin account) or local development
         bool admitted = string.IsNullOrEmpty(_cfg.Ability) ? isAdminSession : activeUser is not null;
@@ -1099,7 +1115,7 @@ public sealed class AdminPanel
         const string extSvg = "<svg class=\"ico\" width=\"12\" height=\"12\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6\"/><polyline points=\"15 3 21 3 21 9\"/><line x1=\"10\" y1=\"14\" x2=\"21\" y2=\"3\"/></svg>";
         string studioLink = studioUrl.Length > 0 ? $"<a class=\"pill\" href=\"{LynProject.EscHtml(studioUrl)}\"><span>Studio</span>{extSvg}</a>" : "";
         string devPicker = "";
-        if (IsLocalDevRequest(req))
+        if (QuickSignInAllowed(req))
         {
             const string shieldSvg = "<svg class=\"ico\" width=\"13\" height=\"13\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z\"/></svg>";
             var admins = DevAdminAccounts();

@@ -57,7 +57,7 @@ dotnet build src/Lyn.Cs.Cli/Lyn.Cs.Cli.csproj -c Release
 Expected output:
 
 ```text
-lyn-cs 0.8.0 (.NET 11.0.0)
+lyn-cs 0.8.1 (.NET 11.0.0)
 ```
 
 If you prefer not to use `./bin/lyncs`, you can also run any command directly with `dotnet run --project src/Lyn.Cs.Cli -- <command>`.
@@ -110,7 +110,7 @@ Start the development server:
 Expected terminal output:
 
 ```text
-Lyn C# 0.8.0 serving /path/to/lyn-cs/hello-lyn (.NET 11.0.0)
+Lyn C# 0.8.1 serving /path/to/lyn-cs/hello-lyn (.NET 11.0.0)
   App:           http://127.0.0.1:8085/
   Studio:        http://127.0.0.1:8085/_lyn/studio (loopback clients only)
   Lyn Admin UI:  http://127.0.0.1:8085/_lyn/admin
@@ -374,8 +374,8 @@ Every setting below is loaded by `LynConfig.Load(dir)` (all paths are relative t
 | `asset_base` | `string` | `"/_lyn/assets"` | URL prefix serving Lyn's browser runtime modules |
 | `dev` | `bool` | `true` | Enables hot reload and detailed error overlays; forced `false` in production env |
 | `studio` | `bool` | `true` | Enables `/_lyn/studio` in dev mode; forced `false` in production env |
-| `studio_remote` | `bool` | `false` | Allows non-loopback Studio access in dev (keep `false` unless behind a trusted tunnel) |
-| `studio_hosts` | `string[]` | `[]` | Extra allowed `Host` header names for Studio and local dev admin |
+| `studio_remote` | `bool` | `false` | Opens Studio in dev to everyone who can reach the server, not only [this computer](studio-lsp-testing.md#who-counts-as-this-computer) (keep `false` unless nobody else can) |
+| `studio_hosts` | `string[]` | `[]` | Extra allowed `Host` header names for Studio and local dev admin (not for the quick admin sign-in) |
 | `csrf` | `bool` | `true` | Enforces same-site `Sec-Fetch-Site`/`Origin` and `X-Lyn-Rpc` CSRF checks |
 | `service_only` | `bool` | `false` | Restricts node to signed microservice RPCs (`LYN_SERVICE_SECRET` required) |
 | `max_body_bytes` | `long` | `10485760` | Maximum HTTP request body size in bytes (default 10 MB; oversized returns HTTP `413`). Applies to uploads and forms |
