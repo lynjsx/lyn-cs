@@ -10,8 +10,8 @@
 # raise it when the number goes up.
 set -euo pipefail
 
-MIN_LINE=83 # the whole library, in percent of lines
-MIN_TOOLS=90 # Studio, the Admin Console, lyn.json and lyncs new, the UI kit and its generator (TOOLS below)
+MIN_LINE=90 # the whole library, in percent of lines
+MIN_TOOLS=95 # Studio, the Admin Console, lyn.json and lyncs new, the UI kit and its generator (TOOLS below)
 TOOLS='^(Studio/|Admin/|Ui/|LynStudio|LynConfig|AdminMetadata|Permissions|LynProject|Cli/AppScaffold|Db/LynDb\.Studio|Http/LocalVisitor)'
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
