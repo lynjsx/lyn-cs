@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Reflection;
 using System.Security.Cryptography;
@@ -293,7 +294,7 @@ internal sealed class Activity
     private void Remember(string task, Noted run, IReadOnlyCollection<string> tasks)
     {
         using var held = LockSoon(At("schedule.lock"));
-        if (held is null) return; // the task isn't held up for this
+        if (held is null) return;
         var (_, dead, gone) = Marks();
         var all = Newest(Newest(LastRuns(), dead), new() { [task] = run });
         Write(At("schedule.json"), all.Where(e => tasks.Contains(e.Key)).ToDictionary(e => e.Key, e => (object?)new Dictionary<string, object?>
@@ -362,13 +363,13 @@ internal sealed class Activity
         catch (IOException e) when (e is not (DirectoryNotFoundException or FileNotFoundException or PathTooLongException)) { return null; }
     }
 
-    /// <summary>As <see cref="Lock"/>, tried for at most 100 ms.</summary>
+    /// <summary>As <see cref="Lock"/>, tried for half a second: enough on a busy computer, and the task isn't held up for longer.</summary>
     private static FileStream? LockSoon(string file)
     {
-        for (int left = 20; ; left--)
+        for (var watch = Stopwatch.StartNew(); ;)
         {
             if (Lock(file) is { } held) return held;
-            if (left == 0) return null;
+            if (watch.ElapsedMilliseconds >= 500) return null;
             Thread.Sleep(5);
         }
     }

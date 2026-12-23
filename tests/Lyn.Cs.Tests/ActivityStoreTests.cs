@@ -475,6 +475,22 @@ public static class ActivityStoreTests
         store.RunStarted(keys[0])!.Ended(Ended(at), keys);
         AssertEqual(1, store.Runs().Count, "a file that can't be read is replaced");
 
+        // Another process has the list for a moment, or for longer than a task is held up for
+        var brief = store.RunStarted(keys[1])!;
+        var list = Activity.Lock(Path.Combine(cache, "studio", "schedule.lock"))!;
+        var other = new Thread(() => { Thread.Sleep(200); list.Dispose(); });
+        other.Start();
+        brief.Ended(Ended(at), keys);
+        other.Join();
+        AssertEqual("ran", store.Runs()[keys[1]].Last?.Status, "a run that ended meanwhile is noted all the same");
+        using (Activity.Lock(Path.Combine(cache, "studio", "schedule.lock")))
+        {
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            store.RunStarted(keys[2])!.Ended(Ended(at), keys);
+            AssertTrue(watch.ElapsedMilliseconds < 5000, "the task isn't held up");
+        }
+        AssertTrue(!store.Runs().ContainsKey(keys[2]), "and goes without");
+
         // Many tasks that end at once
         var many = Enumerable.Range(0, 12).Select(i => i.ToString("x40")).ToList();
         Parallel.ForEach(many, new ParallelOptions { MaxDegreeOfParallelism = 12 }, key => store.RunStarted(key)?.Ended(Ended(at), many));
