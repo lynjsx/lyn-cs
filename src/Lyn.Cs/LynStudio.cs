@@ -573,7 +573,12 @@ public sealed class LynStudio
         if (problem is not null && body.GetValueOrDefault("allowWrite") is not true)
             return Error($"Not run, because {problem}. To run it anyway, enable \"Allow write queries\"", 403);
         var clock = Stopwatch.StartNew();
-        if (problem is not null) return Ok(("type", "statement"), ("affected", db.Statement(sql)), ("durationMs", Profiler.Round(clock.Elapsed.TotalMilliseconds)));
+        if (problem is not null)
+        {
+            long affected = db.Statement(sql, out bool leftOpen);
+            return leftOpen ? Error("This began a transaction and didn't end it, so what it did since then was rolled back", 422)
+                : Ok(("type", "statement"), ("affected", affected), ("durationMs", Profiler.Round(clock.Elapsed.TotalMilliseconds)));
+        }
         var (rows, count) = SqlGuard.Select(db, sql, 200);
         return Ok(("type", "select"), ("rows", Shown(rows, !db.IsAdo)), ("count", count), ("durationMs", Profiler.Round(clock.Elapsed.TotalMilliseconds)));
     }

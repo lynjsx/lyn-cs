@@ -556,6 +556,12 @@ public static class StudioContractTests
             Same(Map(("type", "statement"), ("affected", 3)), Pick(Post(app, "db/query", ("sql", "UPDATE books SET stock = 0 WHERE id <= 3"), ("allowWrite", true)), "type", "affected"), "a write");
             Same(0, Post(app, "db/query", ("sql", "CREATE TABLE extra (a)"), ("allowWrite", true))["affected"], "a statement that changes no row");
             Same(0, Post(app, "db/query", ("sql", "UPDATE books SET stock = 9 WHERE id < 0"), ("allowWrite", true))["affected"], "nor one that finds none");
+            foreach (string sql in new[] { "BEGIN", "BEGIN IMMEDIATE; UPDATE books SET stock = 77", "SAVEPOINT s; UPDATE books SET stock = 77" })
+                AssertContains(Refused(422, app, "db/query", ("sql", sql), ("allowWrite", true)), "rolled back", sql);
+            foreach (string sql in new[] { "BEGIN; UPDATE books SET stock = 77; ROLLBACK", "BEGIN; UPDATE books SET stock = 88 WHERE id = 9; COMMIT" })
+                Same("statement", Post(app, "db/query", ("sql", sql), ("allowWrite", true))["type"], sql);
+            AssertEqual(0L, LynDb.Table("books").Where("stock", 77).Count(), "nothing of a transaction that wasn't ended is kept");
+            AssertEqual(1L, LynDb.Table("books").Where("stock", 88).Count());
             Same(true, Get(app, "overview")["dbConnected"], "the overview knows");
             AssertTrue(Items(Get(app, "ui/catalog"), "tables").Contains("books"), "the CRUD generator offers the table");
 

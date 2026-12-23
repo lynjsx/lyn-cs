@@ -256,23 +256,39 @@ public static partial class LynDb
 
         /// <summary>Runs SQL as it is written and says how many rows it changed. At most 30 seconds. A transaction
         /// that it leaves open is rolled back: with a driver, the app's own later writes would end up in it.</summary>
-        public long Statement(string sql)
+        public long Statement(string sql) => Statement(sql, out _);
+
+        /// <param name="sql">What a developer typed.</param>
+        /// <param name="leftOpen">Whether it left a transaction open, as far as the database says so: SQLite does.</param>
+        internal long Statement(string sql, out bool leftOpen)
         {
-            if (_ado is null) return ChangesIn(CliRunner("", sql + "\n;\nSELECT changes() AS lyn_changes;").Trim());
-            return WithAdo(() =>
+            bool open = false;
+            long changed;
+            if (_ado is null)
             {
-                try
+                // The program ends after it, and with it what is open. (Its last BEGIN only asks whether something is)
+                try { changed = ChangesIn(CliRunner("", sql + "\n;\nBEGIN;\nSELECT changes() AS lyn_changes;").Trim()); }
+                catch (InvalidOperationException e) when (e.Message.Contains("within a transaction", StringComparison.Ordinal)) { (changed, open) = (0, true); }
+            }
+            else
+            {
+                changed = WithAdo(() =>
                 {
-                    using var cmd = CreateAdoCommand(sql, null);
-                    cmd.CommandTimeout = RunnerSeconds;
-                    return Math.Max(0L, cmd.ExecuteNonQuery());
-                }
-                finally
-                {
-                    if (!InTransaction)
-                        try { RunInTxRaw(EndTransaction); } catch (Exception) { /* none was open */ }
-                }
-            });
+                    try
+                    {
+                        using var cmd = CreateAdoCommand(sql, null);
+                        cmd.CommandTimeout = RunnerSeconds;
+                        return Math.Max(0L, cmd.ExecuteNonQuery());
+                    }
+                    finally
+                    {
+                        if (!InTransaction)
+                            try { RunInTxRaw(EndTransaction); open = Dialect == SqlDialect.Sqlite; } catch (Exception) { /* none was open */ }
+                    }
+                });
+            }
+            leftOpen = open;
+            return changed;
         }
 
         /// <summary>
