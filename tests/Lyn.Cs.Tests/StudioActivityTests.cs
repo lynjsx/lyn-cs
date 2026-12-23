@@ -30,6 +30,7 @@ public static class StudioActivityTests
         ATest("a task that can't be read, one that fails and one of the same name stop no other", DueTasks);
         ATest("live: channels, events and sending one", Live);
         ATest("live: what a hub besides this process says, without its password", LiveTransports);
+        ATest("live: who may listen to a channel, and events that come from another server", LiveGuards);
         ATest("live: the open streams of a real server are counted", LiveStreams);
         ATest("schedules: the tasks, their next and last run, here and in other processes", Schedules);
         ATest("Run now, in a process of its own", RunNow);
@@ -296,6 +297,37 @@ public static class StudioActivityTests
             finally { server.Stop(); }
         }) { IsBackground = true }.Start();
         return ((System.Net.IPEndPoint)server.LocalEndpoint).Port;
+    }
+
+    private static void LiveGuards() => InApp(Project("ui/pages/index.lyncs", Home), app =>
+    {
+        var hub = app.Project.LiveHub;
+        hub.Channel("orders:*", (channel, user) => user is Fields u && channel == $"orders:{u["id"]}").Channel(" jobs ", (_, user) => user is not null).Allow("news", "notes").Authorize((channel, _) => channel != "notes");
+        string Asks(string channel, object? user = null)
+        {
+            LynResponse res = null!;
+            LynAuth.WithUser(user, () => { res = Call(app, "GET", "/_lyn/live?channels=" + channel); return 0; });
+            return res.Status.ToString();
+        }
+        var ann = Map(("id", 7));
+        AssertEqual("200 403 403 403", $"{Asks("orders:7", ann)} {Asks("orders:8", ann)} {Asks("orders:7")} {Asks("orders:7,orders:8", ann)}", "one's own orders");
+        AssertEqual("200 403", $"{Asks("jobs", ann)} {Asks("jobs")}", "a reserved one, with a guard");
+        AssertEqual("200 403 403", $"{Asks("news")} {Asks("notes")} {Asks("secrets", ann)}", "one for everybody, one that Authorize refuses, one that isn't there");
+        Same(List("orders:*", "jobs", "news", "notes"), Items(Get(app, "live"), "channels").Select(c => ((Fields)c!)["name"]), "Studio lists them as they were allowed");
+
+        hub.Notify("news", Map(("n", 1)));
+        Same(List(1L, List("news"), 1), List(hub.Stats()["cursor"], hub.Stats()["channels"], ((System.Collections.ICollection)hub.Stats()["events"]!).Count), "what the hub counts");
+        hub.UseTransport(new Elsewhere());
+        Same(List("from elsewhere"), hub.Since(1, new() { "news" }).Select(e => e["payload"]), "nothing new here: the transport is asked");
+        Same(List(Map(("n", 1))), hub.Since(0, new() { "news" }).Select(e => e["payload"]), "what is here comes first");
+        Same(List(), hub.Since(1, new() { "down" }), "one that doesn't answer has nothing");
+    });
+
+    private sealed class Elsewhere : ILiveTransport
+    {
+        public void Publish(string channel, object? payload) { }
+        public List<Fields> Poll(long afterCursor, List<string> channels) =>
+            channels.Contains("down") ? throw new IOException("no answer") : new() { Map(("id", afterCursor + 1), ("channel", channels[0]), ("payload", "from elsewhere")) };
     }
 
     private static void LiveStreams()

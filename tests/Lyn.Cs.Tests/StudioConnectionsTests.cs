@@ -215,6 +215,10 @@ public static class StudioConnectionsTests
             // A driver's connection that doesn't open
             LynDb.ConnectAdo(new ClosedConnection("password=S3cret refused"), "default", LynDb.SqlDialect.Postgres);
             foreach (string action in new[] { "db/tables", "db/rows?table=orders", "migrations" }) Refused(app, 500, $"password={Dots} refused", action, null);
+            // Its own kind of error, which for a single account means that the id is of another type
+            LynDb.ConnectAdo(new ClosedConnection("password=S3cret refused", byDriver: true), "default", LynDb.SqlDialect.Postgres);
+            Refused(app, 500, $"password={Dots} refused", "impersonation", null);
+            Refused(app, 500, $"password={Dots} refused", "impersonation/start", ("id", 1));
             Same(Map(("dbConnected", false), ("dbDriver", "postgres")), Pick(Get(app, "overview"), "dbConnected", "dbDriver"), "as before");
             Same(false, StudioContractTests.Get(app, "overview", cookie)["dbConnected"], "also for them");
             foreach (string action in new[] { "routes", "diagnostics", "queue", "live" }) StudioContractTests.Get(app, action, cookie);
