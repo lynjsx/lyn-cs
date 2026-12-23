@@ -305,7 +305,7 @@ public static class LynSchedule
         private bool MatchesDay(DateTime day) => Has(2, day.Day) && Has(3, day.Month) && Has(4, (int)day.DayOfWeek);
 
         /// <summary>Whether the wall-clock time is one it names.</summary>
-        public bool Matches(DateTime wall) => Has(0, wall.Minute) && Has(1, wall.Hour) && MatchesDay(wall);
+        public bool Matches(DateTime wall) => Problem is null && Has(0, wall.Minute) && Has(1, wall.Hour) && MatchesDay(wall);
 
         public bool IsDue(DateTimeOffset at, TimeZoneInfo tz)
         {

@@ -1,5 +1,6 @@
 using System.Collections;
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Reflection;
 using System.Text;
 using System.Text.Json;
@@ -194,6 +195,8 @@ internal sealed class StudioActivity
     {
         if (!task.Lock()) return Result("skipped", error: Activity.StillRunning); // a worker in this process runs it (serve --worker)
         string dir = Directory.CreateTempSubdirectory("lyn-run-now-").FullName, file = Path.Combine(dir, "run.json"); // only this user can open it
+        Process? process = null;
+        Task printed = Task.CompletedTask;
         try
         {
             PrivateFiles.WriteAllText(file, LynJson.Stringify(Map(("id", id))));
@@ -202,11 +205,10 @@ internal sealed class StudioActivity
             if (LynConfig.IsProductionEnv()) psi.Environment["LYN_ENV"] = "production"; // (serve --prod says so to this process only)
             psi.UseShellExecute = false;
             psi.RedirectStandardInput = psi.RedirectStandardOutput = psi.RedirectStandardError = true;
-            var process = ChildProcess.Start(psi);
+            process = ChildProcess.Start(psi);
             process.StandardInput.Close();
             // What the task prints is for the server's log. Not by inheriting it: a task that goes on would hold it open
-            var printed = Task.WhenAll(Pump(process.StandardOutput, Console.Out), Pump(process.StandardError, Console.Error));
-            printed.ContinueWith(_ => process.Dispose(), TaskScheduler.Default);
+            printed = Task.WhenAll(Pump(process.StandardOutput, Console.Out), Pump(process.StandardError, Console.Error));
             while (true)
             {
                 bool ended = process.WaitForExit(50);
@@ -228,6 +230,7 @@ internal sealed class StudioActivity
         finally
         {
             task.Unlock();
+            _ = printed.ContinueWith(_ => process?.Dispose(), TaskScheduler.Default); // (it may go on, and print)
             try { Directory.Delete(dir, recursive: true); } catch (IOException) { /* a temporary folder, and its answer is known */ }
         }
     }
