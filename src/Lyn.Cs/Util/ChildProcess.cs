@@ -63,15 +63,27 @@ public static class ChildProcess
     /// <summary>Process.Start with an error that names the binary when it is missing or not executable.</summary>
     public static Process Start(ProcessStartInfo psi)
     {
+        string name = psi.FileName;
+        psi.FileName = OnPath(name) ?? name;
         try
         {
-            return Process.Start(psi) ?? throw new InvalidOperationException($"Could not start '{psi.FileName}'");
+            return Process.Start(psi) ?? throw new InvalidOperationException($"Could not start '{name}'");
         }
         catch (Win32Exception ex)
         {
             throw new InvalidOperationException(
-                $"Could not start '{psi.FileName}': {ex.Message}. Check that it is installed, on PATH and executable.", ex);
+                $"Could not start '{name}': {ex.Message}. Check that it is installed, on PATH and executable.", ex);
         }
+    }
+
+    /// <summary>Where the installed program of this name is. .NET looks in the current folder before PATH: a file "sqlite3" or "dotnet"
+    /// in the folder of a project would be started instead.</summary>
+    private static string? OnPath(string name)
+    {
+        if (OperatingSystem.IsWindows() || name.Length == 0 || name.Contains('/')) return null;
+        const UnixFileMode run = UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute;
+        return (Environment.GetEnvironmentVariable("PATH") ?? "").Split(':').Where(Path.IsPathRooted).Select(dir => Path.Combine(dir, name))
+            .FirstOrDefault(file => File.Exists(file) && (File.GetUnixFileMode(file) & run) != 0);
     }
 
     public static void Kill(Process proc)

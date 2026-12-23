@@ -173,6 +173,9 @@ public static class LynMail
 
         private static string Envelope(string addr)
         {
+            // The brackets of a quoted name aren't those of the address: "Jo <other@y.test>" <me@x.test> goes to me@x.test
+            string unnamed = QuotedNameRe.Replace(addr, "");
+            if (unnamed.Contains('<')) addr = unnamed;
             int lt = addr.IndexOf('<');
             int gt = addr.IndexOf('>');
             string box = lt >= 0 && gt > lt ? addr.Substring(lt + 1, gt - lt - 1).Trim() : addr.Trim();

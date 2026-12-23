@@ -739,6 +739,7 @@ public static class HardeningRound2Tests
                 catch (TargetInvocationException e) when (e.InnerException is ArgumentException) { return "refused"; }
             }
             AssertEqual("refused", Env("a@b.c> NOTIFY=SUCCESS ORCPT=rfc822;x@y.z"));
+            foreach (string name in new[] { "Jo <other@y.test>", "Jo <", "> Jo", "Jo \\\"<other@y.test>\\\"" }) AssertEqual("me@x.test", Env($"\"{name}\" <me@x.test>"), "brackets in a quoted name: " + name);
             AssertEqual("refused", Env("Ann <a@b.c SIZE=1>"));
             AssertEqual("a@b.c", Env("Ann Lee <a@b.c>"));
         });
@@ -1102,6 +1103,26 @@ public static class HardeningRound2Tests
             AssertTrue(before.AsSpan().SequenceEqual(File.ReadAllBytes(src)), "the compiler wrote over " + Path.GetFileName(src));
             if (!OperatingSystem.IsWindows())
                 AssertEqual(UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute, mode);
+        });
+
+        Test("A program of this name in the current folder isn't started instead of the installed one", () =>
+        {
+            if (OperatingSystem.IsWindows()) return;
+            string dir = MakeTempDir("lyncs_path_"), cwd = Directory.GetCurrentDirectory();
+            foreach (string name in new[] { "uname", "lyn-only-here" })
+            {
+                File.WriteAllText(Path.Combine(dir, name), "#!/bin/sh\necho planted\n");
+                File.SetUnixFileMode(Path.Combine(dir, name), UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            }
+            try
+            {
+                Directory.SetCurrentDirectory(dir);
+                AssertNotContains(ChildProcess.Run(new ProcessStartInfo("uname")).Stdout, "planted");
+                // (a scheduled command of the app's own folder still runs)
+                AssertEqual("planted\n", ChildProcess.Run(new ProcessStartInfo("lyn-only-here")).Stdout);
+                AssertEqual("planted\n", ChildProcess.Run(new ProcessStartInfo("./uname")).Stdout);
+            }
+            finally { Directory.SetCurrentDirectory(cwd); }
         });
 
         Test("H-50 in production the browser runtime isn't taken from folders around the program", () =>

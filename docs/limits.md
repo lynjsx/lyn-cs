@@ -334,6 +334,7 @@ Studio, the Admin Console, the project layout and `lyn.json` are now the same as
 - **A scheduled task with a cron expression that can't be read** stops no other task any more. It never runs, and `lyncs schedule:run` names it as failed and exits with `1`.
 - **Roles and groups**: `Permissions` refuses the id of a role or group that doesn't exist, and changes everything of one call or nothing. Stored rows that name a role or group that isn't there give nobody anything, and are removed when a new one gets that id.
 - **`<textarea value={...}>`**: the server writes the value as the text of the field, so it shows without JavaScript too (it was an attribute, which browsers ignore). The browser keeps that text, and what a visitor typed before the scripts ran.
+- **Programs lyn-cs starts** (`sqlite3`, `dotnet`, `node`, scheduled commands) are looked for on `PATH` first. A file with such a name in the project's own folder used to be started instead; write `./name` to start that one.
 - **`lyn.json`**: a key that is almost a setting (`"compnents"`) is named, with the one it may stand for.
 
 ---
