@@ -54,6 +54,8 @@ public static class ErrorDetailsTests
             Test("statements, and code of the framework that a page calls", Statements);
             Test("expressions, attributes and components in markup", Markup);
             Test("what was rendered before doesn't count", AfterMarkup);
+            Test("statements in code inside markup, and what comes after it", CodeInMarkup);
+            Test("every line of the examples that is in the generated C# as it was", UnchangedLines);
             Test("the app's own C# files, also with the .NET SDK's csc", OwnCode);
             Test("behind links: the app, its cache and the temporary folder", Links);
             Test("every mistake in the C# has a diagnostic of its own", EveryMistake);
@@ -194,6 +196,88 @@ public static class ErrorDetailsTests
         IsAt("ui/pages/index.lyncs:4", "private static readonly List<int> A = new() {\n    1\n};\nprivate static readonly int B =\n    int.Parse(\"x\");\npublic LynNode Home() => <p>{A.Count + B}</p>;\n");
         var ce = AssertThrows<LynErrors.CompileError>(() => App("ui/pages/index.lyncs", "private static readonly int A = 1;\n\nprivate static readonly int B = nobody;\npublic LynNode Home() => <p>{A + B}</p>;\n"));
         AssertEqual(3, ce.Line);
+    }
+
+    private static void CodeInMarkup()
+    {
+        const string rows = """
+            {xs.Select(x => {
+                            var at = new List<string> { "a" };
+                            at.Add(
+                                "b");
+                            BAD1
+                            var deep = (
+                                <i>
+                                    {xs.Select(y => {
+                                        int n = y;
+                                        BAD2
+                                        return <u>{n}</u>;
+                                    })}
+                                </i>
+                            );
+                            BAD3
+                            return (
+                                <li title={string.Join(",",
+                                    xs.Select(y =>
+                                        y + BAD4))}>
+                                    {deep}
+                                </li>
+                            );
+                        })}
+            """;
+        const string body = $$"""
+                var xs = new List<int> { 1 };
+                var first = (
+                    <ul>
+                        {{rows}}
+                    </ul>
+                );
+                BAD5
+                return (
+                    <main>
+                        {first}
+                        {x0 > 0
+                            ? <b>b</b>
+                            : <i>{x0 + BAD6}</i>}
+                    </main>
+                );
+            }
+            """;
+        // A page, one that the browser updates too, and a function that returns markup
+        foreach (string source in new[]
+        {
+            "public LynNode Home() {\n    int x0 = 0;\n" + body,
+            "public LynNode Home() {\n    int x0 = state(0);\n" + body.Replace("<main>", "<main onClick={() => {\n                x0 = 1;\n            }}>"),
+            "public LynNode Home() => <p>{part(0)}</p>;\nprivate object part(int x0) {\n" + body
+        })
+        {
+            string With(int bad, string statement, string value) => Enumerable.Range(1, 6).Aggregate(source, (s, n) =>
+                s.Replace("BAD" + n, n is 4 or 6 ? (n == bad ? value : "0") : n == bad ? statement : ";"));
+            for (int bad = 1; bad <= 6; bad++)
+            {
+                int line = source[..source.IndexOf("BAD" + bad, StringComparison.Ordinal)].Count(c => c == '\n') + 1;
+                IsAt("ui/pages/index.lyncs:" + line, With(bad, "xs[xs.Count] = 1;", "xs[xs.Count]"));
+                var ce = AssertThrows<LynErrors.CompileError>(() => App("ui/pages/index.lyncs", With(bad, "int no = \"a\";", "(1 + true)")));
+                AssertEqual(line, ce.Line, $"BAD{bad}: {ce.Message}\n{source}");
+            }
+        }
+    }
+
+    private static void UnchangedLines()
+    {
+        int seen = 0;
+        foreach (string file in Directory.GetFiles(Path.Combine(RepoRoot, "examples"), "*.lyncs", SearchOption.AllDirectories))
+        {
+            var compiled = Lyn.Compiler.FileCompiler.CompileFile(file, null, Lyn.Compiler.FileCompiler.ProjectServerFunctionsAround(file));
+            string[] made = compiled.CSharpCode.Split('\n').Select(l => l.Trim()).ToArray(), source = File.ReadAllLines(file).Select(l => l.Trim()).ToArray();
+            for (int i = 0; i < source.Length; i++)
+            {
+                if (source[i].Length < 12 || source.Count(l => l == source[i]) > 1 || made.Count(l => l == source[i]) != 1) continue;
+                seen++;
+                AssertEqual(i + 1, compiled.SourceLine(Array.IndexOf(made, source[i]) + 1), $"{file}: {source[i]}");
+            }
+        }
+        AssertTrue(seen > 300, seen + " lines were compared");
     }
 
     private static readonly string[] CodeOfItsOwn =

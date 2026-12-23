@@ -228,7 +228,7 @@ public sealed class CSharpEmitter
         sb.Append(body).Append('\n');
         // The closing brace is on the line the body ends on (not the line after it)
         int closing = fn.BodyLine;
-        foreach (char c in body) if (c == '\n') closing++;
+        foreach (char c in fn.Body) if (c == '\n') closing++;
         Mark(sb, closing, false);
         sb.Append("    }\n");
     }
@@ -490,19 +490,23 @@ public sealed class CSharpEmitter
     private string ReplaceJsx(string code, BindingPlan plan, BodyFlow.Exit exit) =>
         JsxRefRe.Replace(code, m => EmitInteractiveJsx(_jsx[int.Parse(m.Groups[1].Value)], plan, exit, false));
 
-    // Put before the code of each JSX node; Emit turns it into a line break that maps to the node's .lyncs line, so a
+    // Around the code of each JSX node; Emit turns the first into a line break that maps to the node's .lyncs line, so a
     // compile error or a stack frame inside JSX names its own line (not the line of `return (`)
-    private const char LineMarkStart = '\u0001', LineMarkEnd = '\u0002';
-    private static string JsxLineMark(JsxNode node) => node.Line > 0 ? $"{LineMarkStart}{node.Line}{LineMarkEnd}" : "";
+    private const char LineMarkStart = '\u0001', LineMarkEnd = '\u0002', LineMarkOver = '\u0005';
 
-    private string EmitStaticJsx(JsxNode node) => JsxLineMark(node) + EmitStaticJsxCore(node);
+    /// <param name="linear">Whether the code is the file's own from this line on, line for line</param>
+    private static string Marked(int line, bool linear, string code) =>
+        line > 0 ? $"{LineMarkStart}{(linear ? "+" : "")}{line}{LineMarkEnd}{code}{LineMarkOver}" : code;
+
+    private string EmitStaticJsx(JsxNode node) => Marked(node.Line, node is JsxExpr, EmitStaticJsxCore(node));
 
     private string EmitInteractiveJsx(JsxNode node, BindingPlan plan, BodyFlow.Exit exit, bool isRoot) =>
-        JsxLineMark(node) + EmitInteractiveJsxCore(node, plan, exit, isRoot);
+        Marked(node.Line, node is JsxExpr, EmitInteractiveJsxCore(node, plan, exit, isRoot));
 
     /// <summary>
     /// Turns the JSX line marks in the generated code into line breaks, each with a line mark of its own; the line
-    /// after one goes back to the mapping it had.
+    /// after one goes on in the code around it. The code of a node may have lines too, which don't count there: the
+    /// parser left as many line breaks behind each piece of markup as it has.
     /// </summary>
     private static (string Code, List<LineMark> Marks) ApplyJsxLineMarks(string code, List<LineMark> marks)
     {
@@ -510,8 +514,8 @@ public sealed class CSharpEmitter
         var outSb = new StringBuilder(code.Length + 256);
         var outMarks = new List<LineMark>();
         int origLine = 1, outLine = 1, mi = 0;
-        LineMark? governing = null;
-        bool overridden = false;
+        var inside = new Stack<(int Line, bool Linear)>(); // the first is the code of the file, the others JSX nodes in each other
+        inside.Push((0, false));
         void AddMark(LineMark m)
         {
             if (outMarks.Count > 0 && outMarks[^1].GenLine == m.GenLine) outMarks.RemoveAt(outMarks.Count - 1);
@@ -519,19 +523,11 @@ public sealed class CSharpEmitter
         }
         void StartLine()
         {
-            bool own = false;
-            while (mi < marks.Count && marks[mi].GenLine <= origLine)
-            {
-                governing = marks[mi++];
-                own = true;
-            }
-            if (own && governing is not null && governing.GenLine == origLine)
-                AddMark(new LineMark(outLine, governing.SrcLine, governing.Linear));
-            else if (overridden && governing is not null)
-                AddMark(governing.Linear
-                    ? new LineMark(outLine, governing.SrcLine == 0 ? 0 : governing.SrcLine + (origLine - governing.GenLine), true)
-                    : new LineMark(outLine, governing.SrcLine, false));
-            overridden = false;
+            var (line, linear) = inside.Pop();
+            if (linear && line > 0) line++;
+            for (; mi < marks.Count && marks[mi].GenLine <= origLine; mi++) (line, linear) = (marks[mi].SrcLine, marks[mi].Linear);
+            inside.Push((line, linear));
+            AddMark(new LineMark(outLine, line, linear));
         }
         StartLine();
         for (int i = 0; i < code.Length; i++)
@@ -540,12 +536,19 @@ public sealed class CSharpEmitter
             if (c == LineMarkStart)
             {
                 int end = code.IndexOf(LineMarkEnd, i);
-                int line = int.Parse(code.AsSpan(i + 1, end - i - 1), System.Globalization.CultureInfo.InvariantCulture);
+                bool linear = code[i + 1] == '+';
+                int from = linear ? i + 2 : i + 1;
+                int line = int.Parse(code.AsSpan(from, end - from), System.Globalization.CultureInfo.InvariantCulture);
                 i = end;
                 outSb.Append('\n');
                 outLine++;
                 AddMark(new LineMark(outLine, line, false));
-                overridden = true;
+                inside.Push((line, linear));
+                continue;
+            }
+            if (c == LineMarkOver)
+            {
+                inside.Pop();
                 continue;
             }
             outSb.Append(c);
@@ -782,8 +785,12 @@ public sealed class CSharpEmitter
     /// <summary>What says, at run time, which line of the file is rendered next (a stack trace names only the line of <c>return (</c>).</summary>
     private string At(int line) => $"_at({line}, {LynJson.Quote(_className)})";
 
-    private string AttrCode(JsxAttr a) =>
-        a.Kind == "string" ? LynJson.Quote(a.Value) : $"_was({At(a.Line)}, {ReplaceStaticJsx(a.Value)})";
+    private string AttrCode(JsxAttr a)
+    {
+        if (a.Kind == "string") return LynJson.Quote(a.Value);
+        string code = $"_was({At(a.Line)}, {ReplaceStaticJsx(a.Value)})";
+        return a.Value.Contains('\n') ? Marked(a.Line, true, code) : code;
+    }
 
     /// <summary>What stands between an element's tags.</summary>
     private static IEnumerable<string> Content(JsxElement el, string? html, string? value, Func<JsxNode, string> child)
