@@ -221,18 +221,22 @@ public static class StudioConnectionsTests
         });
     }
 
-    private sealed class ClosedConnection(string why) : System.Data.Common.DbConnection
+    internal sealed class ClosedConnection(string why, bool byDriver = false) : System.Data.Common.DbConnection
     {
         [System.Diagnostics.CodeAnalysis.AllowNull] public override string ConnectionString { get; set; } = "";
         public override string Database => "";
         public override string DataSource => "";
         public override string ServerVersion => "";
         public override System.Data.ConnectionState State => System.Data.ConnectionState.Closed;
-        public override void Open() => throw new InvalidOperationException(why);
+        public override void Open() => throw Why();
         public override void Close() { }
         public override void ChangeDatabase(string name) { }
-        protected override System.Data.Common.DbTransaction BeginDbTransaction(System.Data.IsolationLevel level) => throw new InvalidOperationException(why);
-        protected override System.Data.Common.DbCommand CreateDbCommand() => throw new InvalidOperationException(why);
+        protected override System.Data.Common.DbTransaction BeginDbTransaction(System.Data.IsolationLevel level) => throw Why();
+        protected override System.Data.Common.DbCommand CreateDbCommand() => throw Why();
+
+        private Exception Why() => byDriver ? new Refusal(why) : new InvalidOperationException(why);
+
+        private sealed class Refusal(string why) : System.Data.Common.DbException(why);
     }
 
     private static string StudioError(LynApp app, string action, Fields? body)

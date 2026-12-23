@@ -244,6 +244,8 @@ public static class AccessControlTests
         {
             ("GET", "rbac", null), ("GET", "rbac/inspect?userId=7", null), ("POST", "rbac/roles", Map(("name", "X"))), ("DELETE", "rbac/roles", Map(("id", 1))), ("POST", "rbac/groups", Map(("name", "X"))), ("POST", "rbac/permissions", Map(("key", "a.b")))
         }) Refused(app, 500, $"no answer from postgres://{Dots}@db.internal/x", method, action, body);
+        LynDb.ConnectAdo(new StudioConnectionsTests.ClosedConnection("password=S3cret refused", byDriver: true), "default", LynDb.SqlDialect.Postgres);
+        Refused(app, 500, $"password={Dots} refused", "GET", "rbac/inspect?userId=7");
     });
 
     private static void Errors() => InApp(app =>

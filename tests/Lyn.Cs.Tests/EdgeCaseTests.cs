@@ -80,6 +80,7 @@ public static class EdgeCaseTests
             string? where = res.Header("Location");
             AssertTrue(where is null || (Regex.IsMatch(where, @"\A/(?![/\\])") && !Regex.IsMatch(where, @"[\x00-\x1f\\]")), $"{sent} leads to {LynJson.Quote(where ?? "")}");
         }
+        foreach (string odd in new[] { "%20/inside", "%09/inside", "/inside%0A" }) AssertEqual("400 ", $"{Call(app, "GET", "/?next=" + odd, Local).Status} {Call(app, "GET", "/?next=" + odd, Local).Header("Location")}", odd + " is refused, not tidied up");
         AssertEqual("/books", Call(app, "GET", "/?next=/books", Local).Header("Location"), "(and an address of the app works)");
         app.Project.Dispose();
     }
