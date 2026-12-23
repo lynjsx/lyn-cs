@@ -569,7 +569,7 @@ public sealed class CSharpEmitter
             case JsxElement el:
             {
                 string? permExpr = null;
-                string? htmlAttr = null;
+                string? htmlAttr = null, areaText = null;
                 var parts = new List<string> { LynJson.Quote("<" + el.Tag) };
                 foreach (var a in el.Attrs)
                 {
@@ -587,6 +587,11 @@ public sealed class CSharpEmitter
                         parts.Add(LynJson.Quote(" data-pe-html=\"\""));
                         continue;
                     }
+                    if (a.Name == "value" && IsTextarea(el))
+                    {
+                        areaText = a.Kind == "expr" ? ReplaceStaticJsx(a.Value) : LynJson.Quote(a.Kind == "string" ? a.Value : "");
+                        continue;
+                    }
                     if (a.Kind == "bool")
                         parts.Add(LynJson.Quote(" " + MapAttrName(a.Name)));
                     else if (a.Kind == "string")
@@ -599,6 +604,8 @@ public sealed class CSharpEmitter
                 {
                     if (htmlAttr is not null)
                         parts.Add($"str({htmlAttr})");
+                    else if (areaText is not null)
+                        parts.Add($"_areaText({areaText})");
                     else
                         foreach (var c in el.Children) parts.Add($"_renderChild({EmitStaticJsx(c)})");
                     parts.Add(LynJson.Quote($"</{el.Tag}>"));
@@ -666,7 +673,7 @@ public sealed class CSharpEmitter
                     }
                 }
 
-                string? htmlAttr = null;
+                string? htmlAttr = null, areaText = null;
                 foreach (var a in el.Attrs)
                 {
                     if (a.Name == "permission" || EventAttrRe.IsMatch(a.Name)) continue;
@@ -676,6 +683,11 @@ public sealed class CSharpEmitter
                         // As lyn.js applyAttr: marks the content as HTML from elsewhere, so that the browser never
                         // takes data-pe-* attributes or comments in it (sanitizers keep them) for Lyn's own
                         parts.Add(LynJson.Quote(" data-pe-html=\"\""));
+                        continue;
+                    }
+                    if (a.Name == "value" && IsTextarea(el))
+                    {
+                        areaText = a.Kind == "expr" ? ReplaceStaticJsx(a.Value) : LynJson.Quote(a.Kind == "string" ? a.Value : "");
                         continue;
                     }
                     if (a.Kind == "bool")
@@ -690,6 +702,8 @@ public sealed class CSharpEmitter
                 {
                     if (htmlAttr is not null)
                         parts.Add($"str({htmlAttr})");
+                    else if (areaText is not null)
+                        parts.Add($"_areaText({areaText})");
                     else
                         foreach (var c in el.Children) parts.Add($"_renderChild({EmitInteractiveJsx(c, plan, exit, false)})");
                     parts.Add(LynJson.Quote($"</{el.Tag}>"));
@@ -764,6 +778,9 @@ public sealed class CSharpEmitter
         var m = RpcCallRe.Match(code.Trim());
         return m.Success ? (m.Groups[1].Value, m.Groups[2].Value.Trim()) : (null, null);
     }
+
+    /// <summary>The value of a textarea is the text in it: HTML has no such attribute.</summary>
+    private static bool IsTextarea(JsxElement el) => el.Tag.Equals("textarea", StringComparison.OrdinalIgnoreCase);
 
     private static string MapAttrName(string name) => name switch
     {

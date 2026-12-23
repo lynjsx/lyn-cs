@@ -755,6 +755,8 @@ public static class StudioContractTests
                     return new(200, "{\"schema\":\"lyn-registry/v1\",\"components\":[{\"name\":\"Card\",\"version\":\"1.2.0\",\"description\":\"A card\",\"category\":\"Layout\",\"tags\":[\"card\"],"
                         + "\"file\":\"components/Layout/Card/component/Card.lyncs\",\"demo\":\"components/Layout/Card/demo/Demo.lyncs\"}]}");
                 if (url.EndsWith("/Card.lyncs", StringComparison.Ordinal)) return new(200, card);
+                if (url.EndsWith("/Throws.lyncs", StringComparison.Ordinal))
+                    return new(200, "public LynNode Demo() { if (DateTime.Now.Year > 1) throw new InvalidOperationException(\"no demo today\"); return (<Card title=\"x\" />); }");
                 return url.EndsWith("/Demo.lyncs", StringComparison.Ordinal) ? new(200, demo) : new(404, "");
             });
             var list = Get(app, "ui/remote?repo=acme/ui");
@@ -774,7 +776,10 @@ public static class StudioContractTests
             var missing = Ask(app, "GET", $"ui/remote/demo?repo=acme/ui&file={file}&demo=components/Layout/Card/demo/None.lyncs", frame);
             AssertEqual("500 text/plain; charset=utf-8", missing.Status + " " + missing.Header("Content-Type"));
             AssertContains(missing.Body(), "None.lyncs");
-            foreach (var r in new[] { shown, missing })
+            var thrown = Ask(app, "GET", $"ui/remote/demo?repo=acme/ui&file={file}&demo=components/Layout/Card/demo/Throws.lyncs", frame);
+            AssertEqual("500 text/plain; charset=utf-8", thrown.Status + " " + thrown.Header("Content-Type"), "a demo that throws");
+            AssertContains(thrown.Body(), "no demo today");
+            foreach (var r in new[] { shown, missing, thrown })
                 AssertEqual($"SAMEORIGIN no-store {DemoCsp}", $"{r.Header("X-Frame-Options")} {r.Header("Cache-Control")} {r.Header("Content-Security-Policy")}", "a demo's headers");
             AssertFalse(app.Project.Components.ContainsKey("Card"), "the demo isn't part of the app");
 

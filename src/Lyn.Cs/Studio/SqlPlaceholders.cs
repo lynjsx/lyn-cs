@@ -298,7 +298,8 @@ internal sealed class SqlPlaceholders
             // (a name before a bracket is a function's, one before a dot a table's, one after :: a type's)
             if (does is null && !Is(i + 1, "(") && !Is(i + 1, ".") && !Is(i - 1, "::"))
             {
-                Add(top.Names, _tokens[i].Text, 0);
+                // (TABLE t) = ? compares with columns that aren't said, as (SELECT * FROM t) does
+                Add(top.Names, !quoted && word == "TABLE" && top.Fresh && _open.Count > 1 ? Unknown : _tokens[i].Text, 0);
                 top.Fresh = false;
             }
         }

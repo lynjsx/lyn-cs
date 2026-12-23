@@ -160,6 +160,14 @@ public abstract class LynBase
         return url;
     }
 
+    /// <summary>What stands in a &lt;textarea value={...}&gt;. A browser leaves out the first line break after the tag, so one that is the
+    /// value's own comes twice.</summary>
+    protected static string _areaText(object? val)
+    {
+        string text = val is null or false ? "" : _esc(val);
+        return text.StartsWith('\n') || text.StartsWith('\r') ? "\n" + text : text;
+    }
+
     protected static string _renderAttr(string name, object? val)
     {
         if (val is null || name is "html" or "key" or "permission") return "";

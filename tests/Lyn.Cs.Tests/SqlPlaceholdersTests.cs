@@ -98,7 +98,8 @@ public static class SqlPlaceholdersTests
         // Not in lyn-php's tests
         ("SELECT 1 FROM t WHERE (SELECT * FROM u WHERE id = ?) = ? AND b IN (SELECT u.* FROM u) AND c = ?", "id ? c"),
         ("SELECT * FROM t WHERE a = b * ? AND EXISTS (SELECT * FROM u WHERE c = ?) AND d = (SELECT COUNT(*) FROM u WHERE e = ?)", "a+b c d+e"),
-        ("SELECT CASE secret WHEN ? THEN ? END FROM t WHERE secret || a = ?", "secret  secret+a")
+        ("SELECT CASE secret WHEN ? THEN ? END FROM t WHERE secret || a = ?", "secret  secret+a"),
+        ("SELECT 1 FROM t WHERE (TABLE u) = ? AND ? = (TABLE u) AND a = (SELECT table FROM u WHERE table = ?) AND \"table\" = ?", "?+u ?+u a+table table")
     };
 
     private static void Statements()
