@@ -11,7 +11,7 @@ internal static class AppScaffold
     internal static readonly string[] Presets = { "minimal", "api", "saas" };
 
     /// <summary>Writes a new app into <paramref name="dir"/>, which must be new or empty (a .git folder may be there).</summary>
-    internal static void Create(string dir, string preset)
+    internal static void Create(string dir, string preset, string extension)
     {
         if (File.Exists(dir)) throw new IOException($"'{dir}' is a file, not a directory");
         if (Directory.Exists(dir) && Directory.EnumerateFileSystemEntries(dir).Any(e => Path.GetFileName(e) != ".git"))
@@ -19,9 +19,10 @@ internal static class AppScaffold
 
         foreach (var (name, text) in Files(AppTitle(Path.GetFileName(dir)), preset))
         {
-            string file = Path.Combine(dir, name);
+            string Named(string s) => s.Replace(".lyncs", "." + extension, StringComparison.Ordinal).Replace("\"extension\": \"lyncs\"", $"\"extension\": \"{extension}\"", StringComparison.Ordinal);
+            string file = Path.Combine(dir, Named(name));
             Directory.CreateDirectory(Path.GetDirectoryName(file)!);
-            File.WriteAllText(file, text.ReplaceLineEndings("\n"), new UTF8Encoding(false));
+            File.WriteAllText(file, Named(text).ReplaceLineEndings("\n"), new UTF8Encoding(false));
         }
         if (preset != "saas") return;
         using var project = LynProject.FromDir(dir);
@@ -46,6 +47,7 @@ internal static class AppScaffold
               },
               "pages": "ui/pages",
               "components": "ui/components",
+              "extension": "lyncs",
               "public": "public",
               "cache": ".lyn-cache",
               "navigation": "spa",

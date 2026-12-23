@@ -46,7 +46,7 @@ public static class DevErrorPage
         var framesHtml = new StringBuilder();
         foreach (var f in frames)
         {
-            string badge = f.IsLynSource ? "<span class=\"badge lyn\">.lyncs</span>" : "<span class=\"badge\">CLR</span>";
+            string badge = f.IsLynSource ? $"<span class=\"badge lyn\">{Esc(Path.GetExtension(f.File))}</span>" : "<span class=\"badge\">CLR</span>";
             framesHtml.Append($"<div class=\"frame\">{badge} <code>{Esc(f.File)}:{f.Line}</code> <span class=\"muted\">{Esc(f.Method)}</span></div>\n");
         }
 

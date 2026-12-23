@@ -288,7 +288,7 @@ public sealed class LynStudio
             ["lastCompile"] = _profiler.LastCompile(),
             ["refreshMs"] = Profiler.Round(refreshMs),
             ["env"] = EnvRows(),
-            ["framework"] = PortInfo.Framework(),
+            ["framework"] = PortInfo.Framework(_project.Config.Extension),
             ["features"] = PortInfo.StudioFeatures(),
             ["text"] = PortInfo.StudioText()
         };
@@ -684,7 +684,7 @@ public sealed class LynStudio
     private const string Namespace = "Lyn.Compiled";
 
     /// <summary>The name may come from somebody's registry.json: only one that a component can have is looked up.</summary>
-    private bool Installed(string? name) => name is not null && Regex.IsMatch(name, @"\A[A-Za-z0-9_-]+\z") && File.Exists(Path.Combine(ComponentsDir, name + ".lyncs"));
+    private bool Installed(string? name) => name is not null && Regex.IsMatch(name, @"\A[A-Za-z0-9_-]+\z") && File.Exists(SourceFile.Target(Path.Combine(ComponentsDir, name), null));
 
     private Dictionary<string, object?> UiCatalog() => Map(
         ("catalog", UiKit.Catalog.Select(c => Map(("name", c.Name), ("version", c.Version), ("category", c.Category), ("description", c.Summary), ("tags", c.Tags),
@@ -786,9 +786,9 @@ public sealed class LynStudio
     {
         var body = Body(req);
         string wanted = Text(body, "file");
-        if (wanted.Length == 0 || wanted.Contains("..", StringComparison.Ordinal)) return Error("Valid project .lyncs file is required", 400);
+        if (wanted.Length == 0 || wanted.Contains("..", StringComparison.Ordinal)) return Error($"Valid project file ({SourceFile.Known}) is required", 400);
         string? file = _project.Config.SourceFiles().FirstOrDefault(p => _project.DisplayPath(p) == wanted.TrimStart('/'));
-        if (file is null || new FileInfo(file).LinkTarget is not null) return Error("Only .lyncs files inside the project's sources can be exported", 404);
+        if (file is null || new FileInfo(file).LinkTarget is not null) return Error($"Only {SourceFile.Known} files inside the project's sources can be exported", 404);
         var meta = new[] { "name", "version", "author", "description" }.Where(k => Text(body, k).Length > 0).ToDictionary(k => k, k => (object?)Text(body, k));
         return Ok(("ok", true), ("bundle", UiKit.Export(file, null, meta)));
     }

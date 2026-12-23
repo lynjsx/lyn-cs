@@ -74,7 +74,7 @@ public static class CrudScaffold
         var used = fields is { Count: > 0 } ? fields : there ? ColumnsOf(table) : new();
         if (used.Count == 0) used = new() { new("name", "string", true), new("status", "string", false) };
 
-        string page = table.ToLowerInvariant(), file = Path.Combine(cfg.PagesDir() ?? Path.GetFullPath(cfg.UiDir), page + ".lyncs"), component = plural + "Page";
+        string page = table.ToLowerInvariant(), file = SourceFile.Target(Path.Combine(cfg.PagesDir() ?? Path.GetFullPath(cfg.UiDir), page), cfg.Extension), component = plural + "Page";
         string root = cfg.Root;
         bool isNew = !File.Exists(file);
         if (!overwrite && !isNew) throw new ArgumentException($"CRUD page already exists: {Path.GetRelativePath(root, file)} (use force to overwrite it)");

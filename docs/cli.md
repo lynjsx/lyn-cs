@@ -39,9 +39,9 @@ To inspect your installed version or print help:
 
 | Command | Alias | Purpose |
 | --- | --- | --- |
-| `lyncs new <dir>` | — | Scaffold a new project (`default`, `--minimal`, `--api`, `--saas`), including a `.gitignore` |
+| `lyncs new <dir>` | — | Scaffold a new project (`default`, `--minimal`, `--api`, `--saas`), including a `.gitignore`. `--ext=lcs`: with `.lcs` source files |
 | `lyncs serve [dir]` | `dev` | Start standalone HTTP server with hot reload, Studio, and optional Admin |
-| `lyncs check [dir]` | — | Parse, analyze, and Roslyn-compile every `.lyncs` file (`text`, `json`, `github`) |
+| `lyncs check [dir]` | — | Parse, analyze, and Roslyn-compile every `.lyncs` and `.lcs` file (`text`, `json`, `github`) |
 | `lyncs list [dir]` | `routes` | List discovered pages, `[Route]` endpoints, and server RPCs (`--json`) |
 | `lyncs compile <file>` | — | Print generated C# class (default) or tree-shaken ES2020 JS (`--js`) |
 | `lyncs cache [dir]` | — | Pre-compile all `.lyncs` files into `.lyn-cache` |
@@ -77,7 +77,7 @@ To inspect your installed version or print help:
 
 ## Project Scaffolding & Code Generation
 
-### `lyncs new <app-name> [preset]`
+### `lyncs new <app-name> [preset] [--ext=lyncs|lcs]`
 
 Creates a ready-to-run project in the [standard layout](project-structure.md): `lyn.json`, `.env` with a random `APP_KEY`, `app/LynStartup.cs`, `ui/pages/`, `ui/components/`, `database/migrations/`, `public/style.css`, and a `.gitignore` that keeps `.env` files, keys (`*.pem`, `*.key`), SQLite databases, `.lyn-cache/`, `storage/`, `bin/` and `obj/` out of Git. A folder that already has files (other than `.git`) is refused:
 
@@ -90,7 +90,8 @@ Creates a ready-to-run project in the [standard layout](project-structure.md): `
 
 ### `lyncs make:component` and `lyncs make:page`
 
-Generate a clean `.lyncs` component or page boilerplate quickly:
+Generate a clean component or page boilerplate quickly. The files end in `.lyncs`, or in `.lcs` when lyn.json says
+`"extension": "lcs"` ([both are source files](project-structure.md#file-extensions)):
 
 ```bash
 # Creates ui/components/UserBadge.lyncs with public LynNode UserBadge()
@@ -164,7 +165,7 @@ Runs the complete compiler pipeline across every `.lyncs` file (and the `.cs` fi
 ```bash
 # Human-readable terminal output (default)
 ./bin/lyncs check my-app
-# OK: 4 .lyncs files compiled cleanly (4 components, 3 pages, 1 endpoints)
+# OK: 4 source files compiled cleanly (4 components, 3 pages, 1 endpoints)
 
 # Machine-readable JSON for editor plugins or scripts
 ./bin/lyncs check my-app --format json

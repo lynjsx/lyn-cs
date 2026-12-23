@@ -132,7 +132,7 @@ public static class FileCompiler
 
     /// <summary>
     /// The public server functions of the project a file is in (the sources of the nearest lyn.json above it, else the
-    /// .lyncs files of the nearest ui/ folder), for compiling one file on its own (lyncs compile, the language server).
+    /// source files of the nearest ui/ folder), for compiling one file on its own (lyncs compile, the language server).
     /// </summary>
     public static HashSet<string> ProjectServerFunctionsAround(string file)
     {
@@ -142,7 +142,7 @@ public static class FileCompiler
             for (string? dir = Path.GetDirectoryName(Path.GetFullPath(file)); dir is not null; dir = Path.GetDirectoryName(dir)) above.Add(dir);
             if (above.Find(d => File.Exists(Path.Combine(d, "lyn.json"))) is { } root) return ProjectServerFunctions(LynConfig.ForEditor(root).SourceFiles());
             if (above.Find(d => Path.GetFileName(d).Equals("ui", StringComparison.OrdinalIgnoreCase)) is { } ui)
-                return ProjectServerFunctions(Directory.EnumerateFiles(ui, "*.lyncs", SearchOption.AllDirectories));
+                return ProjectServerFunctions(SourceFile.In(ui));
         }
         catch (IOException) { }
         catch (UnauthorizedAccessException) { }

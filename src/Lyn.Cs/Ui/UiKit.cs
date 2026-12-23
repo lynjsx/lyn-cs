@@ -47,11 +47,14 @@ public static class UiKit
     }
 
     /// <summary>Copies a built-in component into the components folder of the project in <paramref name="projectDir"/>.</summary>
-    public static string AddToProject(string projectDir, string name, bool force = false) =>
-        Add(name, LynConfig.Load(projectDir).ComponentsDir(), force);
+    public static string AddToProject(string projectDir, string name, bool force = false)
+    {
+        using var project = new LynProject(LynConfig.Load(projectDir));
+        return Add(name, project.Config.ComponentsDir(), force, project);
+    }
 
     /// <summary>
-    /// Copies a built-in component into <paramref name="destDir"/> as <c>&lt;Name&gt;.lyncs</c>, after checking that
+    /// Copies a built-in component into <paramref name="destDir"/> as <c>&lt;Name&gt;.lyncs</c> (or .lcs, as the project says), after checking that
     /// <paramref name="project"/> builds with it (null: no check). Returns its path.
     /// </summary>
     public static string Add(string name, string destDir, bool force, LynProject? project = null)
@@ -103,7 +106,7 @@ public static class UiKit
         string dir = LynConfig.Load(projectDir).ComponentsDir();
         var files = new Dictionary<string, string>(StringComparer.Ordinal);
         if (Directory.Exists(dir))
-            foreach (string f in Directory.EnumerateFiles(dir, "*.lyncs", SearchOption.AllDirectories).Order(StringComparer.Ordinal))
+            foreach (string f in SourceFile.In(dir).Order(StringComparer.Ordinal))
                 files[Path.GetRelativePath(dir, f).Replace('\\', '/')] = File.ReadAllText(f, Encoding.UTF8);
         Directory.CreateDirectory(Path.GetDirectoryName(outPath)!);
         File.WriteAllText(outPath, LynJson.Stringify(new Dictionary<string, object?>
@@ -125,9 +128,9 @@ public static class UiKit
         if (new FileInfo(bundleFile).Length > (long)MaxBundleFiles * MaxBundleFileBytes / 10)
             throw new ArgumentException("UI bundle is too large");
         string raw = File.ReadAllText(bundleFile, Encoding.UTF8);
-        using var project = LynProject.FromDir(projectDir);
+        using var project = new LynProject(LynConfig.Load(projectDir)); // (not built: an error elsewhere in the app is no reason to refuse)
         string dir = project.Config.ComponentsDir();
-        return ParseBundle(raw).ContainsKey("files") ? InstallFiles(raw, dir, force) : new() { InstallText(raw, dir, force, project) };
+        return ParseBundle(raw).ContainsKey("files") ? InstallFiles(raw, dir, force, project.Config.Extension) : new() { InstallText(raw, dir, force, project) };
     }
 
     private static Dictionary<string, object?> ParseBundle(string raw)
@@ -151,12 +154,13 @@ public static class UiKit
         return InstallSource(name, source, destDir, force, project);
     }
 
-    /// <summary>Writes a component's source to <paramref name="destDir"/> as <c>&lt;Name&gt;.lyncs</c> after checking that it compiles.</summary>
+    /// <summary>Writes a component's source to <paramref name="destDir"/> as <c>&lt;Name&gt;.lyncs</c> (or .lcs, as the project says) after checking that it compiles.</summary>
     internal static string InstallSource(string name, string source, string destDir, bool force, LynProject? project)
     {
         string safe = SafeName(name);
-        if (Encoding.UTF8.GetByteCount(source) > MaxBundleFileBytes) throw new ArgumentException($"{safe}.lyncs is too large (max {MaxBundleFileBytes} bytes)");
-        if (ComponentNames(source, safe + ".lyncs").Count == 0) throw new ArgumentException($"{safe}.lyncs defines no component");
+        string file = $"{safe}.{project?.Config.Extension ?? SourceFile.Extensions[0]}";
+        if (Encoding.UTF8.GetByteCount(source) > MaxBundleFileBytes) throw new ArgumentException($"{file} is too large (max {MaxBundleFileBytes} bytes)");
+        if (ComponentNames(source, file).Count == 0) throw new ArgumentException($"{file} defines no component");
         return WriteComponent(safe, source, destDir, force, project);
     }
 
@@ -167,7 +171,7 @@ public static class UiKit
         catch (LynErrors.CompileError e) { throw new ArgumentException($"{fileName}:{e.Line}: {e.Message}", e); }
     }
 
-    private static List<string> InstallFiles(string bundleJson, string dir, bool force)
+    private static List<string> InstallFiles(string bundleJson, string dir, bool force, string extension)
     {
         var files = ParseBundle(bundleJson).GetValueOrDefault("files") as Dictionary<string, object?>
             ?? throw new ArgumentException("Invalid UI bundle: missing 'files' map");
@@ -180,9 +184,9 @@ public static class UiKit
         {
             string rel = kv.Key.Replace('\\', '/').TrimStart('/');
             if (rel.Contains("..", StringComparison.Ordinal) || rel.Any(char.IsControl) || rel.Contains(':')
-                || !rel.EndsWith(".lyncs", StringComparison.OrdinalIgnoreCase))
+                || !SourceFile.Is(rel))
                 throw new ArgumentException($"Unsafe component filename in bundle: {kv.Key}");
-            string dest = Path.GetFullPath(Path.Combine(compDir, rel));
+            string dest = SourceFile.Target(Path.GetFullPath(Path.Combine(compDir, SourceFile.Without(rel))), extension);
             if (!LynConfig.Within(dest, compDir)) throw new ArgumentException($"Path escapes components dir: {kv.Key}");
             if (kv.Value is not string source) throw new ArgumentException($"Not a text file in bundle: {kv.Key}");
             if (Encoding.UTF8.GetByteCount(source) > MaxBundleFileBytes)
@@ -202,7 +206,7 @@ public static class UiKit
 
     private static string WriteComponent(string name, string source, string destDir, bool force, LynProject? project)
     {
-        string path = Path.Combine(destDir, SafeName(name) + ".lyncs");
+        string path = SourceFile.Target(Path.Combine(destDir, SafeName(name)), project?.Config.Extension);
         if (!force && (File.Exists(path) || IsLink(path))) throw new IOException($"Component already exists: {path} (pass --force to overwrite)");
         Write(path, source, force, project);
         return path;

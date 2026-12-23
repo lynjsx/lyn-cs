@@ -37,6 +37,8 @@ public sealed class LynConfig
     /// <summary>lyn.json "migrations": the folder of the IMigration classes (default database/migrations).</summary>
     public string MigrationsDir { get; set; }
     /// <summary>The port lyncs serve listens on unless --port is given (lyn.json "port").</summary>
+    /// <summary>The extension of the source files that the generators write: "lyncs" or "lcs" (lyn.json "extension"). Both are always read.</summary>
+    public string Extension { get; set; } = SourceFile.Extensions[0];
     public int Port { get; set; } = DefaultPort;
     public const int DefaultPort = 8080;
     /// <summary>"spa": links load the next page in the background; "mpa": every link loads a whole page.</summary>
@@ -153,11 +155,11 @@ public sealed class LynConfig
         return files.ToList();
     }
 
-    /// <summary>The project's .lyncs files, sorted, wherever its lyn.json says they are.</summary>
+    /// <summary>The project's .lyncs and .lcs files, sorted, wherever its lyn.json says they are.</summary>
     public List<string> SourceFiles()
     {
         var files = new SortedSet<string>(StringComparer.Ordinal);
-        foreach (string dir in SourceDirs()) files.UnionWith(FilesIn(dir, "*.lyncs"));
+        foreach (string dir in SourceDirs()) files.UnionWith(SourceFile.In(dir));
         return files.ToList();
     }
 
@@ -253,7 +255,7 @@ public sealed class LynConfig
     public string? WrongTypesNotice() => _wrongTypes.Count == 0 ? null
         : "lyn.json: " + string.Join(", ", _wrongTypes.Select(e => $"\"{e.Key}\" must be {e.Value}")) + " (ignored: the default is used)";
 
-    private static readonly string[] Keys = ("name title sources ui pages components public cache navigation bootstrap database migrations port rpc_path live_path asset_base login_path dev studio"
+    private static readonly string[] Keys = ("name title sources ui pages components extension public cache navigation bootstrap database migrations port rpc_path live_path asset_base login_path dev studio"
         + " studio_remote csrf service_only max_body_bytes max_json_bytes max_live_streams hsts trusted_proxies redirect_hosts studio_hosts").Split(' ');
     private readonly List<string> _misspelled = new();
 
@@ -407,6 +409,11 @@ public sealed class LynConfig
         else if (pages is not null and not string) WrongType("pages", "text or false");
         else if ((s = Text(m, "pages")) is not null) Pages = InRoot(s);
         if ((s = Text(m, "components")) is not null) Components = InRoot(s);
+        if (m.TryGetValue("extension", out var ext) && ext is not null)
+        {
+            if (ext is string e && SourceFile.Extensions.Contains(e)) Extension = e;
+            else WrongType("extension", "\"lyncs\" or \"lcs\"");
+        }
         if ((s = Text(m, "public")) is not null) PublicDir = InRoot(s);
         if ((s = Text(m, "cache")) is not null) CacheDir = InRoot(s);
         if ((s = Text(m, "navigation")) is not null)

@@ -86,19 +86,24 @@ public static class LynCli
 
     private static int CmdNew(string[] args, TextWriter stdout, TextWriter stderr)
     {
-        const string usage = "Usage: lyncs new <dir> [--minimal|--api|--saas]";
-        string? target = null;
+        const string usage = "Usage: lyncs new <dir> [--minimal|--api|--saas] [--ext=lyncs|lcs]";
+        string? target = null, extension = null;
         string preset = "default";
         foreach (string a in args)
         {
             if (a.StartsWith("--", StringComparison.Ordinal) && AppScaffold.Presets.Contains(a[2..])) preset = a[2..];
+            else if (a.StartsWith("--ext=", StringComparison.Ordinal))
+            {
+                extension = a[6..];
+                if (!SourceFile.Extensions.Contains(extension)) { stderr.WriteLine($"Unknown extension '{LynResponse.LogSafe(extension, 40)}': Lyn C#'s source files end in {SourceFile.Known}"); return 1; }
+            }
             else if (a.StartsWith('-')) { stderr.WriteLine($"Unknown option {a}. {usage}"); return 1; }
             else target ??= a;
         }
         if (string.IsNullOrWhiteSpace(target)) { stderr.WriteLine(usage); return 1; }
 
         string dir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(target));
-        AppScaffold.Create(dir, preset);
+        AppScaffold.Create(dir, preset, extension ?? SourceFile.Extensions[0]);
         stdout.WriteLine($"Created Lyn C# ({preset}) app in {dir}");
         if (preset is "saas" or "api") stdout.WriteLine($"Then: lyncs migrate {target}   (creates the {(preset == "saas" ? "projects" : "items")} table)");
         stdout.WriteLine($"Run: lyncs serve {target}   (then open http://127.0.0.1:{LynConfig.DefaultPort}/)");
@@ -401,7 +406,7 @@ public static class LynCli
             if (res.Ok)
             {
                 proj.Load();
-                stdout.WriteLine($"OK: {res.Files} .lyncs files compiled cleanly ({proj.Components.Count} components, {proj.PageRoutes.Count} pages, {proj.Endpoints.Count} endpoints)");
+                stdout.WriteLine($"OK: {res.Files} source files compiled cleanly ({proj.Components.Count} components, {proj.PageRoutes.Count} pages, {proj.Endpoints.Count} endpoints)");
             }
             else
                 foreach (var d in res.Diagnostics)
@@ -491,7 +496,7 @@ public static class LynCli
         {
             File.WriteAllText(Path.Combine(cfg.CacheDir, kv.Value.ClassName + ".cs"), kv.Value.CSharpCode, Encoding.UTF8);
         }
-        stdout.WriteLine($"Cached {proj.CompiledFiles.Count} compiled .lyncs files in {cfg.CacheDir}");
+        stdout.WriteLine($"Cached {proj.CompiledFiles.Count} compiled source files in {cfg.CacheDir}");
         return 0;
     }
 
@@ -529,7 +534,7 @@ public static class LynCli
     {
         if (!Re.IsMatch(asked, @"\A[A-Za-z][A-Za-z0-9_]*\z")) throw new ArgumentException($"make:component takes a name such as UserCard, not '{asked}'");
         string name = char.ToUpperInvariant(asked[0]) + asked[1..];
-        return WriteNew(Path.Combine(cfg.ComponentsDir(), name + ".lyncs"), $$"""
+        return WriteNew(SourceFile.Target(Path.Combine(cfg.ComponentsDir(), name), cfg.Extension), $$"""
             public LynNode {{name}}(string title = "{{name}}", LynNode? children = null) {
                 return (
                     <section>
@@ -546,7 +551,7 @@ public static class LynCli
     {
         string pages = cfg.PagesDir() ?? throw new ArgumentException("lyn.json says \"pages\": false: write a component with [Route(\"/path\")] instead");
         string route = asked.Trim('/');
-        if (route.EndsWith(".lyncs", StringComparison.OrdinalIgnoreCase)) route = route[..^6];
+        route = SourceFile.Without(route);
         const string word = @"[A-Za-z0-9_-]+", param = @"\[(?:\.\.\.)?[A-Za-z_][A-Za-z0-9_]*\]";
         if (!Re.IsMatch(route, $@"\A(?:{word}|{param})(?:/(?:{word}|{param}))*\z")) throw new ArgumentException($"make:page takes a path such as about, users/[id] or blog/[...slug], not '{asked}'");
         var parameters = Re.Matches(route, @"\[(?:\.\.\.)?([A-Za-z_][A-Za-z0-9_]*)\]").Select(m => m.Groups[1].Value).ToList();
@@ -554,7 +559,7 @@ public static class LynCli
         if (char.IsAsciiDigit(name[0])) name = "P" + name;
         // Files are the URL's words: lower case, except in the brackets, where the parameter's name is
         string file = Re.Replace(route, @"(\[[^\]]*\])|[A-Z]+", m => m.Groups[1].Success ? m.Value : m.Value.ToLowerInvariant());
-        return WriteNew(Path.Combine(pages, file.Replace('/', Path.DirectorySeparatorChar) + ".lyncs"), $$"""
+        return WriteNew(SourceFile.Target(Path.Combine(pages, file.Replace('/', Path.DirectorySeparatorChar)), cfg.Extension), $$"""
             public LynNode {{name}}Page({{string.Join(", ", parameters.Select(p => "string " + p))}}) {
                 Page.title("{{name}}");
                 return (
@@ -968,13 +973,13 @@ public static class LynCli
             stdout.WriteLine("Exported UI bundle to " + UiKit.ExportBundle(dir, pos.Count > 0 ? pos[0] : "lyn-ui-bundle.json"));
             return 0;
         }
-        string file = pos[0].EndsWith(".lyncs", StringComparison.OrdinalIgnoreCase) ? pos[0] : Path.Combine(LynConfig.Load(dir).ComponentsDir(), pos[0] + ".lyncs");
+        string file = SourceFile.Is(pos[0]) ? pos[0] : SourceFile.Target(Path.Combine(LynConfig.Load(dir).ComponentsDir(), pos[0]), null);
         var meta = new Dictionary<string, object?>();
         foreach (string key in new[] { "name", "version", "author", "description" })
             if (flags.TryGetValue(key, out string? v) && v.Length > 0) meta[key] = v;
         if (flags.TryGetValue("tags", out string? tags) && tags.Length > 0)
             meta["tags"] = tags.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList<object?>();
-        string outFile = flags.GetValueOrDefault("out") is { Length: > 0 } o ? o : Path.Combine("dist", "ui", Path.GetFileNameWithoutExtension(file) + ".lyn-ui.json");
+        string outFile = flags.GetValueOrDefault("out") is { Length: > 0 } o ? o : Path.Combine("dist", "ui", SourceFile.Name(file) + ".lyn-ui.json");
         UiKit.Export(file, outFile, meta);
         stdout.WriteLine("Exported " + Path.GetFullPath(outFile));
         return 0;
@@ -997,11 +1002,11 @@ Lyn C# (.lyncs) CLI v{LynConfig.Version} — Zero-dependency full-stack JSX-in-C
 Usage: lyncs <command> [options]
 
 Commands:
-  new <dir> [--minimal|--api|--saas]    Scaffold a new Lyn C# project
+  new <dir> [--minimal|--api|--saas] [--ext=lyncs|lcs]   Scaffold a new Lyn C# project
   serve [dir] [--port 8080] [--prod]    Start standalone HTTP server + HMR + Studio + Admin
               [--service] [--worker]
               [--split | --split=billing,reports | --split=billing=http://host:port] [--replicas=N]
-  check [dir] [--format text|json|github] Compile & type-check all .lyncs files via Roslyn
+  check [dir] [--format text|json|github] Compile & type-check every .lyncs and .lcs file via Roslyn
   list [dir] [--json]                   List discovered pages, [Route] endpoints, and RPCs
   compile <file.lyncs> [--js]           Inspect generated C# class or tree-shaken ES2020 JS
   cache [dir] / clear [dir]             Pre-compile or clear .lyn-cache

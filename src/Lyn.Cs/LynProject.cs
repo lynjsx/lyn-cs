@@ -413,6 +413,16 @@ public sealed partial class LynProject : IDisposable
             foreach (var fn in cf.Analysis.Functions)
                 if (fn.Service is not null || fn.Admin is not null || fn.Auth is not null || fn.RateLimit is not null || fn.Permissions.Count > 0)
                     byName.Add(fn.Name);
+        // One page, layout and 404 page for a place: which of two files counts would be a matter of their order
+        var places = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var cf in _compiledFiles.Values)
+        {
+            if (Config.PagesDir() is not { } pagesDir || !LynConfig.Within(cf.File, pagesDir) || cf.Analysis.Components.Count == 0) continue;
+            string stem = SourceFile.Name(cf.File), kind = IsLayout(stem) ? "layout" : IsNotFound(stem) ? "not_found" : "";
+            string place = kind.Length > 0 ? Path.Combine(Path.GetDirectoryName(cf.File)!, kind) : SourceFile.Without(cf.File);
+            if (!places.TryAdd(place, cf.File))
+                throw new LynErrors.CompileError($"{DisplayPath(cf.File)} and {DisplayPath(places[place])} are both the {(kind == "layout" ? "layout of this folder" : kind.Length > 0 ? "404 page of this folder" : "page of the same address")}: keep one of them", cf.File, 1, 1);
+        }
         var seen = new Dictionary<string, (string File, int Line)>(StringComparer.Ordinal);
         void Add(string what, string kind, string hint, string file, int line)
         {
@@ -449,7 +459,7 @@ public sealed partial class LynProject : IDisposable
         {
             case JsxComponent cp:
                 if (!defined.Contains(cp.Name))
-                    throw new LynErrors.CompileError($"Unknown component <{cp.Name}> (not defined in any .lyncs file of the project)", file, cp.Line, 1);
+                    throw new LynErrors.CompileError($"Unknown component <{cp.Name}> (not defined in any source file of the project)", file, cp.Line, 1);
                 foreach (var c in cp.Children) CheckJsxComponents(c, defined, file);
                 break;
             case JsxElement el:
@@ -797,14 +807,17 @@ public sealed partial class LynProject : IDisposable
         return null;
     }
 
+    private static bool IsLayout(string stem) => stem.Equals("layout", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsNotFound(string stem) => stem.Equals("not_found", StringComparison.OrdinalIgnoreCase) || stem.Equals("NotFound", StringComparison.Ordinal);
+
     /// <summary>The layout of each folder under ui/pages/: the first component of its layout.lyncs.</summary>
     private static Dictionary<string, string> LayoutsByDir(IEnumerable<(string Path, Analyzer.Analysis Analysis)> files)
     {
         var layoutsByDir = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var (path, analysis) in files)
         {
-            string stem = Path.GetFileNameWithoutExtension(path);
-            if (stem.Equals("layout", StringComparison.OrdinalIgnoreCase) && analysis.Components.Count > 0)
+            if (IsLayout(SourceFile.Name(path)) && analysis.Components.Count > 0)
                 layoutsByDir[Path.GetFullPath(Path.GetDirectoryName(path)!)] = analysis.Components[0].Name;
         }
         return layoutsByDir;
@@ -824,10 +837,10 @@ public sealed partial class LynProject : IDisposable
         if (!path.StartsWith(pagesDir + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) || analysis.Components.Count == 0)
             yield break;
         var mainComp = analysis.Components[^1];
-        string stem = Path.GetFileNameWithoutExtension(path);
-        if (stem.Equals("not_found", StringComparison.OrdinalIgnoreCase) || stem.Equals("NotFound", StringComparison.Ordinal))
+        string stem = SourceFile.Name(path);
+        if (IsNotFound(stem))
             yield return ("/*path", mainComp.Name, false, true);
-        else if (!stem.Equals("layout", StringComparison.OrdinalIgnoreCase) && mainComp.Route is null)
+        else if (!IsLayout(stem) && mainComp.Route is null)
             yield return (FilePathToRoute(pagesDir, path), mainComp.Name, false, false);
     }
 
@@ -852,7 +865,7 @@ public sealed partial class LynProject : IDisposable
     private static string FilePathToRoute(string pagesDir, string filePath)
     {
         string rel = Path.GetRelativePath(pagesDir, filePath).Replace('\\', '/');
-        if (rel.EndsWith(".lyncs", StringComparison.OrdinalIgnoreCase)) rel = rel[..^6];
+        rel = SourceFile.Without(rel);
         var segs = rel.Split('/', StringSplitOptions.RemoveEmptyEntries);
         var parts = new List<string>();
         for (int i = 0; i < segs.Length; i++)

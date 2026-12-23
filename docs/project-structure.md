@@ -30,7 +30,22 @@ process. An `app/` or `src/` folder that holds a `.csproj` is a .NET project of 
 compile as app code.
 
 Other folders under `ui/` are yours: `ui/api/` for JSON endpoints, `ui/billing/` for a team's feature. Every
-`.lyncs` file under a source folder belongs to the project.
+source file under a source folder belongs to the project.
+
+## File extensions
+
+A source file ends in `.lyncs` or in `.lcs`: `Card.lyncs` and `Card.lcs` are the same kind of file. Use the one you
+like, or both in one project; components, pages, layouts and hot reloading work across them. To switch, rename the
+files: nothing in them changes, and addresses stay the same (`ui/pages/about.lcs` is still `/about`). The extension
+is written in small letters, as here.
+
+`"extension"` in lyn.json says which one the generators write (`lyncs make:component`, `make:page`, `make:crud`,
+`ui:add`, `ui:install`, Studio's UI kit). `lyncs new my-app --ext=lcs` starts an app with it. A component can't be in
+two files, so having both `Card.lyncs` and `Card.lcs` is an error that names both files, and so are two layouts or two
+404 pages in one folder. The generators replace or refuse the file that is there, whichever extension it has.
+
+Every Lyn port has two extensions: its own `.lyn…` one, and `l` with the language's (`.lphp`, `.lpy`, `.lrs`, `.lgo`).
+These guides write `.lyncs`; all they say holds for `.lcs`.
 
 ## lyn.json
 
@@ -40,6 +55,7 @@ Other folders under `ui/` are yours: `ui/api/` for JSON endpoints, `ui/billing/`
   "sources": { "ui": "" },
   "pages": "ui/pages",
   "components": "ui/components",
+  "extension": "lyncs",
   "public": "public",
   "cache": ".lyn-cache",
   "navigation": "spa",
@@ -61,9 +77,10 @@ access rules. Keys Lyn doesn't know are ignored.
 | Key | Meaning | Default |
 | --- | --- | --- |
 | `name` | The app's name: the Admin Console's title (`<name> Admin`) and the title of a page that sets none | none (`Lyn Admin`) |
-| `sources` | The source folders. Lyn C# reads the `.lyncs` files under each one; the value of a folder is unused, so `{"ui": ""}` and the list `["ui"]` mean the same. The `pages` and `components` folders are read too, wherever they are | `{"ui": ""}` |
+| `sources` | The source folders. Lyn C# reads the `.lyncs` and `.lcs` files under each one; the value of a folder is unused, so `{"ui": ""}` and the list `["ui"]` mean the same. The `pages` and `components` folders are read too, wherever they are | `{"ui": ""}` |
 | `pages` | The pages folder; `false` for none (`[Route]` endpoints still work) | `pages` in the first source folder |
 | `components` | The components folder: where `lyncs make:component`, `lyncs ui:add`, Studio's UI kit and the generators put components | `components` in the first source folder |
+| `extension` | What the generators name source files: `"lyncs"` or `"lcs"`. Files of both are always read | `"lyncs"` |
 | `public` | Static files, served as they are (never dotfiles) | `public` |
 | `cache` | The generated C# files `lyncs cache` writes, and what Lyn Studio keeps in development (`studio/`: [sent mail and the last runs of tasks](studio-lsp-testing.md#activity-live-events-scheduled-tasks-and-mail)). Keep it out of git | `.lyn-cache` |
 | `navigation` | `"spa"`: links load the next page in the background and keep shared layouts alive; `"mpa"`: every link loads a whole page | `"spa"` |

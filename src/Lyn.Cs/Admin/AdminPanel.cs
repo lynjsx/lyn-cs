@@ -605,7 +605,7 @@ public sealed class AdminPanel
         return LynResponse.Json(new Dictionary<string, object?>(StringComparer.Ordinal)
         {
             ["ok"] = true, ["title"] = Title, ["prefix"] = _cfg.Prefix,
-            ["framework"] = PortInfo.Framework(), ["features"] = PortInfo.AdminFeatures, ["text"] = PortInfo.AdminText(),
+            ["framework"] = PortInfo.Framework(_project.Config.Extension), ["features"] = PortInfo.AdminFeatures, ["text"] = PortInfo.AdminText(),
             ["rpcPath"] = _cfg.RpcPath, ["studioUrl"] = _cfg.StudioUrl?.Invoke(),
             ["mode"] = HasExplicitAuth() ? "guarded" : "dev-loopback",
             ["loggedIn"] = activeUser is not null, ["loginAvailable"] = LoginAvailable(),

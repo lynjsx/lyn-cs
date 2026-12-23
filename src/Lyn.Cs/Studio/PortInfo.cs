@@ -35,13 +35,13 @@ internal static class PortInfo
     /// <summary>Every feature of the Admin Console.</summary>
     public static readonly string[] AdminFeatures = { "groups", "login", "devLogin", "rbac", "rbac.inspect", "docs", "csv.import", "csv.export" };
 
-    public static Dictionary<string, object?> Framework() => new()
+    public static Dictionary<string, object?> Framework(string extension) => new()
     {
         ["name"] = "Lyn C#",
         ["id"] = "lyn-cs",
         ["lang"] = "csharp",
         ["version"] = LynConfig.Version,
-        ["fileExt"] = ".lyncs",
+        ["fileExt"] = "." + extension,
         ["runtime"] = ".NET",
         ["runtimeVersion"] = RuntimeInformation.FrameworkDescription.Replace(".NET ", ""),
         ["componentsRepo"] = RemoteRegistry.DefaultRepo,

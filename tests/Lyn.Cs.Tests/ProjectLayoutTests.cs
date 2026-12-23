@@ -32,14 +32,14 @@ public static class ProjectLayoutTests
         return new Ran(code, o.ToString(), e.ToString());
     }
 
-    private static Ran Done(params string[] args)
+    internal static Ran Done(params string[] args)
     {
         var r = Cli(args);
         AssertEqual(0, r.Code, string.Join(' ', args) + " succeeds: " + r);
         return r;
     }
 
-    private static Ran Failed(string part, params string[] args)
+    internal static Ran Failed(string part, params string[] args)
     {
         var r = Cli(args);
         AssertEqual(1, r.Code, string.Join(' ', args) + " fails: " + r);
@@ -47,13 +47,13 @@ public static class ProjectLayoutTests
         return r;
     }
 
-    private static string Temp(string? name = null)
+    internal static string Temp(string? name = null)
     {
         string dir = MakeTempDir("lyncs layout ü-");
         return name is null ? dir : Path.Combine(dir, name);
     }
 
-    private static string App(params string[] files)
+    internal static string App(params string[] files)
     {
         string dir = Temp();
         for (int i = 0; i < files.Length; i += 2) Write(dir, files[i], files[i + 1]);
@@ -61,7 +61,7 @@ public static class ProjectLayoutTests
     }
 
     /// <summary>What <paramref name="work"/> writes to stderr.</summary>
-    private static string Stderr(Action work)
+    internal static string Stderr(Action work)
     {
         var before = Console.Error;
         var said = new StringWriter();
@@ -70,14 +70,14 @@ public static class ProjectLayoutTests
         return said.ToString();
     }
 
-    private static List<string> FilesOf(string dir) =>
+    internal static List<string> FilesOf(string dir) =>
         Directory.EnumerateFiles(dir, "*", new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = 0 })
             .Select(f => Path.GetRelativePath(dir, f).Replace('\\', '/')).Order(StringComparer.Ordinal).ToList();
 
     private static LynApp _app = null!;
 
     /// <summary>The started app in <paramref name="dir"/>, for the time of <paramref name="use"/>.</summary>
-    private static void InApp(string dir, Action<LynAppTester> use)
+    internal static void InApp(string dir, Action<LynAppTester> use)
     {
         var app = _app = LynApp.FromDir(dir);
         try
@@ -92,7 +92,7 @@ public static class ProjectLayoutTests
         }
     }
 
-    private static void ATest(string name, Action body) => Test(name, () =>
+    internal static void ATest(string name, Action body) => Test(name, () =>
     {
         LynReset.All();
         try { body(); } finally { LynReset.All(); }
@@ -130,7 +130,7 @@ public static class ProjectLayoutTests
         AssertContains(made.Out, "http://127.0.0.1:8080/");
         Same(List(".env", ".gitignore", "app/LynStartup.cs", "database/migrations/.gitkeep", "lyn.json", "public/style.css", "ui/components/Counter.lyncs",
             "ui/pages/index.lyncs", "ui/pages/layout.lyncs", "ui/pages/not_found.lyncs"), FilesOf(dir), "exactly the standard layout");
-        AssertEqual("""{"name":"My Shop","sources":{"ui":""},"pages":"ui/pages","components":"ui/components","public":"public","cache":".lyn-cache" """.Trim()
+        AssertEqual("""{"name":"My Shop","sources":{"ui":""},"pages":"ui/pages","components":"ui/components","extension":"lyncs","public":"public","cache":".lyn-cache" """.Trim()
             + ""","navigation":"spa","bootstrap":"app/LynStartup.cs","database":"database/app.sqlite","migrations":"database/migrations","port":8080}""",
             Regex.Replace(File.ReadAllText(Path.Combine(dir, "lyn.json")), @"\s*\n\s*|(?<=:) ", ""), "exactly the standard keys, in their order");
         foreach (string f in FilesOf(dir)) AssertFalse(File.ReadAllBytes(Path.Combine(dir, f)).Take(3).SequenceEqual(new byte[] { 0xEF, 0xBB, 0xBF }), f + " has no BOM");
@@ -146,7 +146,7 @@ public static class ProjectLayoutTests
         string other = Temp("other");
         Done("new", other);
         AssertFalse(File.ReadAllText(Path.Combine(other, ".env")).Contains(key), "another app has another key");
-        AssertContains(Done("check", dir).Out, "4 .lyncs files compiled cleanly (4 components, 1 pages");
+        AssertContains(Done("check", dir).Out, "4 source files compiled cleanly (4 components, 1 pages");
         LynReset.All();
 
         InApp(dir, t =>
@@ -500,7 +500,7 @@ public static class ProjectLayoutTests
             new[] { "make:migration", "☕" }, new[] { "make:model", "9" }, new[] { "make:model", "Ok", "--fields=a:blob" } })
             AssertEqual(1, Cli(bad.Take(2).Append(dir).Concat(bad.Skip(2)).ToArray()).Code, string.Join(' ', bad) + " is refused");
         foreach (string cmd in new[] { "make:page", "make:component", "make:job", "make:model", "make:migration", "make:crud", "ui:add", "ui:install" }) Failed("Usage: lyncs " + cmd, cmd);
-        AssertContains(Done("check", dir).Out, "OK: 5 .lyncs files", "everything generated compiles");
+        AssertContains(Done("check", dir).Out, "OK: 5 source files", "everything generated compiles");
         LynReset.All();
         InApp(dir, t =>
         {
@@ -595,7 +595,7 @@ public static class ProjectLayoutTests
             AssertTrue(File.Exists(Path.Combine(dir, RemoteRegistry.LockFile)));
             Failed("already", "ui:add", "acme/ui:components/Card.lyncs", dir);
             Failed("404", "ui:add", "acme/ui:components/Nope.lyncs", dir);
-            Failed("Only .lyncs or .lyn-ui.json", "ui:add", "acme/ui:../../etc/passwd", dir);
+            Failed("Only .lyncs, .lcs or .lyn-ui.json", "ui:add", "acme/ui:../../etc/passwd", dir);
             AssertEqual(1, Cli("ui:add", "not a repo:x.lyncs", dir).Code);
         }
         finally { RemoteRegistry.SetFetcher(null); }
@@ -632,7 +632,7 @@ public static class ProjectLayoutTests
         var files = LynConfig.Load(dir).SourceFiles();
         AssertEqual(2, files.Count, string.Join(", ", files));
         AssertTrue(files.Any(f => f.EndsWith("Card.lyncs", StringComparison.Ordinal)), "a folder that apps share");
-        AssertContains(Done("check", dir).Out, "OK: 2 .lyncs files");
+        AssertContains(Done("check", dir).Out, "OK: 2 source files");
     }
 
     internal static int FreePort()

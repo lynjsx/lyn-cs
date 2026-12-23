@@ -312,7 +312,7 @@ Before committing or deploying, run `./bin/lyncs check` to parse, analyze, and R
 Expected output:
 
 ```text
-OK: 7 .lyncs files compiled cleanly (7 components, 4 pages, 0 endpoints)
+OK: 7 source files compiled cleanly (7 components, 4 pages, 0 endpoints)
 ```
 
 List every discovered page route, REST endpoint, and server RPC:

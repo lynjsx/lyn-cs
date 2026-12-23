@@ -757,6 +757,56 @@ public static class DocChallengeTests
                 """, before: "for (const area of $$('textarea')) area.value = 'typed';");
         });
 
+        Test("<select value={...}>: the server marks the option of that value, on a page without scripts and in a block", () =>
+        {
+            const string options = """
+                <option value="a">A</option><option value="b" selected>B</option><option value="x &gt; &quot;y&quot;">C</option><option value="1">One</option>
+                """;
+            var app = LynApp.FromDir(Project("ui/pages/still.lyncs", """
+                public LynNode Still() {
+                    string b = "b"; string odd = "x > \"y\""; string text = "Two words"; int one = 1; bool yes = true; string? none = null;
+                    var many = new List<string> { "a", "b" };
+                    var few = new List<string>();
+                    var rows = new List<string> { "north", "south" };
+                    return (<form>
+                        <select id="fixed" value="b"><option value="a">A</option><option value="b">B</option><option value="b">again</option></select>
+                        <select id="text" value={text}><option>One</option><option>Two
+                            words</option></select>
+                        <select id="other" value={"a"}>OPTIONS</select>
+                        <select id="odd" value={odd}>OPTIONS</select>
+                        <select id="one" value={one}>OPTIONS</select>
+                        <select id="yes" value={yes}>OPTIONS</select>
+                        <select id="none" value={none}><option value="">Choose</option><option value="b" selected>B</option></select>
+                        <select id="nothing" value={"zz"}>OPTIONS</select>
+                        <select id="many" multiple value={many}>OPTIONS</select>
+                        <select id="few" multiple value={few}>OPTIONS</select>
+                        <select id="groups" value={"south"}>{rows.Select(r => <optgroup label={r}><option value={r}>{r}</option></optgroup>)}</select>
+                        <select id="own"><option value="a">A</option><option value="b" selected>B</option></select>
+                    </form>);
+                }
+                """.Replace("OPTIONS", options.Trim()), "ui/pages/index.lyncs", """
+                public LynNode Home() {
+                    string pick = state("b"); bool open = state(true); int n = state(0);
+                    return (<form>
+                        <select id="plain" value={pick}><option value="a">A</option><option value="b">B</option></select>
+                        <p>{open ? <b>{n}<select id="block" value={pick} onChange={e => { pick = e.target.value; }}><option value="a">A</option><option value="b">B</option></select></b> : null}</p>
+                    </form>);
+                }
+                """));
+            string body = (string)PageOf(app, "/still")["body"]!;
+            string Marked(string html, string id)
+            {
+                string select = System.Text.RegularExpressions.Regex.Match(html, $"<select[^>]* id=\"{id}\"[^>]*>(.*?)</select>", System.Text.RegularExpressions.RegexOptions.Singleline).Value;
+                AssertTrue(select != "" && !select[..select.IndexOf('>')].Contains(" value="), id + ": a select has no value attribute: " + select);
+                return string.Join("|", System.Text.RegularExpressions.Regex.Matches(select, "<option([^>]*) selected>([^<]*)").Select(m => m.Groups[2].Value.Contains("words") ? "words" : m.Groups[2].Value));
+            }
+            foreach (var (id, wanted) in new[] { ("fixed", "B"), ("text", "words"), ("other", "A"), ("odd", "C"), ("one", "One"), ("yes", "One"), ("none", "Choose"),
+                ("nothing", ""), ("many", "A|B"), ("few", ""), ("groups", "south"), ("own", "B") })
+                AssertEqual(wanted, Marked(body, id), id);
+            string home = (string)PageOf(app, "/")["body"]!;
+            AssertEqual("B B", Marked(home, "plain") + " " + Marked(home, "block"), "with state");
+        });
+
         Test("A focused keyed row keeps its focus when it moves (template rows and element rows)", () =>
         {
             if (!HasNode()) return;

@@ -203,6 +203,7 @@ public abstract class LynBase
     private static readonly Regex SelectedRe = new(@"\sselected(?:=""[^""]*"")?(?=[\s>/]|\z)", RegexOptions.Compiled | RegexOptions.IgnoreCase);
     private static readonly Regex OptionValueRe = new(@"\svalue=""([^""]*)""", RegexOptions.Compiled | RegexOptions.IgnoreCase);
     private static readonly Regex TagRe = new("<[^>]*>", RegexOptions.Compiled);
+    private static readonly Regex BlanksRe = new("[ \\t\\n\\f\\r]+", RegexOptions.Compiled); // as a browser reads an option's text
 
     /// <summary>What stands in a &lt;select value={...}&gt;: the option of that value is marked (each one of them, for a list), no other.</summary>
     protected static string _options(object? val, string html)
@@ -214,7 +215,7 @@ public abstract class LynBase
         {
             string attrs = SelectedRe.Replace(m.Groups[1].Value, "");
             var own = OptionValueRe.Match(attrs);
-            string value = System.Net.WebUtility.HtmlDecode(own.Success ? own.Groups[1].Value : TagRe.Replace(m.Groups[2].Value, "").Trim());
+            string value = System.Net.WebUtility.HtmlDecode(own.Success ? own.Groups[1].Value : BlanksRe.Replace(TagRe.Replace(m.Groups[2].Value, ""), " ").Trim(' '));
             if ((many || !found) && wanted.Contains(value))
             {
                 found = true;

@@ -28,7 +28,7 @@ public static class RemoteRegistry
     public const string DefaultRepo = "lynjsx/cs-components";
     public const string DefaultBranch = "main";
     public const string LockFile = "lyn-ui.lock.json";
-    private const string Bundle = ".lyn-ui.json", Component = ".lyncs";
+    private const string Bundle = ".lyn-ui.json";
     /// <summary>The most bytes read of one file or listing: a component is a few KB.</summary>
     private const int MaxBytes = 5 * 1024 * 1024;
     private static readonly TimeSpan CacheFor = TimeSpan.FromMinutes(5), CommitFor = TimeSpan.FromMinutes(1);
@@ -270,7 +270,7 @@ public static class RemoteRegistry
     /// </summary>
     public static Installed InstallPinned(string? file, string destDir, string? repo, string? branch, string? commit, bool overwrite, LynProject? project = null)
     {
-        if (PathOf(file) is not { } path || !IsComponent(path)) throw new ArgumentException($"Only .lyncs or .lyn-ui.json component files can be installed: '{file}'");
+        if (PathOf(file) is not { } path || !IsComponent(path)) throw new ArgumentException($"Only .lyncs, .lcs or .lyn-ui.json component files can be installed: '{file}'");
         if (commit is not null && !Commit.IsMatch(commit)) throw new ArgumentException($"Not a commit: '{commit}'");
         string b = CheckBranch(branch);
         var p = ReadFile(path, repo, commit ?? b);
@@ -352,7 +352,7 @@ public static class RemoteRegistry
     }
 
     private static bool IsComponent(string file) =>
-        PathOf(file) is not null && (file.EndsWith(Component, StringComparison.Ordinal) || file.EndsWith(Bundle, StringComparison.Ordinal));
+        PathOf(file) is not null && (SourceFile.Is(file) || file.EndsWith(Bundle, StringComparison.Ordinal));
 
     private static string? Asset(object? v) => PathOf(v) is { } f && (IsComponent(f) || f.EndsWith(".md", StringComparison.Ordinal)) ? f : null;
 
@@ -363,7 +363,7 @@ public static class RemoteRegistry
     private static string BaseName(string file)
     {
         string n = file[(file.LastIndexOf('/') + 1)..];
-        return n.EndsWith(Bundle, StringComparison.Ordinal) ? n[..^Bundle.Length] : n.EndsWith(Component, StringComparison.Ordinal) ? n[..^Component.Length] : n;
+        return n.EndsWith(Bundle, StringComparison.Ordinal) ? n[..^Bundle.Length] : SourceFile.Name(n);
     }
 
     private static string Words(string s) =>
