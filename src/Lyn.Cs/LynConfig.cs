@@ -36,9 +36,9 @@ public sealed class LynConfig
     public string? Database { get; set; }
     /// <summary>lyn.json "migrations": the folder of the IMigration classes (default database/migrations).</summary>
     public string MigrationsDir { get; set; }
-    /// <summary>The port lyncs serve listens on unless --port is given (lyn.json "port").</summary>
     /// <summary>The extension of the source files that the generators write: "lyncs" or "lcs" (lyn.json "extension"). Both are always read.</summary>
     public string Extension { get; set; } = SourceFile.Extensions[0];
+    /// <summary>The port lyncs serve listens on unless --port is given (lyn.json "port").</summary>
     public int Port { get; set; } = DefaultPort;
     public const int DefaultPort = 8080;
     /// <summary>"spa": links load the next page in the background; "mpa": every link loads a whole page.</summary>

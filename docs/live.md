@@ -1,6 +1,6 @@
 # Realtime `live()` Subscriptions (`LiveHub`)
 
-**What You'll Learn:** How to make any `.lyncs` component update automatically across every open browser tab when data changes on the server — using a single line of C# (`live(...)`), with zero WebSocket boilerplate, built-in deny-by-default channel authorization, ETag `304` + native Server-Sent Events (SSE), and Redis/Mercure multi-server scale-out.
+**What You'll Learn:** How to make any `.lyncs` component update automatically across every open browser tab when data changes on the server — using a single line of C# (`live(...)`), with zero WebSocket boilerplate, built-in deny-by-default channel authorization, ETag `304` + native Server-Sent Events (SSE), and what happens with more than one server.
 
 ---
 
@@ -135,7 +135,7 @@ hub.Authorize((channel, user) => {
 
 ---
 
-## 3. Protocols & Multi-Node Scale-Out (ETag `304`, SSE, Redis & Mercure)
+## 3. Protocols & Several Servers (ETag `304`, SSE, Redis & Mercure)
 
 ### Single-Node Modes (Built-In)
 
@@ -168,7 +168,7 @@ app.Project.LiveHub.UseMercure(
 
 In development, Lyn Studio (`/_lyn/studio` → **Activity** → **Live Hub**) shows the channels and the latest events of this server process, and sends one.
 
-To receive the events of other servers too, implement `ILiveTransport` and give it to `UseTransport(...)`. `Publish` sends an event on. `Poll(afterCursor, channels)` returns the events of the other servers as dictionaries with `id`, `channel`, `payload` and `ts`; the hub asks for them whenever it has nothing newer itself.
+To receive the events of other servers too, implement `ILiveTransport` and give it to `UseTransport(...)`. `Publish` sends an event on. Receive in the background, and keep the last few hundred events. `Poll(afterCursor, channels)` returns those of the other servers with a higher `id`, as dictionaries with `id`, `channel`, `payload` and `ts`. It is called for every browser that asks, so it answers from memory. `id` is a number of this server, not one from the sender: the time in milliseconds at which it received the event, or one more than the last `id` and the hub's `Cursor` when that is higher. A browser that already heard something newer never asks for an older number again.
 
 ---
 

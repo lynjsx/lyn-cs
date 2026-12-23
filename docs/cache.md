@@ -167,5 +167,5 @@ If you cache `"users:list"` for 5 minutes and a user signs up, the list will loo
 ## Next Steps
 
 - [Database, Migrations & ORM](database.md) — pair `LynCache.Remember` with `LynDb` queries.
-- [Realtime `live()` Subscriptions](live.md) — scale live events across nodes with `RedisLiveTransport`.
+- [Realtime `live()` Subscriptions](live.md) — live events, which stay in the server process that sent them (Redis passes them on to other programs only).
 - [Durable Job Queue & Live Progress](queue.md) — warm caches asynchronously in background jobs.

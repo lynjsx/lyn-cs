@@ -958,7 +958,8 @@ public sealed class LynApp
             });
         }
 
-        string etag = Project.LiveHub.EtagFor(channels);
+        var (upTo, events) = Project.LiveHub.Read(afterCursor, channels);
+        string etag = LiveHub.EtagFor(channels, upTo); // (of this answer: with a newer one, an event that came since would be a 304)
         string? inm = req.Header("if-none-match");
         if (!string.IsNullOrEmpty(inm) && inm.Trim() == etag)
         {
@@ -969,7 +970,6 @@ public sealed class LynApp
             }, Array.Empty<byte>());
         }
 
-        var (upTo, events) = Project.LiveHub.Read(afterCursor, channels);
         return LynResponse.Json(
             new Dictionary<string, object?> { ["cursor"] = upTo, ["events"] = events },
             200,

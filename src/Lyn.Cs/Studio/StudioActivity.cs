@@ -194,13 +194,15 @@ internal sealed class StudioActivity
     private Dictionary<string, object?> InAnotherProcess(string id, LynSchedule.ScheduledTask task)
     {
         if (!task.Lock()) return Result("skipped", error: Activity.StillRunning); // a worker in this process runs it (serve --worker)
-        RemoveOldFolders();
-        string dir = Directory.CreateTempSubdirectory(FolderName).FullName, file = Path.Combine(dir, "run.json"); // only this user can open it
+        string? dir = null;
         FileStream? mine = null;
         Process? process = null;
         Task printed = Task.CompletedTask;
         try
         {
+            RemoveOldFolders();
+            dir = Directory.CreateTempSubdirectory(FolderName).FullName; // only this user can open it
+            string file = Path.Combine(dir, "run.json");
             mine = Held(Path.Combine(dir, LockName));
             PrivateFiles.WriteAllText(file, LynJson.Stringify(Map(("id", id))));
             var psi = LynCli.SelfCommand();
@@ -235,7 +237,7 @@ internal sealed class StudioActivity
             task.Unlock();
             _ = printed.ContinueWith(_ => process?.Dispose(), TaskScheduler.Default); // (it may go on, and print)
             mine?.Dispose();
-            try { Directory.Delete(dir, recursive: true); } catch (IOException) { /* a temporary folder, and its answer is known */ }
+            try { if (dir is not null) Directory.Delete(dir, recursive: true); } catch (IOException) { /* a temporary folder, and its answer is known */ }
         }
     }
 

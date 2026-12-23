@@ -32,6 +32,8 @@ public static class StudioActivityTests
         ATest("live: what a hub besides this process says, without its password", LiveTransports);
         ATest("live: who may listen to a channel, and events that come from another server", LiveGuards);
         ATest("live: a page's values and events that come while it is made", LivePage);
+        ATest("live: a transport that receives what other servers sent", LiveFromOtherServers);
+        ATest("live: an event of one database doesn't wait for a transaction on another", LiveOfTwoDatabases);
         ATest("live: the open streams of a real server are counted", LiveStreams);
         ATest("schedules: the tasks, their next and last run, here and in other processes", Schedules);
         ATest("Run now, in a process of its own", RunNow);
@@ -436,6 +438,75 @@ public static class StudioActivityTests
         Same(List(), hub.Since(1, new() { "down" }), "one that doesn't answer has nothing");
     });
 
+    /// <summary>A transport that receives too, as docs/live.md describes it: a browser hears each event once, whichever server sent it.</summary>
+    private static void LiveFromOtherServers() => InApp(Project("ui/pages/index.lyncs", Home), app =>
+    {
+        var hub = app.Project.LiveHub;
+        hub.Allow("orders", "news");
+        var others = new Others(hub);
+        hub.UseTransport(others);
+        long since = 0;
+        string tag = "";
+        string Hears(string channels = "orders,news")
+        {
+            var res = Call(app, "GET", $"/_lyn/live?channels={channels}&since={since}", tag == "" ? null : new() { ["If-None-Match"] = tag });
+            if (res.Status == 304) return "304";
+            tag = res.Headers["ETag"];
+            var data = LynJson.Parse(res.Body());
+            since = Math.Max(since, Convert.ToInt64(Value(data, "cursor"))); // (as runtime/live.js does)
+            return string.Join(' ', Items(data, "events").Select(e => Value(e, "payload")));
+        }
+        AssertEqual("", Hears());
+        AssertEqual("304", Hears(), "nothing new");
+        others.Receive("orders", "there");
+        AssertEqual("there", Hears(), "also with the tag of an answer from before");
+        AssertEqual("304", Hears(), "once");
+        // Both have something: neither hides the other's
+        others.Receive("orders", "there2");
+        Thread.Sleep(2); // (so that the order is known)
+        hub.Notify("news", "here");
+        AssertEqual("there2 here", Hears());
+        // Its clock is ahead: what this server sends next is heard too
+        others.Receive("orders", "ahead", 5000);
+        AssertEqual("ahead", Hears());
+        hub.Notify("news", "here2");
+        AssertEqual("here2", Hears());
+        AssertEqual("304", Hears());
+        AssertContains(Call(app, "GET", "/_lyn/live?channels=orders&stream=1&oneshot=1").Body(), $"id: {hub.Cursor}\nevent: init");
+    });
+
+    private static void LiveOfTwoDatabases() => InApp(Project("ui/pages/index.lyncs", Home), app =>
+    {
+        foreach (string name in new[] { "default", "second" })
+            LynDb.Connect(Path.Combine(app.Config.Root, name + ".sqlite"), name: name).Execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)");
+        int Sent() => LiveHub.Global.Recent(100).Count;
+        foreach (string open in new[] { "default", "second" })
+            foreach (string written in new[] { "default", "second" })
+            {
+                int before = Sent();
+                LynDb.Connection(open).Transaction(_ =>
+                {
+                    LynDb.Connection(written).Table("t").Insert(Map(("v", "x")));
+                    AssertEqual(open != written, Sent() > before, $"a transaction on {open}, a write on {written}: at once only when it is kept already");
+                    return 0;
+                });
+                AssertTrue(Sent() > before, $"after it: {open}, {written}");
+            }
+    });
+
+    private sealed class Others(LiveHub hub) : ILiveTransport
+    {
+        private readonly List<Fields> _received = new();
+        private long _last;
+        public void Receive(string channel, object? payload, long ahead = 0)
+        {
+            _last = Math.Max(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + ahead, Math.Max(_last, hub.Cursor) + 1);
+            _received.Add(Map(("id", _last), ("channel", channel), ("payload", payload), ("ts", 0L)));
+        }
+        public void Publish(string channel, object? payload) { }
+        public List<Fields> Poll(long afterCursor, List<string> channels) => _received.Where(e => (long)e["id"]! > afterCursor && channels.Contains((string)e["channel"]!)).ToList();
+    }
+
     private sealed class Meanwhile(LiveHub hub) : ILiveTransport
     {
         public void Publish(string channel, object? payload) { }
@@ -688,6 +759,13 @@ public static class StudioActivityTests
                 AssertTrue(alone.Lock(), "the scheduler of this server runs it");
                 AssertEqual("skipped", Run_("10:exits alone")["status"], "then it isn't run");
                 AssertFalse(alone.Lock(), "and the scheduler's lock stays");
+                alone.Unlock();
+                // Nor does it keep the lock when it couldn't start
+                string? temp = Environment.GetEnvironmentVariable("TMPDIR");
+                Environment.SetEnvironmentVariable("TMPDIR", Path.Combine(dir, "gone"));
+                try { AssertEqual("failed", Run_("10:exits alone")["status"], "no temporary folder"); }
+                finally { Environment.SetEnvironmentVariable("TMPDIR", temp); }
+                if (!OperatingSystem.IsWindows()) AssertTrue(alone.Lock(), "the scheduler can run it");
                 alone.Unlock();
 
                 // Longer than Studio waits: it goes on

@@ -208,15 +208,44 @@ public sealed class LiveHub
         get { lock (_lock) return _cursor; }
     }
 
-    /// <summary>The events after a number, and the number to ask with next. It is taken first: an event that comes meanwhile is sent
-    /// twice, not lost.</summary>
+    /// <summary>
+    /// The events after a number, those of a transport that receives too, and the number to ask with next. The hub's own go
+    /// on from the transport's: a browser that has got one of those hears what this process sends next.
+    /// </summary>
     internal (long Cursor, List<Dictionary<string, object?>> Events) Read(long afterCursor, List<string>? channels)
     {
-        long upTo = Cursor;
-        return (upTo, Since(afterCursor, channels));
+        long upTo = Cursor; // before the transport is asked: what comes meanwhile is sent the next time, not lost
+        var received = Received(afterCursor, channels);
+        foreach (var ev in received) upTo = Math.Max(upTo, Id(ev));
+        lock (_lock)
+        {
+            _cursor = Math.Max(_cursor, upTo);
+            return (upTo, Kept(afterCursor, channels).Where(ev => Id(ev) <= upTo).Concat(received).OrderBy(Id).ToList());
+        }
+    }
+
+    private static long Id(Dictionary<string, object?> ev) => Convert.ToInt64(ev["id"], System.Globalization.CultureInfo.InvariantCulture);
+
+    /// <summary>What the transport has after this number; nothing when it doesn't answer.</summary>
+    private List<Dictionary<string, object?>> Received(long afterCursor, List<string>? channels)
+    {
+        if (_transport is not { } transport || channels is null || channels.Count == 0) return new();
+        try
+        {
+            var events = transport.Poll(afterCursor > Cursor ? 0 : afterCursor, channels);
+            foreach (var ev in events) Id(ev);
+            return events;
+        }
+        catch { return new(); }
     }
 
     public List<Dictionary<string, object?>> Since(long afterCursor, List<string>? channels)
+    {
+        var kept = Kept(afterCursor, channels);
+        return kept.Count > 0 ? kept : Received(afterCursor, channels);
+    }
+
+    private List<Dictionary<string, object?>> Kept(long afterCursor, List<string>? channels)
     {
         var outList = new List<Dictionary<string, object?>>();
         if (channels is null || channels.Count == 0) return outList;
@@ -238,23 +267,15 @@ public sealed class LiveHub
                 });
             }
         }
-        if (outList.Count == 0 && _transport is not null)
-        {
-            try
-            {
-                var remote = _transport.Poll(afterCursor, channels);
-                if (remote.Count > 0) outList.AddRange(remote);
-            }
-            catch { /* transport poll fallback */ }
-        }
         return outList;
     }
 
-    public string EtagFor(List<string>? channels)
+    public string EtagFor(List<string>? channels) => EtagFor(channels, Cursor);
+
+    internal static string EtagFor(List<string>? channels, long cur)
     {
         var sorted = channels is null ? new List<string>() : new List<string>(channels);
         sorted.Sort(StringComparer.Ordinal);
-        long cur = Cursor;
         string key = string.Join(",", sorted) + ":" + cur;
         byte[] hash = SHA1.HashData(Encoding.UTF8.GetBytes(key));
         return "\"" + Convert.ToHexString(hash).ToLowerInvariant()[..16] + "\"";
