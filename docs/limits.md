@@ -322,6 +322,7 @@ Studio, the Admin Console, the project layout and `lyn.json` are now the same as
 
 - **`lyncs serve`** listens on port 8080 (it was 8085) unless `--port` or `"port"` says another.
 - **`lyncs migrate:rollback`** undoes the last batch: everything the last `migrate` ran. `--step=1` undoes one migration.
+- **`lyncs migrate`** records a migration under its class's whole name (`M20260101_create_notes`), and renames what 0.8 recorded without the `M`. If you go back to 0.8, its `migrate` takes those for new ones and tries to run them again.
 - **`lyn.json`**: a file that isn't a JSON object, or a wrong `"sources"` or `"bootstrap"`, stops the app. Another key with a wrong value is named and ignored.
 - **`lyncs new`** refuses a folder that already has files.
 - **The Admin Console in development** asks for a sign-in when the app has accounts (a `users` table or `LynAuth.RegisterUsers`); it offers the quick sign-in. Without accounts it opens as before.
