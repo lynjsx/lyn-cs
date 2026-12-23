@@ -9,7 +9,7 @@ namespace Lyn;
 /// </summary>
 public sealed class LynConfig
 {
-    public const string Version = "0.8.1";
+    public const string Version = "0.8.2";
 
     private static volatile bool _productionMarked;
     private static readonly ConcurrentDictionary<string, object?> Store = new(StringComparer.Ordinal);

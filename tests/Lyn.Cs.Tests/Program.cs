@@ -25,6 +25,7 @@ foreach (var (name, run) in new (string, Action)[]
     ("DocChallengeTests", DocChallengeTests.Run),
     ("ConditionsTests", ConditionsTests.Run),
     ("AlignTests", AlignTests.Run),
+    ("GeneratedPageTests", GeneratedPageTests.Run),
     ("StudioGraphTests", StudioGraphTests.Run),
     ("ProjectLayoutTests", ProjectLayoutTests.Run),
     ("OnlineComponentTests", OnlineComponentTests.Run),

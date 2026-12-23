@@ -28,7 +28,7 @@ To inspect your installed version or print help:
 
 ```bash
 ./bin/lyncs version
-# lyn-cs 0.8.1 (.NET 11.0.0)
+# lyn-cs 0.8.2 (.NET 11.0.0)
 
 ./bin/lyncs help
 ```
@@ -124,6 +124,8 @@ A page made from an existing table leaves out the columns that hold secrets by t
 
 Whole numbers past 9007199254740991, which a browser would round, are texts in the page: an id like that is still the row's own, and a form saves them as they were. When the database keeps a row or leaves one out, the page says so.
 
+The functions of a `make:crud` page ask the database only for `id` and the fields you named, because everything they return can be read in the browser. When you add a column to the page, add it to the `.Select(...)` of its list function too. Whole numbers past 9007199254740991, which a browser would round, are texts in the page (`LynJson.Exact`), so that a row with such an id is found again. Pages made before v0.8.2 don't do this: make them again with `--force`.
+
 ---
 
 ## Development Server, Compilation & Inspection
@@ -153,7 +155,7 @@ Example:
 Expected output:
 
 ```text
-Lyn C# 0.8.1 serving /path/to/lyn-cs/examples/taskboard (.NET 11.0.0)
+Lyn C# 0.8.2 serving /path/to/lyn-cs/examples/taskboard (.NET 11.0.0)
   App:           http://127.0.0.1:8080/
   Studio:        http://127.0.0.1:8080/_lyn/studio (loopback clients only)
   Lyn Admin UI:  http://127.0.0.1:8080/_lyn/admin
