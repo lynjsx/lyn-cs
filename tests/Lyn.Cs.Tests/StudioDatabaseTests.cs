@@ -28,6 +28,7 @@ public static class StudioDatabaseTests
         ATest("tables with odd names, without a key, with more than 200 rows", OddTables);
         ATest("PostgreSQL: keys (also for a user who may only read), affected rows, read-only queries, migrations", Postgres);
         ATest("MySQL and SQL Server: their catalogues and read-only transactions", OtherDialects);
+        ATest("what each database would read as more than one statement or a write", ReadOnly);
         ATest("uuid and text ids: the generated page, accounts", TextIds);
         ATest("the Redis store lists and empties only its own keys", Redis);
     });
@@ -37,6 +38,23 @@ public static class StudioDatabaseTests
         LynReset.All();
         try { body(); } finally { LynReset.All(); }
     });
+
+    private static void ReadOnly()
+    {
+        var (lite, pg, my, ms) = (LynDb.SqlDialect.Sqlite, LynDb.SqlDialect.Postgres, LynDb.SqlDialect.MySql, LynDb.SqlDialect.SqlServer);
+        foreach (var (dialect, sql, why) in new (LynDb.SqlDialect, string, string?)[]
+        {
+            (my, "SELECT 1 # x\n; DROP TABLE t", "it has a # comment; use -- instead"), (pg, "SELECT a # b FROM t", null), (lite, "SELECT '#'", null),
+            (pg, "SELECT $$;$$; DROP TABLE t", "it has a dollar-quoted string"), (pg, "SELECT $tag$ ' $tag$", "it has a dollar-quoted string"), (pg, "SELECT 1$$ ' $$", "it has a dollar-quoted string"),
+            (ms, "SELECT $$ ' $$", "it has a dollar-quoted string"), (pg, "SELECT * FROM t WHERE id = $1", null),
+            (my, "SELECT 5--1", "a -- comment needs a space after the dashes (MySQL reads --1 as arithmetic)"), (pg, "SELECT 5--1", null), (my, "SELECT 5 -- 1", null),
+            (my, "SELECT 1 /*!50000 INTO OUTFILE '/x' */", "a comment is nested, not closed, or one that the server runs (/*! */)"), (my, "SELECT '\\'; DROP TABLE t; -- '", "a backslash inside quotes can be read two ways"),
+            (lite, "SELECT '\\'", null), (pg, "SELECT 1; SELECT 2", "only one statement at a time"), (pg, "SELECT 1;;", null), (my, "SHOW CREATE TABLE t", null),
+            (pg, "WITH x AS (DELETE FROM t RETURNING *) SELECT * FROM x", "DELETE is not for reading"), (my, "SELECT 1.0INTO @a", "INTO is not for reading"), (ms, "SELECT [a;b] FROM t", null),
+            (pg, "SELECT pg_sleep(9)", "PG_SLEEP() does more than read the database"), (pg, "SELECT \"pg_sleep\" (9)", "PG_SLEEP() does more than read the database"), (lite, "SELECT 'a", "a quote is not closed"),
+            (lite, "SELECT 1\u00a0", "it has a space outside quotes that is not an ordinary one"), (lite, "SELECT 1\0", "it contains a NUL byte"), (lite, "", "a read starts with SELECT, WITH, VALUES, EXPLAIN, SHOW, DESCRIBE or PRAGMA")
+        }) AssertEqual(why, Lyn.Studio.SqlGuard.Problem(sql, dialect), $"{dialect}: {sql}");
+    }
 
     private static void QuoteMode()
     {

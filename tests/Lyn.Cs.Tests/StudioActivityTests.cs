@@ -357,8 +357,12 @@ public static class StudioActivityTests
                 LynSchedule.Hourly("exits alone", 7, () => { Note(dir, "exits alone"); Environment.Exit(5); }).PreventOverlap();
                 LynSchedule.Hourly("two at once", 7, () => { Note(dir, "two at once"); Thread.Sleep(1500); });
             }
-            static readonly object Writing = new();
-            static void Note(string dir, string what) { lock (Writing) File.AppendAllText(Path.Combine(dir, "ran.txt"), what + "\n"); }
+            // (two processes may write at once, and an append of .NET's writes where the file ended when it was opened)
+            static void Note(string dir, string what) {
+                for (int i = 0; ; i++)
+                    try { using var f = new FileStream(Path.Combine(dir, "ran.txt"), FileMode.Append, FileAccess.Write, FileShare.None); f.Write(System.Text.Encoding.UTF8.GetBytes(what + "\n")); return; }
+                    catch (IOException) when (i < 500) { Thread.Sleep(10); }
+            }
         }
         """);
 

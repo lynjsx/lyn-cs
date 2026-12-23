@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using Lyn.Studio;
 using static Lyn.Cs.Tests.TestRunner;
 
@@ -152,9 +151,10 @@ public static class SqlPlaceholdersTests
     private static void Soon(string sql)
     {
         long memory = GC.GetAllocatedBytesForCurrentThread();
-        var clock = Stopwatch.StartNew();
+        var before = Environment.CpuUsage.TotalTime; // (of the processor, because others may be using it)
         SqlPlaceholders.Columns(sql, sql.Count(c => c == '?'));
-        AssertTrue(clock.Elapsed < TimeSpan.FromSeconds(3), $"{sql[..30]} takes {clock.ElapsedMilliseconds} ms");
+        var took = Environment.CpuUsage.TotalTime - before;
+        AssertTrue(took < TimeSpan.FromSeconds(3), $"{sql[..30]} takes {took.TotalMilliseconds} ms");
         memory = GC.GetAllocatedBytesForCurrentThread() - memory;
         AssertTrue(memory < 400_000_000, $"{sql[..30]} takes {memory / 1_000_000} MB");
     }

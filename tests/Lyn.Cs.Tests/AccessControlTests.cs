@@ -23,6 +23,7 @@ public static class AccessControlTests
         ATest("a change that fails halfway leaves everything as it was", Halfway);
         ATest("two at once: one slug, and a role that is given while it is deleted", AtOnce);
         ATest("a check and the change it is for are one transaction", CheckedAgain);
+        ATest("without a database: the same in memory; a permission that is defined anew", InMemory);
         ATest("ids that no role can have", OddIds);
         ATest("a database that can't be read isn't one without roles; looking makes no tables", Unreadable);
         ATest("the console's errors have no password in them", Errors);
@@ -57,6 +58,30 @@ public static class AccessControlTests
     private static int IdOf(Fields role) => Convert.ToInt32(role["id"]);
 
     private static void Insert(string table, params (string, object?)[] row) => LynDb.Table(table).Insert(Map(row));
+
+    private static void InMemory()
+    {
+        int role = IdOf(Permissions.CreateRole("Viewer", permissions: new[] { "notes.read" })), desk = IdOf(Permissions.CreateUserGroup("Desk", roleIds: new[] { role }));
+        Permissions.AddUserToGroup(" 7 ", desk);
+        Permissions.AddUserToGroup(7, desk);
+        Same(List("7"), Permissions.ListUserGroups().Single()["memberIds"], "one member, once");
+        AssertTrue(Permissions.Allowed("notes.read", Map(("id", 7))), "has the group's role");
+        string? refused = null;
+        try { Permissions.AddUserToGroup(7, desk + 1); }
+        catch (Exception e) { refused = e.Message; }
+        AssertContains(refused ?? "", (desk + 1).ToString(), "a group that isn't there");
+
+        Database();
+        Same(List(), Permissions.DiscoverInProject(null), "nothing is defined");
+        Permissions.Define("notes.read", "", "Notes", "To read");
+        Same(List(Map(("key", "notes.read"), ("label", "Notes Read"), ("category", "Notes"), ("description", "To read"))), Permissions.DiscoverInProject(null).Select(p => Pick(p, "key", "label", "category", "description")), "defined in code");
+        foreach (string label in new[] { "Read notes", "Read all notes" })
+        {
+            Permissions.SaveCustomPermission("notes.read", label);
+            Same(List(label), Permissions.DiscoverInProject(null).Select(p => p["label"]), "one of the console's, as it was saved last");
+            AssertEqual(1, LynDb.Table(Permissions.TablePermissions).Get().Count, "one row");
+        }
+    }
 
     private static void Orphans()
     {

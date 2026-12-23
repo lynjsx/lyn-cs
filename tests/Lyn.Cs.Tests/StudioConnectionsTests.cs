@@ -191,7 +191,13 @@ public static class StudioConnectionsTests
 
             // A table that is there and can't be read, and a mistake
             var db = LynDb.Connection();
-            db.Execute("CREATE TABLE good (id INTEGER PRIMARY KEY); PRAGMA writable_schema=ON; INSERT INTO sqlite_master VALUES ('table', 'broken', 'broken', 0, 'CREATE VIRTUAL TABLE broken USING nosuchmodule(a)');");
+            const string broken = "CREATE VIRTUAL TABLE broken USING nosuchmodule(a)";
+            string whole = "CREATE TABLE broken (".PadRight(broken.Length - 1, 'a') + ")";
+            db.Execute("CREATE TABLE good (id INTEGER PRIMARY KEY); " + whole + ";");
+            // (in the file, because not every sqlite3 lets its catalogue be changed)
+            byte[] bytes = File.ReadAllBytes(file);
+            System.Text.Encoding.ASCII.GetBytes(broken).CopyTo(bytes, bytes.AsSpan().IndexOf(System.Text.Encoding.ASCII.GetBytes(whole)));
+            File.WriteAllBytes(file, bytes);
             var tables = Get(app, "db/tables");
             Same(0, By(tables, "tables", "name", "good")["rows"], "the others are listed");
             Same(Map(("rows", null), ("columns", List())), Pick(By(tables, "tables", "name", "broken"), "rows", "columns"), "one that can't be read");

@@ -522,7 +522,7 @@ public static class OnlineComponentTests
         server.Start();
         try
         {
-            string[] tries = { "read:" + mine, "write:" + Path.Combine(dir, "written.txt"), "write:" + mine, "read:" + secret, "connect:" + ((System.Net.IPEndPoint)server.LocalEndpoint).Port, "exec:/bin/ls", "env:" };
+            string[] tries = { "read:" + mine, "write:" + Path.Combine(dir, "written.txt"), "write:" + mine, "read:" + secret, "connect:" + ((System.Net.IPEndPoint)server.LocalEndpoint).Port, "env:", "exec:/bin/ls" }; // (ls may print, so it is the last)
             File.WriteAllLines(Path.Combine(dir, "tries.txt"), OperatingSystem.IsMacOS() ? tries.Append("read:/System/Volumes/Data" + secret) : tries);
             string program = RemoteDemo.Prepared(dir, probe);
             var psi = RemoteDemo.Command(RemoteDemo.ThisSystem, RemoteDemo.Sandbox()!, RemoteDemo.DotnetProgram(), dir, program);
@@ -533,10 +533,10 @@ public static class OnlineComponentTests
             for (int i = 1; i < 5; i++) AssertContains(said[i], " refused", tries[i]);
             if (OperatingSystem.IsMacOS())
             {
-                AssertContains(said[5], " refused", "nor another program");
+                AssertContains(said[6], " refused", "nor another program");
                 AssertContains(said[7], " refused", "nor by the other name of the disk");
             }
-            var names = said[6][5..].Split(',').Where(n => !n.StartsWith("__CF") && n is not ("PWD" or "SHLVL" or "_" or "OLDPWD")).ToList();
+            var names = said[5][5..].Split(',').Where(n => !n.StartsWith("__CF") && n is not ("PWD" or "SHLVL" or "_" or "OLDPWD")).ToList();
             AssertTrue(names.Contains("HOME") && names.All(n => psi.Environment.ContainsKey(n)), "nothing else of the environment: " + string.Join(',', names));
             AssertTrue(!File.Exists(Path.Combine(dir, "written.txt")) && File.ReadAllText(mine) == "mine", "nothing was written or emptied");
             // The same program outside of it: these are there to be found

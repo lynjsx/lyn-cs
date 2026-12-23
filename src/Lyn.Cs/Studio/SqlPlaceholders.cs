@@ -120,15 +120,13 @@ internal sealed class SqlPlaceholders
         return -1;
     }
 
+    private static readonly System.Buffers.SearchValues<char> NameEnds = System.Buffers.SearchValues.Create("]?:',");
+
     /// <summary>Where a name of SQL Server's, [name], ends; -1 for an index or a list.</summary>
     private static int NameEnd(string sql, int at)
     {
-        for (int i = at + 1; i < sql.Length && i <= at + LongestName + 1; i++)
-        {
-            if (sql[i] == ']') return i > at + 1 ? i : -1;
-            if (sql[i] is '?' or ':' or '\'' or ',') return -1;
-        }
-        return -1;
+        int end = sql.AsSpan(at + 1, Math.Min(LongestName + 1, sql.Length - at - 1)).IndexOfAny(NameEnds);
+        return end > 0 && sql[at + 1 + end] == ']' ? at + 1 + end : -1;
     }
 
     /// <summary>What comes after $$ or $tag$, or -1.</summary>

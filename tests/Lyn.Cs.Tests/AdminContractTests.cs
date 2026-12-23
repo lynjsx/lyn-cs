@@ -518,6 +518,16 @@ public static class AdminContractTests
         for (int i = 0; i < 20; i++) AssertEqual(401, From($"203.0.114.{i + 1}", "wrong").Status, "more guesses");
         AdminPanel.AgeKnownSignIns(TimeSpan.FromDays(31));
         Refused(429, From("198.51.100.1", "right"), "an address of long ago is new again");
+
+        // Without a sign-in page of its own the console sends people to the app's
+        foreach (var (login, to) in new[] { ("/login", "/login?next=%2F_lyn%2Fadmin"), ("/in?by=mail", "/in?by=mail&next=%2F_lyn%2Fadmin"), ("", null) })
+        {
+            app.Config.LoginPath = login;
+            app.Admin(new AdminPanel.Config { Ability = "console", BuiltInLogin = false });
+            var page = Call(app, "GET", "/_lyn/admin", new() { ["Host"] = "app.example.com" }, null, "203.0.113.7");
+            AssertEqual($"{(to is null ? 401 : 302)} {to}", $"{page.Status} {page.Header("Location")}", "the page of an app whose login is at \"" + login + "\"");
+            Refused(401, Call(app, "GET", "/_lyn/admin/api/schema", Console, null, "203.0.113.7"), "its API");
+        }
     });
 
     private static void Sessions() => InApp(Project("lyn.json", LynJsonFile, "ui/pages/index.lyncs", Home), app =>
