@@ -316,7 +316,7 @@ A security fix for development servers that others can reach (`--host 0.0.0.0`, 
 
 ---
 
-## 14. Upgrading: Generated Pages and `.env` Comments (v0.8.3)
+## 14. Upgrading: Generated Pages and `.env` Comments (v0.8.2)
 
 A security fix for apps with a page from `lyncs make:crud` (or the Projects page of `lyncs new --saas`), and for apps whose `.env` has a comment behind a quoted value.
 
