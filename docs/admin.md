@@ -334,7 +334,7 @@ Permission Objects are automatically discovered across your entire `.lyncs` proj
 | OR expression (`tasks.edit` or `tasks.manage` separated by pipe) | Matches if the user holds **any** listed permission key |
 
 > **What Reaches the Browser (Security):**
-> When `Permissions.IsActive()` is true, Lyn evaluates the signed-in user's effective permission grants on the server and writes them once into `<meta name="lyn-permissions" content='["tasks.*","analytics.view"]' />`. Browser-rendered blocks use `__pe.cs.is_allowed(...)` against that list so UI state stays 100% consistent with SSR — while server-side `[Permission]` attributes always re-verify grants on the server before executing any RPC or endpoint.
+> When `Permissions.IsActive()` is true, Lyn evaluates the signed-in user's effective permission grants on the server and writes them once into `<meta name="lyn-permissions" content='["tasks.*","analytics.view"]' />` in pages whose browser code asks for one (other pages don't ask the database for them). Browser-rendered blocks use `__pe.cs.is_allowed(...)` against that list so UI state stays 100% consistent with SSR — while server-side `[Permission]` attributes always re-verify grants on the server before executing any RPC or endpoint.
 
 ### Programmatic RBAC API (`Lyn.Permissions`)
 
