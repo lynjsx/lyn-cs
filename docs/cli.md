@@ -66,7 +66,7 @@ To inspect your installed version or print help:
 | `lyncs queue:failed [dir]` | — | Print JSON list of dead-letter failed jobs |
 | `lyncs queue:retry <id or all> [dir]` | — | Re-queue one failed job or all failed jobs (`--force`: one left running) |
 | `lyncs schedule:list [dir]` | — | Print the app's 5-field cron tasks |
-| `lyncs schedule:run [dir]` | — | Execute the app's cron tasks due in the current minute (exits `1` if a task failed) |
+| `lyncs schedule:run [dir]` | — | Execute the app's cron tasks due in the current minute (exits `1` if a task failed, or its cron expression can't be read) |
 | `lyncs schedule:work [dir]` | — | Run due tasks every minute in the foreground (`--once`) |
 | `lyncs split:plan [dir]` | — | Print JSON topology of `[Service("...")]` RPC groups |
 | `lyncs lsp` | — | Start built-in LSP 3.17 server over stdio |
@@ -187,7 +187,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: "10.0.x"
+          dotnet-version: "11.0.x"
       - run: dotnet build src/Lyn.Cs.Cli/Lyn.Cs.Cli.csproj -c Release
       - run: ./bin/lyncs check ./my-app --format github
 ```

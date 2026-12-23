@@ -39,7 +39,7 @@ public sealed class PsqlConnection(string socketDir, string user) : DbConnection
             for (int i = 0; ; i++)
             {
                 try { using var c = new PsqlConnection(dir, "lyn"); c.Open(); break; }
-                catch (InvalidOperationException) when (i < 100 && !p.HasExited) { Thread.Sleep(100); }
+                catch (Exception e) when (e is InvalidOperationException or DbException && i < 100 && !p.HasExited) { Thread.Sleep(100); }
             }
             return server;
         }

@@ -65,7 +65,7 @@ access rules. Keys Lyn doesn't know are ignored.
 | `pages` | The pages folder; `false` for none (`[Route]` endpoints still work) | `pages` in the first source folder |
 | `components` | The components folder: where `lyncs make:component`, `lyncs ui:add`, Studio's UI kit and the generators put components | `components` in the first source folder |
 | `public` | Static files, served as they are (never dotfiles) | `public` |
-| `cache` | The generated C# files `lyncs cache` writes | `.lyn-cache` |
+| `cache` | The generated C# files `lyncs cache` writes, and what Lyn Studio keeps in development (`studio/`: [sent mail and the last runs of tasks](studio-lsp-testing.md#activity-live-events-scheduled-tasks-and-mail)). Keep it out of git | `.lyn-cache` |
 | `navigation` | `"spa"`: links load the next page in the background and keep shared layouts alive; `"mpa"`: every link loads a whole page | `"spa"` |
 | `bootstrap` | The code every entry point runs first: sessions, middleware, the database, auth. A `.cs` file of `app/`, or a class name (`"MyStartup"`) | the class `LynStartup`, when there is one |
 | `database` | The default SQLite database: used when the bootstrap connects no database. Opened on the first query | none |

@@ -166,6 +166,8 @@ app.Project.LiveHub.UseMercure(
 );
 ```
 
+In development, Lyn Studio (`/_lyn/studio` → **Activity** → **Live Hub**) shows the channels and the latest events of this server process, and sends one.
+
 You can also implement `ILiveTransport` (`Publish` and `Poll`) to plug in PostgreSQL `LISTEN/NOTIFY`, NATS, or Azure Service Bus.
 
 ---
@@ -180,7 +182,7 @@ You can also implement `ILiveTransport` (`Publish` and `Poll`) to plug in Postgr
 | `hub.Channel(pattern, guard)` | Allows `pattern` (`"orders"` or `"orders:*"`) and attaches a `(channel, user) => bool` guard |
 | `hub.Authorize(check)` | Sets fallback global `(channel, user) => bool` authorizer |
 | `hub.UseRedis(...)` / `hub.UseMercure(...)` / `hub.UseTransport(...)` | Attaches a multi-node scale-out transport |
-| `hub.Stats()` | Returns `{ cursor, channels, events }` (also at `GET /_lyn/studio/api/live` in development) |
+| `hub.Stats()` | Returns `{ cursor, channels, events }` |
 
 ---
 

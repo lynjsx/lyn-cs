@@ -31,6 +31,9 @@ LynDb.Register(
     () => new LynDb.Conn("storage/analytics.sqlite", wal: true, ado: null),
     name: "analytics"
 );
+
+// The same for another database: the dialect tells Lyn Studio what it is before it is opened
+LynDb.Register(() => new LynDb.Conn(":ado:", false, OpenReports(), LynDb.SqlDialect.Postgres), "reports", LynDb.SqlDialect.Postgres);
 ```
 
 ```csharp
@@ -67,7 +70,7 @@ LynDb.ConnectAdo(conn, dialect: LynDb.SqlDialect.Postgres);                 // o
 
 The query builder, schema builder, `Migrator`, RBAC tables and `HasTable`/`Columns` (through `information_schema`) follow the dialect. The test suite checks the SQL against a fake connection, not against live servers.
 
-Inside `.lyncs` files, `db("tasks")` is a built-in shortcut for `LynDb.Table("tasks")`. To query a secondary connection, pass `connName`: `LynDb.Table("events", connName: "analytics")`.
+Inside `.lyncs` files, `db("tasks")` is a built-in shortcut for `LynDb.Table("tasks")`. To query a secondary connection, pass `connName`: `LynDb.Table("events", connName: "analytics")`. A name that isn't connected throws; the default connection never stands in for it. Lyn Studio's **Database** tab shows the tables of each connection.
 
 All requests share the connection you pass in, and a `DbConnection` can only do one thing at a time, so Lyn runs statements on it one after another. A `Transaction(...)` keeps the connection until it ends: other requests wait for it (up to 30 seconds, then `TimeoutException`), and their writes are never part of it. Use the connection only through `LynDb`, not from your own code at the same time.
 

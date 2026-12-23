@@ -32,7 +32,7 @@ If you are newer to full-stack web development, keep these 6 terms in mind as yo
 
 ## Requirements
 
-- **.NET 10 or .NET 11 SDK** (check with `dotnet --version`).
+- **.NET 11 SDK** (check with `dotnet --version`).
   - macOS: `brew install dotnet`
   - Linux or Windows: download from [dotnet.microsoft.com/download](https://dotnet.microsoft.com/download)
   - Make sure you install the **SDK** (which includes Roslyn), not just the bare ASP.NET runtime.
@@ -500,7 +500,7 @@ To embed `.lyncs` islands inside an existing ASP.NET Core / Razor application, s
 ## Common Mistakes & Troubleshooting
 
 **`Unable to locate .NET SDK Roslyn compiler`**
-Install the full **.NET 10 or .NET 11 SDK** (not just the runtime) and ensure `dotnet` is on your `PATH` (or set `DOTNET_ROOT` to your SDK installation directory). Run `dotnet --list-sdks` to verify.
+Install the full **.NET 11 SDK** (not just the runtime) and ensure `dotnet` is on your `PATH` (or set `DOTNET_ROOT` to your SDK installation directory). Run `dotnet --list-sdks` to verify.
 
 **My new `.lyncs` page returns `404 Not Found`**
 Check two things: (1) the file must be inside `ui/pages/` (or the `pages` folder `lyn.json` names) and end in `.lyncs`, and (2) the component method name must start with a **Capital letter** (`public LynNode About()`, not `about()`). Run `./bin/lyncs list` to confirm what routes Lyn discovered.

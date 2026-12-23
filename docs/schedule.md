@@ -114,7 +114,7 @@ List<string> ranNames = LynSchedule.RunDue(mondayMorning);
 IReadOnlyList<string> failed = LynSchedule.LastFailures;      // tasks that threw in that RunDue
 ```
 
-`RunDue` keeps going when one task throws: it logs the error to stderr, runs the remaining tasks, and lists the failed names in `LynSchedule.LastFailures`. It returns only the names of tasks that finished.
+`RunDue` keeps going when one task throws or has an expression that can't be read: it logs the error to stderr, runs the remaining tasks, and lists the failed names in `LynSchedule.LastFailures`. It returns only the names of tasks that finished.
 
 ---
 
@@ -176,6 +176,10 @@ Example Linux/macOS `crontab` entry:
 
 ---
 
+**Lyn Studio** (`/_lyn/studio` → **Activity** → **Schedules**) lists the tasks with their next and last run, and **Run now** runs one, in a process of its own under `lyncs serve`: see [Activity](studio-lsp-testing.md#activity-live-events-scheduled-tasks-and-mail).
+
+---
+
 ## `LynSchedule` API Reference
 
 | Method | Behavior |
@@ -184,11 +188,11 @@ Example Linux/macOS `crontab` entry:
 | `Job(name, expr, jobName, payload?)` | Registers a cron task that dispatches a `LynQueue` job |
 | `Command(name, expr, fileName, args = "", timeoutSeconds = 3600)` | Registers a cron task running an external OS process (no shell); a missing program, non-zero exit code, or timeout fails the task |
 | `EveryMinute` / `EveryFiveMinutes` / `Hourly` / `DailyAt` / `Weekly` | Readable preset helpers |
-| `.PreventOverlap()` | Chains onto any `ScheduledTask` to acquire an atomic in-process lock |
+| `.PreventOverlap()` | Chains onto any `ScheduledTask` to acquire an atomic lock in this process. Two `schedule:run` processes at once don't know of each other: keep one scheduler |
 | `IsDue(expr, instant, zone = null)` | Returns `true` if the entry should run in the minute containing `instant`, read in `zone` (default `TimeZone`) with the DST rules above |
 | `Matches(expr, time)` | Returns `true` if the fields of `time` satisfy the 5-field expression (no zone or DST rules) |
 | `DueTasks(time?)` / `RunDue(time?)` | Returns or executes all tasks due at `time` (defaults to now), using `IsDue` |
-| `LastFailures` | Names of the tasks that threw in the last `RunDue` |
+| `LastFailures` | Names of the tasks that failed in the last `RunDue`: they threw, or their expression can't be read |
 | `TimeZone` / `UseTimeZone(id)` | Gets or sets the zone entries are read in (else `LYN_SCHEDULE_TZ`, else the machine's zone) |
 | `Tasks()` / `Reset()` | Lists registered tasks / clears tasks, locks, the zone set in code, and `LastFailures` (for tests) |
 
@@ -202,8 +206,8 @@ Example Linux/macOS `crontab` entry:
 **`DailyAt("backup", "2:30 PM", ...)` throws `FormatException`**
 `DailyAt` and `Weekly` expect 24-hour `"HH:mm"` strings (for example `"14:30"` or `"02:30"`).
 
-**A 6-field cron expression (with seconds) never triggers**
-`LynSchedule` uses standard 5-field Unix cron (`minute hour day month dow`). Passing 6 fields returns `false` from `Matches(...)`.
+**`the scheduled task '...' never runs` on stderr**
+`LynSchedule` uses standard 5-field Unix cron (`minute hour day month dow`), in numbers. An expression that can't be read (6 fields, `0 25 * * *`, `MON`) matches no time: its task never runs, `RunDue` and `lyncs schedule:run` report it as failed, and Studio's **Schedules** says what is wrong with it. The other tasks run.
 
 **My `02:30` backup ran at `03:00` one Sunday in March**
 That was the night the clocks went forward: 02:30 did not exist, so Lyn ran the task in the first minute after the jump rather than skipping it. Use `LYN_SCHEDULE_TZ=UTC` if you'd rather never have that.
@@ -212,7 +216,7 @@ That was the night the clocks went forward: 02:30 did not exist, so Lyn ran the 
 The server's time zone is probably UTC while you meant local time. Set `LYN_SCHEDULE_TZ` (for example `Asia/Manila`) or call `LynSchedule.UseTimeZone(...)` at startup.
 
 **`lyncs schedule:run` exits with code 1**
-A task threw (or a `Command` exited non-zero or timed out). The `Failed: ...` line and the `[lyn] scheduled task '...' failed: ...` line on stderr name it.
+A task threw, a `Command` exited non-zero or timed out, or an expression can't be read. The `Failed: ...` line and the `[lyn] scheduled task '...' failed: ...` line on stderr name it.
 
 **Slow scheduled task runs twice at the same time**
 Chain `.PreventOverlap()` on any long-running task (or dispatch it via `LynSchedule.Job` with a `uniqueKey` in `LynQueue`).

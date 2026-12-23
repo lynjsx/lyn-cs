@@ -118,7 +118,7 @@ Render deep trees (nested comments, org charts) with a depth check of your own, 
 
 To keep `Lyn.Cs.dll` at **zero external NuGet dependencies**, `RoslynCompiler` loads `Microsoft.CodeAnalysis.CSharp.dll` (falling back to `csc.dll`) directly from the installed .NET SDK (`DOTNET_ROOT/sdk/*/Roslyn/bincore/`).
 
-- **Development & dynamic servers**: Make sure the **.NET 10 or .NET 11 SDK** is installed where `.lyncs` files are compiled at startup or during hot reload (for example use `mcr.microsoft.com/dotnet/sdk:10.0` rather than a runtime-only base image when compiling `.lyncs` files dynamically inside a container).
+- **Development & dynamic servers**: Make sure the **.NET 11 SDK** is installed where `.lyncs` files are compiled at startup or during hot reload (for example use `mcr.microsoft.com/dotnet/sdk:11.0` rather than a runtime-only base image when compiling `.lyncs` files dynamically inside a container).
 - **Which SDK is used**: when several SDKs are installed, Lyn prefers one whose major version matches the .NET runtime it is running on (an app on .NET 11 uses an `11.x` SDK), then the newest. Versions are compared as numbers, so `11.0.101` beats `9.0.300` (older builds compared them as text and could pick the wrong one).
 - **Child processes have time limits**: every outside program Lyn starts (`sqlite3`, `dotnet --list-sdks`, `csc`, `node` for `BrowserSession`, `LynSchedule.Command`) runs with a deadline. If it hangs, Lyn kills it (and anything it started) and throws a `TimeoutException` naming the program, instead of hanging your app or test run. A missing program fails with an error naming its path.
 - **Pre-checking in CI**: Run `./bin/lyncs check` and `./bin/lyncs cache` during CI builds so compile errors fail before deployment.
@@ -326,9 +326,14 @@ Studio, the Admin Console, the project layout and `lyn.json` are now the same as
 - **`lyncs new`** refuses a folder that already has files.
 - **The Admin Console in development** asks for a sign-in when the app has accounts (a `users` table or `LynAuth.RegisterUsers`); it offers the quick sign-in. Without accounts it opens as before.
 - **The console's and Studio's APIs** no longer convert values: a field of the wrong type is a `422`, and `allowWrite` is on only for `true`.
-- **Studio** answers visitors it refuses with `403` (it was `404`), and shows the variables of `.env` only, not the process environment's. The live hub has no tab any more; `GET /_lyn/studio/api/live` still answers.
+- **Studio** answers visitors it refuses with `403` (it was `404`), and shows the variables of `.env` only, not the process environment's. Its **Activity** tab has the live hub, the scheduled tasks and the sent mail, which it [keeps in the cache folder](studio-lsp-testing.md#activity-live-events-scheduled-tasks-and-mail) for a day: keep `.lyn-cache/` out of git. `POST /_lyn/studio/api/live/notify` is now `live/send`.
+- **Demos of online components** run only in the system's sandbox. On Linux, install `bubblewrap`; on Windows they don't run.
 - **Hot reload** starts by itself in the browser, as these docs always said.
 - **`APP_KEY`** signs sessions when `LYN_APP_SECRET` isn't set.
+- **`Page.redirect`** and `Page.SanitizeLocalPath` refuse an address with a space or control character in front (`" /home"`); they used to trim it. Trim what comes from a form yourself.
+- **A scheduled task with a cron expression that can't be read** stops no other task any more. It never runs, and `lyncs schedule:run` names it as failed and exits with `1`.
+- **Roles and groups**: `Permissions` refuses the id of a role or group that doesn't exist, and changes everything of one call or nothing. A deleted role's id is never passed on: rows that still name it are removed when a new role gets that id.
+- **`lyn.json`**: a key that is almost a setting (`"compnents"`) is named, with the one it may stand for.
 
 ---
 
