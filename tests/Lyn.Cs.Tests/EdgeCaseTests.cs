@@ -46,6 +46,8 @@ public static class EdgeCaseTests
         ATest("Roles, groups and permission objects, in memory and in a database", RolesAndGroups);
         ATest("Accounts in a table: ids that are texts, usernames, a table with neither email nor username", AccountTables);
         ATest("An app secret that is short, or missing, in development and production", Secrets);
+        ATest("A .env with Windows line endings", WindowsLines);
+        ATest("A mail server that hangs up after it took the message has it", NoGoodbye);
     });
 
     private static void Redirects()
@@ -405,6 +407,48 @@ public static class EdgeCaseTests
         AssertTrue(LynAuth.AttemptByEmailOrUsername("ada", "right") is null, "a table without email and username signs nobody in");
         AssertEqual(401, Call(app, "POST", "/_lyn/admin/api/login", Local, Map(("email", "ada"), ("password", "right"))).Status, "and is no error");
         app.Project.Dispose();
+    }
+
+    private static void WindowsLines()
+    {
+        string file = Path.Combine(MakeTempDir(), ".env");
+        File.WriteAllText(file, "APP_NAME=Shop\r\nQUOTED=\"a b\"\r\n\r\n# a comment\r\nEMPTY=\r\nLAST='it''s'  \r\n");
+        Lyn.Env.LynEnv.Load(file);
+        AssertEqual("Shop|a b||", $"{Lyn.Env.LynEnv.Get("APP_NAME")}|{Lyn.Env.LynEnv.Get("QUOTED")}|{Lyn.Env.LynEnv.Get("EMPTY")}|");
+        AssertFalse(Lyn.Env.LynEnv.AllLoaded().Any(v => v.Key.Contains('\r') || v.Value.Contains('\r')), "no \\r in a name or a value");
+        Lyn.Env.LynEnv.Reset();
+    }
+
+    private static void NoGoodbye()
+    {
+        // Counting it as failed would send it a second time
+        foreach (bool takes in new[] { true, false })
+        {
+            var server = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+            server.Start();
+            string? got = null;
+            var answering = new Thread(() =>
+            {
+                using var client = server.AcceptTcpClient();
+                using var stream = client.GetStream();
+                using var reader = new StreamReader(stream);
+                void Say(string line) => stream.Write(System.Text.Encoding.ASCII.GetBytes(line + "\r\n"));
+                Say("220 mail.example");
+                foreach (string answer in new[] { "250 mail.example", "250 ok", "250 ok", "354 go on" }) { reader.ReadLine(); Say(answer); }
+                for (string? line; (line = reader.ReadLine()) is not null and not ".";) got += line + "\n";
+                Say(takes ? "250 taken" : "552 too much");
+            }) { IsBackground = true };
+            answering.Start();
+            try
+            {
+                var smtp = new Lyn.Mail.LynMail.SmtpDriver("127.0.0.1", ((System.Net.IPEndPoint)server.LocalEndpoint).Port);
+                void Deliver() => smtp.Deliver(new Lyn.Mail.LynMail.Message("ann@x.example", "shop@x.example", "Hello", null, "Hi"));
+                if (takes) Deliver(); else Throws("552", Deliver, "one it refuses isn't sent");
+                answering.Join();
+                AssertContains(got ?? "", "Hi");
+            }
+            finally { server.Stop(); }
+        }
     }
 
     private static void Secrets()

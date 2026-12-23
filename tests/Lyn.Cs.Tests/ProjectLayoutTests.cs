@@ -437,6 +437,11 @@ public static class ProjectLayoutTests
         Failed("\"port\" must be a number", "check", one);
         AssertContains(Cli("check", one).Err, "lyn.json:1:1");
         AssertEqual(1, Cli("cache", one).Code, "lyncs cache fails too");
+        foreach (var (key, said) in new[]
+        {
+            ("studo", "\"studo\" isn't a setting: did you mean \"studio\"?"), ("studioHosts", "\"studioHosts\" isn't a setting: did you mean \"studio_hosts\"?"), ("bootstap", "\"bootstap\" isn't a setting: did you mean \"bootstrap\"?"),
+            ("pubic", "\"pubic\" isn't a setting: did you mean \"public\"?"), ("theme", null), ("x", null), ("description", null), ("version", null), ("$schema", null), ("studio", null), (new string('s', 4000), null)
+        }) AssertEqual(said is null ? null : "lyn.json: " + said, LynConfig.Load(App("lyn.json", $"{{\"{key}\":false}}")).MisspelledNotice(), key);
         AssertContains(LynConfig.Load(App("lyn.json", "{\"navigation\":\"fast\"}")).WrongTypesNotice()!, "\"navigation\" must be \"spa\" or \"mpa\"");
 
         const string setup = "using Lyn.Http;\npublic static class LynStartup { public static void Configure(LynApp app) { } }";
@@ -717,7 +722,7 @@ public static class ProjectLayoutTests
         foreach (string example in Directory.GetDirectories(Path.Combine(RepoRoot, "examples")))
         {
             var cfg = LynConfig.Load(example);
-            AssertTrue(cfg.OldNamesNotice() is null && cfg.WrongTypesNotice() is null && cfg.Name is { Length: > 0 }, example);
+            AssertTrue(cfg.OldNamesNotice() is null && cfg.WrongTypesNotice() is null && cfg.MisspelledNotice() is null && cfg.Name is { Length: > 0 }, example);
             Same(LynJson.ParseObject(json).Keys.Except(new[] { "bootstrap", "database" }), LynJson.ParseObject(File.ReadAllText(Path.Combine(example, "lyn.json"))).Keys, example);
         }
     }

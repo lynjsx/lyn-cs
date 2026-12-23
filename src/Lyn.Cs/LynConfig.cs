@@ -253,6 +253,41 @@ public sealed class LynConfig
     public string? WrongTypesNotice() => _wrongTypes.Count == 0 ? null
         : "lyn.json: " + string.Join(", ", _wrongTypes.Select(e => $"\"{e.Key}\" must be {e.Value}")) + " (ignored: the default is used)";
 
+    private static readonly string[] Keys = ("name title sources ui pages components public cache navigation bootstrap database migrations port rpc_path live_path asset_base login_path dev studio"
+        + " studio_remote csrf service_only max_body_bytes max_json_bytes max_live_streams hsts trusted_proxies redirect_hosts studio_hosts").Split(' ');
+    private readonly List<string> _misspelled = new();
+
+    /// <summary>Names keys of lyn.json that nothing reads and that are almost one that is read; null when there are none. (A key of
+    /// the app's own is no mistake.)</summary>
+    public string? MisspelledNotice() => _misspelled.Count == 0 ? null : "lyn.json: " + string.Join(" ", _misspelled);
+
+    private void FindMisspelled(IEnumerable<string> keys)
+    {
+        foreach (string key in keys.Where(k => k.Length < 40 && !Keys.Contains(k)))
+        {
+            var (known, edits) = Keys.Select(k => (k, Edits(key.ToLowerInvariant(), k))).MinBy(k => k.Item2);
+            if (edits <= Math.Min(2, (key.Length + 2) / 3)) _misspelled.Add($"\"{Lyn.Http.LynResponse.LogSafe(key)}\" isn't a setting: did you mean \"{known}\"?");
+        }
+    }
+
+    /// <summary>How many letters to add, drop or change to make one word of the other.</summary>
+    private static int Edits(string a, string b)
+    {
+        var row = Enumerable.Range(0, b.Length + 1).ToArray();
+        for (int i = 1; i <= a.Length; i++)
+        {
+            int corner = row[0];
+            row[0] = i;
+            for (int j = 1; j <= b.Length; j++)
+            {
+                int up = row[j];
+                row[j] = Math.Min(corner + (a[i - 1] == b[j - 1] ? 0 : 1), Math.Min(up, row[j - 1]) + 1);
+                corner = up;
+            }
+        }
+        return row[^1];
+    }
+
     /// <summary>What was said about each project already: a server that reads lyn.json again says it once.</summary>
     private static readonly ConcurrentDictionary<string, bool> Noticed = new(StringComparer.Ordinal);
 
@@ -275,6 +310,7 @@ public sealed class LynConfig
         LynEnv.Load(Path.Combine(root, ".env"));
         var cfg = ReadProject(root);
         cfg.Say(cfg.WrongTypesNotice());
+        cfg.Say(cfg.MisspelledNotice());
         cfg.Say(cfg.OldNamesNotice());
         return cfg;
     }
@@ -361,6 +397,7 @@ public sealed class LynConfig
 
     private void Read(Dictionary<string, object?> m)
     {
+        FindMisspelled(m.Keys);
         string? s = Text(m, "name");
         if (s is null && (s = Text(m, "title")) is not null) _oldNames.Add("\"title\" is now \"name\"");
         if (s is not null) Name = Title = s;
