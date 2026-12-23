@@ -120,6 +120,8 @@ Migrations are classes implementing `LynDb.IMigration` in `database/migrations/`
 
 The generators write into the folders `lyn.json` names and never over a file that is there; `--force` allows it. `make:crud` on a table that exists uses the table as it is, and writes no migration.
 
+A page made from an existing table leaves out the columns that hold secrets by their names (`password_hash`, `api_key`, `remember_token`, `salt` ...) and those that decide who may do what (`role`, `is_admin`, `permissions` ...). A comment in the page names them, and says which ones a new row needs. Its functions ask the database only for the columns the page shows. To show such a column all the same, name the columns yourself with `--fields`.
+
 ---
 
 ## Development Server, Compilation & Inspection

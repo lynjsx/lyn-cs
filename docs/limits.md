@@ -192,7 +192,7 @@ The `v0.1.0` release tightened many defaults. Most apps need no code changes, bu
 **Things that can throw an error or change a response**
 
 - **Short secrets are refused in production.** With a `LYN_APP_SECRET` under 32 bytes, signing or checking any session, token or signed link throws `InvalidOperationException` (it used to only warn).
-- **Production always wins.** With `LYN_ENV`/`APP_ENV`/`ASPNETCORE_ENVIRONMENT`/`DOTNET_ENVIRONMENT=production`, `Dev` and `Studio` are off even for a config made with `new LynConfig(...)` or passed to `new LynApp(...)`, so no dev error pages or exception text.
+- **Production always wins.** With `LYN_ENV`/`APP_ENV`/`ASPNETCORE_ENVIRONMENT`/`DOTNET_ENVIRONMENT=production` (or any name that isn't one of development), `Dev` and `Studio` are off even for a config made with `new LynConfig(...)` or passed to `new LynApp(...)`, so no dev error pages or exception text.
 - **Redirects stay on your site.** `Page.redirect("https://other.example/...")` now sends the user to `/` (and logs a line). Use `Page.redirectExternal(url)` when leaving on purpose, or list the host in `lyn.json` `"redirect_hosts": ["pay.example.com"]`. A backslash or control character in a redirect URL is a `400`. See [Pages](pages.md#redirecting-to-another-site-pageredirectexternal).
 - **Smaller JSON bodies.** RPC calls and JSON bodies over **1 MiB** get `413` (raise `"max_json_bytes"` if you really send more). Multipart uploads still use `"max_body_bytes"` (10 MB), but more than 1,000 parts is a `413`.
 - **Validation is stricter.** With `int`, `integer`, `numeric`, `number`, `float` or `double` in the rules, `min`/`max` compare the number: `"year": "required|int|min:1450"` now means "the year is at least 1450", not "at least 1450 characters long". A misspelt rule (`"requird"`) or a bad argument (`"min:abc"`) throws `ArgumentException` instead of silently passing.
@@ -253,7 +253,7 @@ Nothing here changes your `.lyncs` code for most apps. Check these points first:
 
 - With `FileStore` or `RedisStore`, rate limits, Admin login limits and service replay checks are shared between processes. If the store is down, signed service calls are refused.
 - `LynDb.ConnectAdo`: statements run one at a time, and a transaction keeps the connection until it ends. Code that opens a transaction and then waits for another thread using the same connection gets a `TimeoutException` after 30 seconds.
-- `LynQueue.Retry(id)` takes failed jobs only (`force: true` for one left running by a killed worker; after `LynQueue.LeaseSeconds` another worker takes it anyway). In production, browsers see `"Job failed"` instead of the exception text. 1,000 completed jobs are kept.
+- `LynQueue.Retry(id)` takes failed jobs only (`force: true` for one left running by a killed worker; after `LynQueue.LeaseSeconds` another worker takes it anyway). Browsers see `"The job failed"` instead of the exception text. 1,000 completed jobs are kept.
 - A damaged `FileTokenRevocations` file refuses tokens instead of accepting revoked ones.
 - `LynAuth.StripPassword` removes more credential columns (see [Auth](auth-and-middleware.md#what-reaches-the-browser-security)).
 - `Permissions.UpdateRole` / `UpdateUserGroup` throw for an id that doesn't exist.
@@ -342,6 +342,11 @@ Studio, the Admin Console, the project layout and `lyn.json` are now the same as
 - **`custom`, `form`, `action` and `import` panels** never load by themselves in the console, `AutoLoad = "true"` included: they have a button.
 - **OAuth sign-in** refuses a profile without an id (missing, empty, or not a string or number).
 - **An account whose `id` is empty** has no roles or permissions of its own; it could get those of another account.
+- **An environment name Lyn doesn't know is production**: `APP_ENV=staging`, or a typo such as `producton`, used to run with the development tools open. Development is `local`, `development`, `dev`, `test` or `testing`; one line in the terminal names anything else. The same goes for `LYN_ENV`, `ASPNETCORE_ENVIRONMENT` and `DOTNET_ENVIRONMENT`.
+- **A comment behind a quoted value of `.env`** (`APP_ENV="production" # live`) is no longer part of the value. With such a line the app ran in development.
+- **A failed job** says `"The job failed"` to pages in development too (in production it was `"Job failed"`), unless it threw an `HttpError` or `ValidationError`, which are written for visitors.
+- **Pages of `lyncs make:crud`** for an existing table leave out columns that hold secrets or decide who may do what (`password_hash`, `api_key`, `role`, `is_admin` ...), and their functions ask only for the columns the page shows. **Make pages that an older version generated again** (`--force`), or add `.Select("id", "name", ...)` to their queries: they send every column of a row to the browser, a password's hash included, though the page doesn't show it.
+- **A job whose end couldn't be written** (disk full, folder away for a moment) is written when the folder is there again; it used to run a second time.
 - **Validation**: a line break at the end of a value no longer passes `email`, `url`, `int`, `numeric` or a `regex` that ends in `$`. Trim what comes from a form, or allow it in the expression.
 - **`Execute`, `Update` and `Delete`** on the `sqlite3` driver return how many rows the statement changed, `0` included.
 - **A failing migration's message** begins with the migration's name.

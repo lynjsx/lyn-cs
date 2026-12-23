@@ -137,7 +137,7 @@ public LynNode ReportRunner() {
 When a job handler throws an exception:
 - If `attempts < max_attempts`, `LynQueue` keeps `status = "queued"`, sets `available_at = now + (2^attempts) seconds` (`2s`, `4s`, `8s`...), and records `"Retrying (1/3)"`.
 - Once `attempts >= max_attempts`, `status` becomes `"failed"` (dead-letter state) with the exception message stored in `error`.
-- In production, `Progress`, `Stats` and live updates show only `"Job failed"`, because exception texts often contain paths or SQL. `LynQueue.Failed()` and the server log have the full text.
+- `Progress`, `Stats` and live updates say only `"The job failed"`, in development too, because exception texts often contain paths or SQL. A text you write for visitors passes: `throw new LynErrors.HttpError("The file has no rows", 422)`. `LynQueue.Failed()`, Lyn Studio and the server log have the real reason.
 
 ### Several Workers on One Queue Folder
 

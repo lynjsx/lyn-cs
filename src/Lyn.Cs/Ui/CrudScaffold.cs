@@ -71,7 +71,10 @@ public static class CrudScaffold
         if (singular == plural) singular += "Row"; // a table "news": createNewsRow, next to listNews
 
         bool there = LynDb.HasConnection() && LynDb.HasTable(table);
-        var used = fields is { Count: > 0 } ? fields : there ? ColumnsOf(table) : new();
+        var keptOff = new List<(string Name, bool Needed)>();
+        var used = fields is { Count: > 0 } ? fields : there ? ColumnsOf(table, keptOff) : new();
+        if (used.Count == 0 && keptOff.Count > 0)
+            throw new ArgumentException($"The columns of '{table}' hold secrets or rights by their names ({string.Join(", ", keptOff.Select(c => c.Name))}): name the ones the page shows with --fields");
         if (used.Count == 0) used = new() { new("name", "string", true), new("status", "string", false) };
 
         string page = table.ToLowerInvariant(), file = SourceFile.Target(Path.Combine(cfg.PagesDir() ?? Path.GetFullPath(cfg.UiDir), page), cfg.Extension), component = plural + "Page";
@@ -81,7 +84,7 @@ public static class CrudScaffold
         string? migration = null;
         try
         {
-            UiKit.Write(file, Render(singular, plural, table, key, component, used, scrolling, auth, cfg.PagesDir() is null ? page : null), overwrite, project);
+            UiKit.Write(file, Render(singular, plural, table, key, component, used, keptOff, scrolling, auth, cfg.PagesDir() is null ? page : null), overwrite, project);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { throw new InvalidOperationException($"Can't write {Path.GetRelativePath(root, file)}: {e.Message}", e); }
         if (!there && !HasMigration(cfg, table))
@@ -170,10 +173,27 @@ public static class CrudScaffold
         return null;
     }
 
-    private static List<Field> ColumnsOf(string table) =>
-        LynDb.Connection().ColumnDetails(table)
-            .Where(c => !c.PrimaryKey && !KeptByTheTable.Contains(c.Name) && Regex.IsMatch(c.Name, @"\A[A-Za-z_][A-Za-z0-9_]*\z"))
-            .Select(c => new Field(c.Name, FieldType(c.Type), !c.Nullable && c.Default is null)).ToList();
+    /// <summary>The columns a page of this table shows and asks for. <paramref name="keptOff"/> gets those it leaves out, and whether a new row needs them.</summary>
+    private static List<Field> ColumnsOf(string table, List<(string Name, bool Needed)> keptOff)
+    {
+        var shown = new List<Field>();
+        foreach (var c in LynDb.Connection().ColumnDetails(table))
+        {
+            if (c.PrimaryKey || KeptByTheTable.Contains(c.Name)) continue;
+            bool needed = !c.Nullable && c.Default is null;
+            if (IsKeptOff(c.Name)) keptOff.Add((Regex.Replace(c.Name, @"[^\w ]", "_"), needed));
+            else if (Regex.IsMatch(c.Name, @"\A[A-Za-z_][A-Za-z0-9_]*\z")) shown.Add(new Field(c.Name, FieldType(c.Type), !c.Nullable)); // (asked for also when it has a default: an empty field would be a NULL)
+        }
+        return shown;
+    }
+
+    private static readonly Regex Rights = new(@"(?:\A|_)(?:salt|otp)(?:_|\z)|\Aroles?\z|\Ais_?(?:admin|staff|superuser)\z|\Aadmin\z|permissions?\z", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+    /// <summary>
+    /// Whether a page made from a table leaves this column out: by its name it holds a secret (a password's hash, a token: the
+    /// names Studio masks), or it decides who may do what (role, is_admin), which a form for everybody mustn't change.
+    /// </summary>
+    private static bool IsKeptOff(string column) => Studio.Profiler.IsSensitiveKey(column) || Rights.IsMatch(column);
 
     private static string FieldType(string sqlType)
     {
@@ -215,7 +235,7 @@ public static class CrudScaffold
         _ => ""
     };
 
-    private static string Render(string singular, string plural, string table, string key, string component, List<Field> fields, bool scrolling, bool auth, string? route)
+    private static string Render(string singular, string plural, string table, string key, string component, List<Field> fields, List<(string Name, bool Needed)> keptOff, bool scrolling, bool auth, string? route)
     {
         // Text columns can be searched on every database; a LIKE on a number is an error on PostgreSQL
         var searched = fields.Any(f => f.IsText) ? fields.Where(f => f.IsText).ToList() : new();
@@ -225,6 +245,10 @@ public static class CrudScaffold
         string columns = string.Join(",\n        ", fields.Select(f => $"dict(\"key\", \"{f.Name}\", \"label\", \"{f.Label}\")"));
         string rules = string.Join(",\n        ", fields.Select(f => $"\"{f.Name}\", \"{Rule(f)}\""));
         string sortable = string.Join(", ", fields.Select(f => f.Name).Prepend("id").Select(n => $"\"{n}\""));
+        // The page's own columns: what the browser gets of a row is what the page shows
+        string own = $".Select({sortable})";
+        string note = keptOff.Count == 0 ? "" : $"    // Left out, as they hold secrets or rights: {string.Join(", ", keptOff.Select(c => c.Name + (c.Needed ? " (can't be empty)" : "")))}.\n"
+            + (keptOff.Any(c => c.Needed) ? "    // A new row needs a value for what can't be empty: set it here, as in clean[\"name\"] = value;\n" : "");
         string Reload(string at) => $"var res = list{plural}(search, sortBy, sortDir, {at}, @PER_PAGE@); items = (List<Dict>)get(res, \"items\")!; total = toInt(get(res, \"total\")); page = toInt(get(res, \"page\")); lastPage = toInt(get(res, \"lastPage\"));";
         string Sort(string by) => $"sortDir = eq(sortBy, {by}) && eq(sortDir, \"asc\") ? \"desc\" : \"asc\"; sortBy = {by}; {Reload("1")}";
         string Arrow(string by) => $"{{eq(sortBy, {by}) ? (eq(sortDir, \"asc\") ? \" ▲\" : \" ▼\") : \"\"}}";
@@ -243,8 +267,9 @@ public static class CrudScaffold
                 _ => "long.TryParse(id, out long number) ? number : 0"
             })
             .Replace("@NEW_ID@", key == "number" ? "" : $"    clean[\"id\"] = {(key == "uuid" ? "Guid.NewGuid()" : "Guid.NewGuid().ToString()")};\n")
-            .Replace("@CREATED@", key == "number" ? "long id = LynDb.Table(\"@TABLE@\").Insert(clean);\n    return LynDb.Table(\"@TABLE@\").Find(id);"
-                : "LynDb.Table(\"@TABLE@\").Insert(clean);\n    return LynDb.Table(\"@TABLE@\").Find(clean[\"id\"]!);")
+            .Replace("@CREATED@", key == "number" ? "long id = LynDb.Table(\"@TABLE@\").Insert(clean);\n    return LynDb.Table(\"@TABLE@\")@OWN@.Find(id);"
+                : "LynDb.Table(\"@TABLE@\").Insert(clean);\n    return LynDb.Table(\"@TABLE@\")@OWN@.Find(clean[\"id\"]!);")
+            .Replace("@OWN@", own).Replace("@LEFT_OUT@", note)
             .Replace("@AUTH@", auth ? "[Auth]\n" : "").Replace("@ROUTE@", route is null ? "" : $"[Route(\"/{route}\")]\n")
             .Replace("@CLEAN@", numbers + bools)
             .Replace("@SEARCH@", searched.Count == 0 ? "" : $$"""
@@ -285,7 +310,7 @@ public static class CrudScaffold
             string by = listOf(@SORTABLE@).Contains(sortBy) ? sortBy : "id";
             int size = Math.Max(1, Math.Min(@MAX_PER_PAGE@, perPage));
             var found = LynDb.Table("@TABLE@");
-            var rows = LynDb.Table("@TABLE@");
+            var rows = LynDb.Table("@TABLE@")@OWN@;
         @SEARCH@    int total = (int)found.Count();
             int lastPage = Math.Max(1, ceilDiv(total, size));
             int at = Math.Max(1, Math.Min(lastPage, page));
@@ -296,13 +321,13 @@ public static class CrudScaffold
         @AUTH@[RateLimit(60, 60)]
         public Dict? create@SINGULAR@(Dict input) {
             var clean = @LOWER@Input(input);
-        @NEW_ID@    @CREATED@
+        @LEFT_OUT@@NEW_ID@    @CREATED@
         }
 
         @AUTH@[RateLimit(60, 60)]
         public Dict? update@SINGULAR@(string id, Dict input) {
             LynDb.Table("@TABLE@").Where("id", @LOWER@Key(id)).Update(@LOWER@Input(input));
-            return LynDb.Table("@TABLE@").Where("id", @LOWER@Key(id)).First();
+            return LynDb.Table("@TABLE@")@OWN@.Where("id", @LOWER@Key(id)).First();
         }
 
         @AUTH@[RateLimit(60, 60)]

@@ -101,18 +101,33 @@ public sealed class LynConfig
     public static void MarkProduction() => _productionMarked = true;
     public static void ResetProduction() => _productionMarked = false;
 
+    /// <summary>
+    /// Whether the app runs in production: one of LYN_ENV, APP_ENV, ASPNETCORE_ENVIRONMENT and DOTNET_ENVIRONMENT names
+    /// something other than development, dev, local, test or testing. A name nobody knows ("staging", a typo) must not open
+    /// the development tools, so it counts as production, and stderr says so once.
+    /// </summary>
     public static bool IsProductionEnv()
     {
         if (_productionMarked) return true;
-        string? e1 = LynEnv.Get("LYN_ENV");
-        string? e2 = LynEnv.Get("APP_ENV");
-        string? e3 = LynEnv.Get("ASPNETCORE_ENVIRONMENT");
-        string? e4 = LynEnv.Get("DOTNET_ENVIRONMENT");
-        return IsProdValue(e1) || IsProdValue(e2) || IsProdValue(e3) || IsProdValue(e4);
+        bool production = false;
+        foreach (string key in EnvironmentKeys) production |= NamesProduction(key, LynEnv.Get(key));
+        return production;
     }
 
-    private static bool IsProdValue(string? v) =>
-        !string.IsNullOrWhiteSpace(v) && v.Trim().Equals("production", StringComparison.OrdinalIgnoreCase);
+    private static readonly string[] EnvironmentKeys = { "LYN_ENV", "APP_ENV", "ASPNETCORE_ENVIRONMENT", "DOTNET_ENVIRONMENT" };
+
+    private static bool NamesProduction(string key, string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return false;
+        switch (value.Trim().ToLowerInvariant())
+        {
+            case "development" or "dev" or "local" or "test" or "testing": return false;
+            case "production" or "prod": return true;
+        }
+        string shown = $"{key}={Http.LynResponse.LogSafe(value.Trim(), 64)}";
+        if (Noticed.TryAdd(shown, true)) Console.Error.WriteLine($"[lyn] {shown} counts as production. Where you develop, write local, development or test");
+        return true;
+    }
 
     /// <summary>The folder whose files are pages at the URL of their path; null when lyn.json says "pages": false.</summary>
     public string? PagesDir() => FilePages ? Path.GetFullPath(Pages ?? Path.Combine(UiDir, "pages")) : null;

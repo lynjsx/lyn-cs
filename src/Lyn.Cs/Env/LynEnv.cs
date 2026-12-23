@@ -27,10 +27,10 @@ public static class LynEnv
             if (eq <= 0) continue;
             string key = line[..eq].Trim();
             string val = line[(eq + 1)..].Trim();
-            if (val.Length >= 2 && ((val[0] == '"' && val[^1] == '"') || (val[0] == '\'' && val[^1] == '\'')))
+            if (ClosingQuote(val) is var end and > 0)
             {
                 char q = val[0];
-                val = val[1..^1];
+                val = val[1..end];
                 if (q == '"')
                 {
                     val = Unescape(val);
@@ -38,7 +38,7 @@ public static class LynEnv
             }
             else
             {
-                int commentIdx = val.IndexOf(" #", StringComparison.Ordinal);
+                int commentIdx = System.Text.RegularExpressions.Regex.Match(val, @"[ \t]#") is { Success: true } m ? m.Index : -1;
                 if (commentIdx >= 0) val = val[..commentIdx].Trim();
             }
 
@@ -49,6 +49,18 @@ public static class LynEnv
                 Interlocked.Increment(ref _version);
             }
         }
+    }
+
+    // Where the quoted text at the start of a value ends; 0 when it isn't one. Only a comment may follow the quote.
+    private static int ClosingQuote(string val)
+    {
+        if (val.Length < 2 || val[0] is not ('"' or '\'')) return 0;
+        for (int i = 1; i < val.Length; i++)
+        {
+            if (val[i] == '\\' && val[0] == '"') { i++; continue; }
+            if (val[i] == val[0] && val[(i + 1)..].TrimStart() is ("" or ['#', ..])) return i;
+        }
+        return val[^1] == val[0] ? val.Length - 1 : 0;
     }
 
     // \n, \r, \t, \" and \\ of a value in double quotes, read once from left to right; another backslash stays

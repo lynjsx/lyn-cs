@@ -418,9 +418,9 @@ public sealed class LynStudio
         string id = Text(Body(req), "id"), email = Text(Body(req), "email");
         if (id.Length == 0 && email.Length == 0) return Error("Specify an account id or email to impersonate", 400);
         AccountsCanBeRead();
-        // Ids are compared as texts; an account past the listed ones is looked up by its id
+        // Ids are compared as texts; an account past the listed ones is found too
         var account = id.Length > 0 ? LynAuth.FindAccount(id)
-            : LynAuth.ImpersonatableAccounts(1000).FirstOrDefault(a => string.Equals(a.GetValueOrDefault("email")?.ToString(), email, StringComparison.OrdinalIgnoreCase));
+            : LynAuth.AccountByEmail(email);
         if (account?.GetValueOrDefault(LynAuth.IdColumn) is not { } of) return Error($"No account has this {(id.Length == 0 ? "email" : "id")}", 404);
         object? own = req.Impersonated is null ? CurrentUser(req) : req.OwnUser;
         req.Impersonated = account;

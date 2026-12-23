@@ -344,6 +344,31 @@ public static class LynAuth
         return raw.Take(cap).Select(StripPassword).ToList();
     }
 
+    /// <summary>The accounts with one of these roles (any case), without their passwords: asked for by role, so that customers in front of them don't hide them.</summary>
+    internal static List<Dictionary<string, object?>> AccountsWithRole(IReadOnlyCollection<string> roles, int limit)
+    {
+        var rows = ImpersonatableAccounts(_accountsResolver is null ? limit : int.MaxValue);
+        if (_accountsResolver is null && HasColumn("role"))
+        {
+            var written = roles.SelectMany(r => new[] { r, r.ToUpperInvariant(), char.ToUpperInvariant(r[0]) + r[1..] }).Distinct();
+            rows.AddRange(LynDb.Table(TableName).WhereIn("role", written).Limit(limit).Get().Select(StripPassword));
+        }
+        return rows.Where(a => roles.Contains(a.GetValueOrDefault("role")?.ToString()?.Trim() ?? "", StringComparer.OrdinalIgnoreCase))
+            .DistinctBy(a => Convert.ToString(IdOf(a), System.Globalization.CultureInfo.InvariantCulture)).Take(limit).ToList();
+    }
+
+    /// <summary>The account with this address (any case), however many there are; null when nobody has it.</summary>
+    internal static Dictionary<string, object?>? AccountByEmail(string email)
+    {
+        bool Has(Dictionary<string, object?> a) => string.Equals(a.GetValueOrDefault("email")?.ToString(), email, StringComparison.OrdinalIgnoreCase);
+        if (_accountsResolver is null && HasColumn("email"))
+            foreach (string value in new[] { email, email.ToLowerInvariant() }.Distinct())
+                if (LynDb.Table(TableName).Where("email", value).First() is { } row) return StripPassword(row);
+        return ImpersonatableAccounts(_accountsResolver is null ? 1000 : int.MaxValue).FirstOrDefault(Has);
+    }
+
+    private static bool HasColumn(string name) => HasTable() && LynDb.Connection().ColumnDetails(TableName).Any(c => c.Name == name);
+
     public static Dictionary<string, object?> StripPassword(Dictionary<string, object?>? row)
     {
         var copy = new Dictionary<string, object?>(StringComparer.Ordinal);

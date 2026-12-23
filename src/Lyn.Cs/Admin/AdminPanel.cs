@@ -1105,12 +1105,13 @@ public sealed class AdminPanel
         LynAuth.FindAccount(Str(listed["id"]))?.GetValueOrDefault(LynAuth.IdColumn) is { } id ? new(listed) { ["id"] = id } : listed;
 
     private List<Dictionary<string, object?>> DevAdminAccounts() =>
-        RbacUsers().Where(u => AdminRoles.Contains(Str(u.GetValueOrDefault("role")))).ToList();
+        Shown(LynAuth.AccountsWithRole(AdminRoles, 200));
 
-    private List<Dictionary<string, object?>> RbacUsers()
+    private static List<Dictionary<string, object?>> RbacUsers() => Shown(LynAuth.ImpersonatableAccounts(200));
+
+    private static List<Dictionary<string, object?>> Shown(List<Dictionary<string, object?>> accounts)
     {
-        var accs = LynAuth.ImpersonatableAccounts(200);
-        return accs.Where(row => Str(LynAuth.IdOf(row)).Length > 0).Select(row =>
+        return accounts.Where(row => Str(LynAuth.IdOf(row)).Length > 0).Select(row =>
         {
             string id = Str(LynAuth.IdOf(row));
             string email = Str(row.GetValueOrDefault("email"));

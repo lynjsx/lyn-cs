@@ -217,8 +217,9 @@ public static class LynQueue
             }
             catch (Exception ex)
             {
-                // Progress goes to browsers: in production they get no exception text (paths, SQL, addresses)
-                string shown = LynConfig.IsProductionEnv() && ex is not LynErrors.HttpError ? "Job failed" : ex.Message;
+                // Progress goes to browsers: they get no exception text (paths, SQL, addresses), in development neither, where a
+                // tunnel or the network brings other visitors. HttpError and ValidationError are written for them.
+                string shown = ex is LynErrors.HttpError or LynErrors.ValidationError ? ex.Message : "The job failed";
                 if (shown != ex.Message)
                     Console.Error.WriteLine($"[lyn] job {id} ({Lyn.Http.LynResponse.LogSafe(rec["name"]?.ToString(), 100)}) failed: {Lyn.Http.LynResponse.LogBlock(ex.ToString())}");
                 lock (_lock)
@@ -502,6 +503,23 @@ public static class LynQueue
             }
         }
 
+        // Jobs whose newest state couldn't be written (disk full, folder away): their files still say "running", and a job
+        // that is done would run again after its lease or a restart
+        private readonly HashSet<string> _unwritten = new(StringComparer.Ordinal);
+
+        private void WriteUnwritten()
+        {
+            foreach (string id in _unwritten.ToList())
+            {
+                _unwritten.Remove(id);
+                if (_running.Contains(id) || !_jobs.TryGetValue(id, out var rec)) continue;
+                var info = new FileInfo(Path.Combine(_storageDir!, id + ".json"));
+                // Another worker's news since then count more
+                if (_seen.TryGetValue(id, out var known) && (!info.Exists || known != (info.LastWriteTimeUtc, info.Length))) continue;
+                Persist(rec);
+            }
+        }
+
         private void Persist(Dictionary<string, object?> rec, bool required = false)
         {
             rec["updated_at"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
@@ -513,14 +531,16 @@ public static class LynQueue
                 Lyn.Util.PrivateFiles.ReplaceAllText(file, LynJson.Stringify(rec));
                 var info = new FileInfo(file);
                 _seen[id] = (info.LastWriteTimeUtc, info.Length);
+                _unwritten.Remove(id);
             }
-            catch when (!required) { /* kept in memory */ }
+            catch when (!required) { _unwritten.Add(rec["id"]!.ToString()!); } // kept in memory, and written with the next look at the folder
         }
 
         private void RefreshAll()
         {
             if (string.IsNullOrEmpty(_storageDir) || !Directory.Exists(_storageDir)) return;
             _lastRefresh = Environment.TickCount64;
+            WriteUnwritten();
             foreach (string f in Directory.EnumerateFiles(_storageDir, "job_*.json").OrderBy(x => x, StringComparer.Ordinal).ToList())
                 Refresh(Path.GetFileNameWithoutExtension(f));
         }
@@ -534,6 +554,7 @@ public static class LynQueue
                 var info = new FileInfo(Path.Combine(_storageDir, id + ".json"));
                 if (!info.Exists)
                 {
+                    if (_unwritten.Contains(id) || !Directory.Exists(_storageDir)) return false; // the folder is away, not the job
                     // Dropped by another process as an old completed job
                     if (!_seen.Remove(id)) return false;
                     _order.Remove(id);

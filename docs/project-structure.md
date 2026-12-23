@@ -96,7 +96,8 @@ Lyn C# also has settings of its own (`dev`, `studio`, `csrf`, `login_path`, `max
 
 The project's `.env` is read before `lyn.json`, wherever the app starts. A value the process environment
 already has wins over the file's. `APP_KEY` signs sessions and tokens (`LYN_APP_SECRET`, when set, is used
-instead); `APP_ENV=production` turns development mode and Studio off.
+instead); `APP_ENV=production` turns development mode and Studio off, and so does every name
+other than `local`, `development`, `dev`, `test` and `testing`.
 
 ### The database in Lyn C#
 

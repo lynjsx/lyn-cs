@@ -396,7 +396,7 @@ Every setting below is loaded by `LynConfig.Load(dir)` (all paths are relative t
 | `hsts` | `bool` or `long` | off | `true` sends `Strict-Transport-Security: max-age=31536000; includeSubDomains` on HTTPS responses; a number sets the max-age in seconds |
 | `login_path` | `string?` | `null` | Redirect target when an unauthenticated user visits an `[Auth]` page (appends `?next=...`) |
 
-> **Production Safety:** Whenever `LYN_ENV`, `APP_ENV`, `ASPNETCORE_ENVIRONMENT`, or `DOTNET_ENVIRONMENT` equals `"production"` (case-insensitive) — or when started with `lyncs serve --prod` — `Dev` and `Studio` are forcibly disabled regardless of `lyn.json`. This holds however the config is made: `LynConfig.Load(dir)`, `new LynConfig(dir)`, or a config you pass to `new LynApp(...)`.
+> **Production Safety:** Whenever `LYN_ENV`, `APP_ENV`, `ASPNETCORE_ENVIRONMENT`, or `DOTNET_ENVIRONMENT` names anything but `local`, `development`, `dev`, `test` or `testing` (so `production`, but also `staging` or a typo, which the terminal names once) — or when started with `lyncs serve --prod` — `Dev` and `Studio` are forcibly disabled regardless of `lyn.json`. This holds however the config is made: `LynConfig.Load(dir)`, `new LynConfig(dir)`, or a config you pass to `new LynApp(...)`.
 
 A `lyn.json` for an app running behind Nginx on HTTPS that sends users to a payment page might look like this:
 
@@ -430,7 +430,7 @@ Variables Lyn itself reads:
 | Variable | What It Does |
 | --- | --- |
 | `LYN_APP_SECRET`, or `APP_KEY` when it isn't set | Key that signs sessions, API tokens, the Admin cookie and temporary file URLs. Must be **at least 32 bytes** in production: with a shorter (or missing) one, every sign-in, session check and signed link throws `InvalidOperationException`. Generate one with `openssl rand -hex 32` |
-| `LYN_ENV` / `APP_ENV` / `ASPNETCORE_ENVIRONMENT` / `DOTNET_ENVIRONMENT` | `production` turns off dev mode and Studio |
+| `LYN_ENV` / `APP_ENV` / `ASPNETCORE_ENVIRONMENT` / `DOTNET_ENVIRONMENT` | `local`, `development`, `dev`, `test` and `testing` are development; `production`, and every name Lyn doesn't know, turns off dev mode and Studio |
 | `APP_NAME` | Yours to use (`env("APP_NAME")`); Lyn takes the app's name from `lyn.json` |
 | `LYN_TRUSTED_PROXIES` | Same as `lyn.json` `"trusted_proxies"`, comma-separated (`10.0.0.0/8,127.0.0.1`) |
 | `LYN_SCHEDULE_TZ` | Time zone cron entries are read in (`America/New_York`, `UTC`); see [Scheduled Tasks](schedule.md#time-zones--daylight-saving-time) |
