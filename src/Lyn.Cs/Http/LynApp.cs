@@ -978,7 +978,6 @@ public sealed class LynApp
 
     private LynResponse? ServeStatic(string path)
     {
-        if (!Directory.Exists(Config.PublicDir)) return null;
         string rel = path.TrimStart('/');
         if (rel.Length == 0 || rel.Contains("..", StringComparison.Ordinal) || rel.Contains('\0') || rel.Contains('\\')) return null;
         // Dotfiles and dot-directories (.env, .git/...) are never served
@@ -988,7 +987,7 @@ public sealed class LynApp
         string root = Path.GetFullPath(Config.PublicDir);
         string full = Path.GetFullPath(Path.Combine(root, rel.Replace('/', Path.DirectorySeparatorChar)));
         if (!full.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.Ordinal)) return null;
-        if (!File.Exists(full)) return null;
+        if (!File.Exists(full)) return null; // (the one look at the disk that a page costs: a file goes before it, also a new one)
 
         // No symlink on the way: neither the file nor a directory between it and public/ (one could point outside)
         for (string? cur = full; cur is not null && cur.Length > root.Length; cur = Path.GetDirectoryName(cur))

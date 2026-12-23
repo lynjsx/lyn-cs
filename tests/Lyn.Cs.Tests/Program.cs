@@ -43,6 +43,7 @@ foreach (var (name, run) in new (string, Action)[]
     ("TypedBeforeTests", TypedBeforeTests.Run),
     ("UpgradeTests", UpgradeTests.Run),
     ("SharedRulesTests", SharedRulesTests.Run),
+    ("RequestWorkTests", RequestWorkTests.Run),
     ("LspHostCheckTests", LspHostCheckTests.Run),
     ("LspHostCheckEdgeTests", LspHostCheckEdgeTests.Run),
 })

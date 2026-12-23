@@ -649,7 +649,8 @@ public sealed partial class LynProject : IDisposable
 
                 string title = pageState.Title ?? Config.Title;
                 string scripts = RuntimeScriptsForCtx(ctx, Config.Navigation == "spa", route.Layouts);
-                string permsMeta = BuildPermissionsMeta(user);
+                // Only a page whose browser code asks what the visitor may do carries the list: making it takes the database
+                string permsMeta = ctx.CsHelpers.Contains("is_allowed") ? BuildPermissionsMeta(user) : "";
                 string metaBlock = BuildMetaHead(title, route.Layouts, pageState.HeadTags, permsMeta, request is { HotReload: true });
 
                 string fullHtml;
@@ -692,13 +693,15 @@ public sealed partial class LynProject : IDisposable
         }
 
         // Also include any child components referenced inside browser blocks (`__pe.comp("Child", ...)`)
-        foreach (var entry in _components.Values)
+        string code = compJs.ToString();
+        if (code.Contains("__pe.comp(", StringComparison.Ordinal)) foreach (var entry in _components.Values)
         {
             if (seen.Contains(entry.Name) || string.IsNullOrEmpty(entry.Js)) continue;
-            if (compJs.ToString().Contains($"__pe.comp({LynJson.Quote(entry.Name)}", StringComparison.Ordinal))
+            if (code.Contains($"__pe.comp({LynJson.Quote(entry.Name)}", StringComparison.Ordinal))
             {
                 seen.Add(entry.Name);
                 compJs.Append(entry.Js);
+                code = compJs.ToString();
                 if (entry.Meta is not null)
                 {
                     foreach (var m in entry.Meta.Modules) ctx.Modules.Add(m);

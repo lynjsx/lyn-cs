@@ -82,7 +82,7 @@ Browser code is JavaScript, so a few C# details don't carry over. `tests/Lyn.Cs.
 | `7 / 2` (two ints) | `3` | `3.5` | `toInt(7 / 2)` or `Math.Truncate(...)` |
 | A whole-number `double` (`1e17`, `-0.0`) | `"1E+17"`, `"-0"` | `"100000000000000000"`, `"0"` | JSON can't tell `2.0` from `2`: the browser writes whole numbers as ints |
 | `decimal` (`1.10m`) | `"1.10"` | `"1.1"` | It is a `double` in the browser: format with `formatNumber(v, 2)` |
-| `long` past 2^53 (`9007199254740993`) | exact | rounded | Send big IDs as strings |
+| `long` past 2^53 (`9007199254740993`) | exact | rounded | Send big IDs as strings: `LynJson.Exact(rows)` |
 | `"a" + null + true` | `"aTrue"` | `"anulltrue"` | `$"a{x}{flag}"` or `str(x)`: interpolation and `str()` write `null` as `""` and `true` as `True` on both sides |
 | `Dictionary<int, V>` keys | `int` | `string` (`"10"`) | `keys(m)` gives strings on both sides; `m[10]` works on both |
 | `SortedDictionary` / `SortedSet` | sorted | insertion order | Sort on the server, or `sort(...)` / `sortBy(...)` the list |
@@ -98,7 +98,7 @@ Browser code is JavaScript, so a few C# details don't carry over. `tests/Lyn.Cs.
 - **`str()` of a list or dict** is its JSON (`str(list(1, 2))` is `"[1,2]"`, `str(dict("a", 1))` is `{"a":1}`), never a .NET type name.
 - **Hydration doesn't change the page.** Right after load, the browser keeps the text and attributes the server rendered (the server's `"1E+17"` stays, even though the browser would write `100000000000000000`); it renders them itself once state changes. The exception is an island whose `context()` values changed in the browser since the server rendered them (on another page of an SPA): it renders at once.
 - **`NaN` and `±Infinity`** in JSON output (state, RPC results, `LynJson.Stringify`) are written as `null`. A request with `NaN`, `Infinity` or `1e999` in it is a `400`.
-- **Integers past 2^53** (`long` IDs over 9,007,199,254,740,991) lose digits in the browser, which reads JSON numbers as doubles; the server keeps them as `long`. Send them as strings.
+- **Integers past 2^53** (`long` IDs over 9,007,199,254,740,991) lose digits in the browser, which reads JSON numbers as doubles; the server keeps them as `long`. Send them as strings: `LynJson.Exact(rows)` gives rows with those numbers as texts, and a `long` parameter takes such a text.
 
 ### Request and rendering limits
 
@@ -345,7 +345,9 @@ Studio, the Admin Console, the project layout and `lyn.json` are now the same as
 - **An environment name Lyn doesn't know is production**: `APP_ENV=staging`, or a typo such as `producton`, used to run with the development tools open. Development is `local`, `development`, `dev`, `test` or `testing`; one line in the terminal names anything else. The same goes for `LYN_ENV`, `ASPNETCORE_ENVIRONMENT` and `DOTNET_ENVIRONMENT`.
 - **A comment behind a quoted value of `.env`** (`APP_ENV="production" # live`) is no longer part of the value. With such a line the app ran in development.
 - **A failed job** says `"The job failed"` to pages in development too (in production it was `"Job failed"`), unless it threw an `HttpError` or `ValidationError`, which are written for visitors.
-- **Pages of `lyncs make:crud`** for an existing table leave out columns that hold secrets or decide who may do what (`password_hash`, `api_key`, `role`, `is_admin` ...), and their functions ask only for the columns the page shows. **Make pages that an older version generated again** (`--force`), or add `.Select("id", "name", ...)` to their queries: they send every column of a row to the browser, a password's hash included, though the page doesn't show it.
+- **Pages of `lyncs make:crud`** for an existing table leave out columns that hold secrets or decide who may do what (`password_hash`, `api_key`, `role`, `is_admin` ...), and their functions ask only for the columns the page shows. **Make pages that an older version generated again** (`--force`), or add `.Select("id", "name", ...)` to their queries: they send every column of a row to the browser, a password's hash included, though the page doesn't show it. The old pages also change or delete the wrong row when ids are larger than 9007199254740991, because a browser rounds them; new ones don't.
+- **`<meta name="lyn-permissions">`** is only in pages whose browser code asks for a permission (`isAllowed()`, or `permission=""` on something that changes). It was in every page, which asked the database for it. A script of your own that reads it needs such markup on the page.
+- **`Insert()`** returns `0` when a trigger left the row out; it was the id of another row.
 - **A job whose end couldn't be written** (disk full, folder away for a moment) is written when the folder is there again; it used to run a second time.
 - **Validation**: a line break at the end of a value no longer passes `email`, `url`, `int`, `numeric` or a `regex` that ends in `$`. Trim what comes from a form, or allow it in the expression.
 - **`Execute`, `Update` and `Delete`** on the `sqlite3` driver return how many rows the statement changed, `0` included.

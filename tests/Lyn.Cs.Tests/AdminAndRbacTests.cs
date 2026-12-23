@@ -74,7 +74,7 @@ public LynNode Dashboard() {
                     finally { LynConfig.ResetProduction(); }
                 });
 
-                Test("Granular RBAC auto-discovery, Roles, User Groups, Wildcards, SSR stripping & <meta name='lyn-permissions'>", () =>
+                Test("Granular RBAC auto-discovery, Roles, User Groups, Wildcards, SSR stripping", () =>
                 {
                     var catalog = Permissions.DiscoverInProject(project);
                     var keys = catalog.Select(c => c["key"]?.ToString()).ToList();
@@ -95,13 +95,12 @@ public LynNode Dashboard() {
                     AssertTrue(LynAuth.Can("tasks.delete", bob), "LynAuth.Can must delegate to Permissions");
 
                     // SSR as Bob: sees Delete All & Revenue, NOT Export Ready, and NO permission= attribute leaks!
-                    var resBob = tester.ActingAs(bob).Get("/").AssertOk()
+                    tester.ActingAs(bob).Get("/").AssertOk()
                         .AssertSee("Delete All")
                         .AssertSee("Revenue: $99k")
                         .AssertDontSee("Export Ready")
                         .AssertDontSee("permission=\"tasks.delete\"")
-                        .AssertSee("name=\"lyn-permissions\"");
-                    AssertContains(resBob.Body, "tasks.*");
+                        .AssertDontSee("lyn-permissions"); // no browser code asks: the list stays here (RequestWorkTests)
 
                     // SSR as guest: BillingPanel renders Fallback UpgradeNotice and Delete All is omitted
                     tester.ActingAs(null).Get("/").AssertOk()
