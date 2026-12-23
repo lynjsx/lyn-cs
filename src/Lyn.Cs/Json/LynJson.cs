@@ -54,6 +54,25 @@ public static class LynJson
         return sb.ToString();
     }
 
+    private const long MaxSafe = 9007199254740991;
+
+    /// <summary>
+    /// A row with the whole numbers that JavaScript would round (past 9007199254740991, either way) as texts: large ids, for
+    /// example. A <c>long</c> parameter of a server function takes such a text.
+    /// </summary>
+    [return: System.Diagnostics.CodeAnalysis.NotNullIfNotNull(nameof(row))]
+    public static Dictionary<string, object?>? Exact(Dictionary<string, object?>? row) =>
+        row?.ToDictionary(c => c.Key, c => c.Value switch
+        {
+            long n and (> MaxSafe or < -MaxSafe) => n.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            ulong n and > MaxSafe => n.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            decimal n when n % 1 == 0 && n is > MaxSafe or < -MaxSafe => n.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            _ => c.Value
+        }, StringComparer.Ordinal);
+
+    /// <summary>The rows as <see cref="Exact(Dictionary{string, object})"/> gives each.</summary>
+    public static List<Dictionary<string, object?>> Exact(IEnumerable<Dictionary<string, object?>> rows) => rows.Select(r => Exact(r)).ToList();
+
     public static string Stringify(object? value, bool pretty = false)
     {
         var sb = new StringBuilder();

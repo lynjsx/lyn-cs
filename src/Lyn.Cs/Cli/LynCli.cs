@@ -781,6 +781,7 @@ public static class {{cls}}
         var fields = ParseFields(flags);
         string auth = flags.ContainsKey("auth") ? "[Auth]\n" : "";
         string fillable = string.Join(", ", fields.Select(f => $"\"{f.Name}\""));
+        string columns = string.Join(", ", fields.Select(f => f.Name).Prepend("id").Select(n => $"\"{n}\""));
         string rules = string.Join(", ", fields.Where(f => f.Type != "bool").Select(f => $"\"{f.Name}\", \"{f.Type switch { "int" or "bigint" => "required|integer", "float" => "required|numeric", "text" => "required", _ => "required|max:255" }}\""));
         string validate = rules.Length == 0 ? "" : $"    validate(input, stringMap({rules}));\n";
         string states = string.Concat(fields.Select(f => f.Type == "bool" ? $"    bool {Camel(f.Name)} = state(false);\n" : $"    string {Camel(f.Name)} = state(\"\");\n"));
@@ -797,20 +798,28 @@ public static class {{cls}}
         string page = $$"""
 private static readonly LynDb.Model {{many}}Table = new LynDb.Model("{{table}}").Fillable({{fillable}});
 
-{{auth}}public List<Dict> list{{many}}() => LynDb.Table("{{table}}").OrderBy("id", "DESC").Get();
+// The row's id: the browser sends a large one as text.
+private static long {{Camel(one)}}Id(string id) =>
+    long.TryParse(id, out long number) && {{many}}Table.Find(number) is not null ? number : throw new LynErrors.HttpError("This row is gone", 404);
+
+// Only the columns the page shows: the browser gets all that is named here. LynJson.Exact: whole numbers that JavaScript
+// would round (past 9007199254740991) are texts there, so that an id stays the row's own.
+{{auth}}public List<Dict> list{{many}}() => LynJson.Exact(LynDb.Table("{{table}}").Select({{columns}}).OrderBy("id", "DESC").Get());
 
 {{auth}}public List<Dict> create{{one}}(Dict input) {
 {{validate}}    {{many}}Table.Create(input);
     return list{{many}}();
 }
 
-{{auth}}public List<Dict> update{{one}}(int id, Dict input) {
-{{validate}}    {{many}}Table.Update(id, input);
+{{auth}}public List<Dict> update{{one}}(string id, Dict input) {
+{{validate}}    {{many}}Table.Update({{Camel(one)}}Id(id), input);
     return list{{many}}();
 }
 
-{{auth}}public List<Dict> delete{{one}}(int id) {
-    {{many}}Table.Delete(id);
+{{auth}}public List<Dict> delete{{one}}(string id) {
+    long row = {{Camel(one)}}Id(id);
+    {{many}}Table.Delete(row);
+    if ({{many}}Table.Find(row) is not null) throw new LynErrors.HttpError("The database keeps this row", 409);
     return list{{many}}();
 }
 
@@ -832,7 +841,10 @@ private static readonly LynDb.Model {{many}}Table = new LynDb.Model("{{table}}")
             <table>
                 <thead><tr>{{heads}}<th></th></tr></thead>
                 <tbody>{map(rows, r => (
-                    <tr key={get(r, "id")}>{{cells}}<td><button onClick={() => { rows = delete{{one}}(toInt(get(r, "id"))); } }>Delete</button></td></tr>
+                    <tr key={get(r, "id")}>{{cells}}<td><button onClick={() => {
+                        try { rows = delete{{one}}(str(get(r, "id"))); error = ""; }
+                        catch (Exception ex) { error = ex.Message; rows = list{{many}}(); }
+                    } }>Delete</button></td></tr>
                 ))}</tbody>
             </table>
         </main>
