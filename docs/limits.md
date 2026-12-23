@@ -316,6 +316,20 @@ A security fix for development servers that others can reach (`--host 0.0.0.0`, 
 
 ---
 
+## 14. Upgrading: Generated Pages and `.env` Comments (v0.8.2)
+
+A security fix for apps with a page from `lyncs make:crud` (or the Projects page of `lyncs new --saas`), and for apps whose `.env` has a comment behind a quoted value.
+
+- **Pages of `make:crud` made by an older version stay as they are: make them again** (`--force` with the same `--fields`; delete the second migration it writes), or change their list function as below. It read every column of the table, so the browser got them all, also those the page doesn't show, such as a password's hash in a table `users`.
+
+  ```csharp
+  public List<Dict> listNotes() => LynJson.Exact(LynDb.Table("notes").Select("id", "title").OrderBy("id", "DESC").Get());
+  ```
+- **Their Delete button and update function** took ids up to 2147483647 only. For a row with a larger id, Delete asked for row 2147483647. New pages take every id a `long` holds, and say so when a row is gone or the database keeps it.
+- **`APP_ENV="production" # live` in `.env` is production.** The comment used to become part of the value, so the app ran in development, with its error pages and Studio. The same goes for every other quoted value with a comment behind it, and for a comment after a tab.
+
+---
+
 ## Common Mistakes & Troubleshooting
 
 **Every user was signed out after upgrading**
