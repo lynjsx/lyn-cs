@@ -168,9 +168,9 @@ public static class StudioActivityTests
         LynSchedule.EveryMinute("fails", () => throw new InvalidOperationException("first"));
         LynSchedule.EveryMinute("same", () => ran.Add("a")).PreventOverlap();
         LynSchedule.EveryMinute("same", () => ran.Add("b")).PreventOverlap();
-        Said(() => LynSchedule.RunDue(At("2026-01-05T10:00Z")));
+        AssertContains(Said(() => LynSchedule.RunDue(At("2026-01-05T10:00Z"))), "' failed: the day of the week \"MON\" can't be read");
         Same(List("a", "b"), ran, "the others run");
-        Same(List("fails"), LynSchedule.LastFailures, "and what failed is said");
+        Same(List("typo\nx", "fails"), LynSchedule.LastFailures, "and what failed is said, also the one whose time can't be told");
         // Two tasks of one name don't share the lock against overlapping
         var first = LynSchedule.Tasks()[2];
         AssertTrue(first.Lock(), "it is free");

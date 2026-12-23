@@ -30,7 +30,7 @@ public static partial class LynDb
     /// <summary>One statement a request ran: Rows are those it read (0 for a write), Time is in Unix seconds.</summary>
     public sealed record QueryRecord(string Connection, string Sql, IReadOnlyList<object?> Bindings, int Rows, double DurationMs, double Time);
 
-    private const int MaxRecorded = 200, MaxRecordedSql = 100_000;
+    private const int MaxRecorded = 200, MaxRecordedSql = 400_000;
     private static readonly AsyncLocal<List<QueryRecord>?> Recording = new();
 
     /// <summary>Notes the statements of this flow of execution (the first 200) in <paramref name="into"/>; null stops.</summary>

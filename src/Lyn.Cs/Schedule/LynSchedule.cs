@@ -205,12 +205,18 @@ public static class LynSchedule
 
     /// <summary>
     /// Runs the tasks due now and returns the names of those that completed. A task that throws is logged to
-    /// stderr and listed in <see cref="LastFailures"/>; the others still run.
+    /// stderr and listed in <see cref="LastFailures"/>, as is one whose expression can't be read; the others still run.
     /// </summary>
     public static List<string> RunDue(DateTimeOffset? time = null)
     {
         var ran = new List<string>();
         var failed = new List<string>();
+        // One whose time can't be told is this task's problem: it is said, and the others run
+        foreach (var t in Tasks().Where(t => t.Time.Problem is not null))
+        {
+            failed.Add(t.Name);
+            Console.Error.WriteLine($"[lyn] scheduled task '{Lyn.Http.LynResponse.LogBlock(t.Name)}' failed: {Lyn.Http.LynResponse.LogBlock(t.Time.Problem!)}");
+        }
         foreach (var t in DueTasks(time))
         {
             if (!t.Lock()) continue;

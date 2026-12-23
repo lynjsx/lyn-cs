@@ -57,7 +57,8 @@ public static class EdgeCaseTests
             ("/books?page=2#top", "/books?page=2#top"), ("https://example.com/a", "https://example.com/a")
         })
             AssertEqual(location, LynResponse.Redirect(to).Header("Location"), "LynResponse.Redirect");
-        foreach (string away in new[] { "/\t/evil.example", "/\n/evil.example", "/\0/evil.example", "/\\evil.example", "\\\\evil.example", "//evil.example", " //evil.example", "\t//evil.example", "/\t\\evil.example", "https:evil.example", "javascript:alert(1)", "" })
+        foreach (string away in new[] { "/\t/evil.example", "/\n/evil.example", "/\0/evil.example", "/\\evil.example", "\\\\evil.example", "//evil.example", " //evil.example", "\t//evil.example", "/\t\\evil.example", "https:evil.example", "http:/evil.example", "javascript:alert(1)", "",
+            "\u0001//evil.example", " /\\evil.example", " /inside", "\u0001/inside", "\t/inside", "/inside\u007f" })
         {
             AssertEqual("/home", Page.SanitizeLocalPath(away, "/home"), "a local path: " + LynJson.Quote(away));
             if (away.Trim().StartsWith('/') || away.StartsWith('\\')) AssertFalse(Page.IsSafeRedirectUrl(away), "safe: " + LynJson.Quote(away));
@@ -70,7 +71,8 @@ public static class EdgeCaseTests
                 return (<p>home</p>);
             }
             """));
-        foreach (string sent in new[] { "/%09/evil.example", "/%0A/evil.example", "/%00/evil.example", "/%5Cevil.example", "//evil.example", "%09//evil.example" })
+        foreach (string sent in new[] { "/%09/evil.example", "/%0A/evil.example", "/%00/evil.example", "/%5Cevil.example", "//evil.example", "%09//evil.example", "%20//evil.example", "%01//evil.example", "%20/%5Cevil.example", "%20/inside",
+            "http:/evil.example", "https:evil.example", "http:%5C%5Cevil.example", "%20https://evil.example", "HTTP://evil.example", "javascript:alert(1)" })
         {
             var res = Call(app, "GET", "/?next=" + sent, Local);
             string? where = res.Header("Location");

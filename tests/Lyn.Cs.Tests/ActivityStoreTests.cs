@@ -74,13 +74,19 @@ public static class ActivityStoreTests
             ("{\"to\":\"ann@x.example\"}", "{\"to\":\"ann@x.example\"}"),
             ("{\"id\":7,\"to\":\"ann@x.example\",\"cc\":[\"bob@x.example\"]}", "{\"id\":7,\"to\":\"ann@x.example\",\"cc\":[\"bob@x.example\"]}"),
             ("{\"id\":7,\"to\":\"app:pw@host\"}", $"{{\"id\":7,\"to\":\"{Dots}@host\"}}"),
+            ("{\\\"id\\\":7,\\\"to\\\":\\\"ann@x.example\\\"}", "{\\\"id\\\":7,\\\"to\\\":\\\"ann@x.example\\\"}"),
+            ("{\"full name\":7,\"to\":\"ann@x.example\"}", "{\"full name\":7,\"to\":\"ann@x.example\"}"),
+            ("{\"url\":\"app:s3cret@host\"}", $"{{\"url\":\"{Dots}@host\"}}"),
+            ("{\"id\":7,\"url\":\"app:S3cr/et@1@host\"}", $"{{\"id\":7,\"url\":\"{Dots}@host\"}}"),
+            ("{\"id\":7,\"url\":\":S3cr@host\"}", $"{{\"id\":7,\"url\":\"{Dots}@host\"}}"),
+            ("corp\\:S3cr@host", $"{Dots}@host"),
             ("to: ann@x.example, npm:@scope/x, @1:2, 12:30 @ home, a:b", "to: ann@x.example, npm:@scope/x, @1:2, 12:30 @ home, a:b"),
             ("", "")
         }) AssertEqual(left, Mask.Secrets(text), $"what is left of {text}: {Mask.Secrets(text)}");
         AssertEqual("", Mask.Secrets(null), "nothing of nothing");
         foreach (var (name, secret) in new[]
         {
-            ("DB_PASSWORD", true), ("API_TOKEN", true), ("apiKey", true), ("STRIPE_SECRET", true), ("REGION", false), ("PWD", false), ("SSH_AUTH_SOCK", false), ("APP_NAME", false)
+            ("DB_PASSWORD", true), ("API_TOKEN", true), ("apiKey", true), ("STRIPE_SECRET", true), ("REGION", false), ("APP_NAME", false)
         }) AssertEqual(secret, Mask.IsSecretName(name), name);
 
         string env = Path.Combine(MakeTempDir(), ".env");
@@ -92,6 +98,12 @@ public static class ActivityStoreTests
         AssertEqual($"{Dots} {Dots}", Mask.Secrets("tok-1234-5678 tok-1234"), "the longer one first");
         LynEnv.Reset();
         AssertEqual("tok-1234", Mask.Secrets("tok-1234"), "and no more when it is gone");
+        // Paths under a name like a secret's: every message with a file's name has the app's own
+        string dir = Path.GetDirectoryName(env)!;
+        File.WriteAllText(env, $"PWD=/srv/shop\nOLDPWD=/srv/old\nSSH_AUTH_SOCK=/tmp/agent.42\nAUTH_DIR={dir}\nAUTH_FILE=/no/such/folder\nDB_PWD=/srv/shop2\n");
+        LynEnv.Load(env);
+        AssertEqual($"{dir}/app.cs: /srv/shop /srv/old /tmp/agent.42 {Dots} {Dots}", Mask.Secrets($"{dir}/app.cs: /srv/shop /srv/old /tmp/agent.42 /no/such/folder /srv/shop2"), "a folder is no secret");
+        LynEnv.Reset();
 
         string at = Mask.Message(new string('x', 995) + " redis://app:S3cr/et@1@host/" + new string('y', 500));
         AssertTrue(at.Length == 1001 && at.EndsWith(" redi…") && !at.Contains("S3"), "masked first, then cut at 1,000 characters: " + at.Length);

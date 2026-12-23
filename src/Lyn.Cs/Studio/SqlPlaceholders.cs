@@ -1,10 +1,13 @@
+using System.Text;
+
 namespace Lyn.Studio;
 
 /// <summary>
-/// Which columns the placeholders of a statement belong to: those a value is stored in or compared with. The profiler hides
-/// the values of sensitive ones. This reads the statement's words, not its grammar: where it can't tell, it says so
-/// (<see cref="Unknown"/>), and the value is treated as one that could be a secret. (The other Lyn ports read them the same way,
-/// with the same tests.)
+/// Tells which columns the placeholders of a statement belong to: those a value is stored in or compared with. The profiler hides
+/// the values of sensitive ones. It reads the statement's words, not its grammar: a value belongs to every column of its
+/// expression, on both sides of the = (<c>COALESCE(token, '') = ?</c>), and to all those of a comparison of several
+/// (<c>(token, id) = (?, ?)</c>). Where it can't tell, it says so (<see cref="Unknown"/>), and the value is treated as one that could
+/// be a secret. (It is lyn-php's reader, with lyn-php's tests.)
 /// </summary>
 internal sealed class SqlPlaceholders
 {
@@ -13,8 +16,8 @@ internal sealed class SqlPlaceholders
 
     /// <summary>Longer statements aren't read (a request must not wait for its profile), nor are those with more brackets in one another.</summary>
     private const int Longest = 200_000, Deepest = 500;
-    /// <summary>The longest [name] that is taken for one, and how many columns one expression may be about.</summary>
-    private const int LongestName = 512, MostNames = 32;
+    /// <summary>The longest [name] that is taken for one, and how many columns an expression may have: Unknown stands for the rest.</summary>
+    private const int LongestName = 512, Most = 50;
 
     /// <summary>
     /// The columns of each of <paramref name="count"/> values. A statement that has another number of placeholders than values was
@@ -22,67 +25,69 @@ internal sealed class SqlPlaceholders
     /// </summary>
     public static List<List<string>> Columns(string sql, int count)
     {
-        if (sql.Length <= Longest)
-        {
-            // Whether \' ends a text depends on the server (it doesn't in MySQL)
-            foreach (bool backslash in new[] { false, true })
-                if (Read(sql, backslash) is { } found && found.Count == count) return found;
-        }
+        // Whether \' ends a text depends on the server (it doesn't in MySQL)
+        foreach (bool backslash in new[] { false, true })
+            if (Read(sql, backslash) is { } found && found.Count == count) return found;
         return Enumerable.Range(0, count).Select(_ => new List<string> { Unknown }).ToList();
     }
 
-    /// <summary>The columns of each placeholder; null when the brackets are too deep.</summary>
-    internal static List<List<string>>? Read(string sql, bool backslash) => new SqlPlaceholders(sql, backslash).Read();
+    /// <summary>The columns of each placeholder; null for a statement that is too long, too deep, or has a text without an end.</summary>
+    internal static List<List<string>>? Read(string sql, bool backslash)
+    {
+        if (sql.Length > Longest || Tokens(sql, backslash) is not { } tokens) return null;
+        try { return new SqlPlaceholders(tokens).Read(); }
+        catch (TooDeep) { return null; }
+    }
 
-    private enum Kind { Text, Quoted, Word, Placeholder, Compare, Rest }
+    private sealed class TooDeep : Exception { }
+
+    // --- Its words ---
+
+    private enum Kind { Text, Quoted, Word, Placeholder, Rest }
 
     /// <summary>A word or a sign; Text of a name in quotes is without them.</summary>
     private readonly record struct Token(Kind Kind, string Text);
 
     private static bool StartsWord(char c) => c == '_' || char.IsAsciiLetter(c) || c >= 0x80;
 
+    private static bool InTag(char c) => c == '_' || char.IsAsciiLetterOrDigit(c);
+
     private static bool InWord(char c) => StartsWord(c) || char.IsAsciiDigit(c) || c is '$' or '#';
 
-    private static readonly string[] Comparisons = { "<=>", "<>", "!=", "<=", ">=", ":=", "=", "<", ">" };
-
-    private static bool Has(string sql, int at, string what) => string.CompareOrdinal(sql, at, what, 0, what.Length) == 0;
-
-    /// <summary>Splits a statement. <paramref name="backslash"/> says that \ takes the next character of a text along.</summary>
-    private static List<Token> Tokens(string sql, bool backslash)
+    /// <summary>Splits a statement; null when a text has no end. <paramref name="backslash"/> says that \ takes the next character of a text along.</summary>
+    private static List<Token>? Tokens(string sql, bool backslash)
     {
         var all = new List<Token>();
         int n = sql.Length;
         for (int at = 0, end; at < n; at = end)
         {
-            char c = sql[at];
+            char c = sql[at], next = at + 1 < n ? sql[at + 1] : '\0';
             end = at + 1;
             if (c is ' ' or >= '\t' and <= '\r') continue;
-            if (Has(sql, at, "--"))
+            if (c == '-' && next == '-') end = sql.IndexOf('\n', at) is >= 0 and var line ? line : n;
+            else if (c == '/' && next == '*') end = sql.IndexOf("*/", at + 2, StringComparison.Ordinal) is >= 0 and var close ? close + 2 : n;
+            else if (c == '\'')
             {
-                end = sql.IndexOf('\n', at) is >= 0 and var line ? line : n;
+                if (Closing(sql, at, c, backslash) is not (>= 0 and var last)) return null;
+                end = last + 1;
+                all.Add(new(Kind.Text, ""));
             }
-            else if (Has(sql, at, "/*"))
+            else if (c is '"' or '`' && Closing(sql, at, c, false) is >= 0 and var quote)
             {
-                end = sql.IndexOf("*/", at + 2, StringComparison.Ordinal) is >= 0 and var close ? close + 2 : n;
-            }
-            else if (c is '\'' or '"' or '`')
-            {
-                int close = Closing(sql, at, c, backslash && c == '\'');
-                if (close < 0) all.Add(new(Kind.Rest, c.ToString()));
-                else
-                {
-                    end = close + 1;
-                    all.Add(c == '\'' ? new(Kind.Text, "") : new(Kind.Quoted, sql[(at + 1)..close].Replace($"{c}{c}", c.ToString(), StringComparison.Ordinal)));
-                }
+                end = quote + 1;
+                all.Add(new(Kind.Quoted, sql[(at + 1)..quote].Replace($"{c}{c}", c.ToString(), StringComparison.Ordinal)));
             }
             else if (c == '[' && NameEnd(sql, at) is > 0 and var name)
             {
                 end = name + 1;
                 all.Add(new(Kind.Quoted, sql[(at + 1)..name]));
             }
-            else if (c == '$' && DollarEnd(sql, at) is > 0 and var dollar)
+            else if (c == '$' && TagEnd(sql, at) is > 0 and var tag)
             {
-                end = dollar;
+                // PostgreSQL's $$ text $$ or $tag$ text $tag$
+                int last = sql.IndexOf(sql[at..tag], tag, StringComparison.Ordinal);
+                if (last < 0) return null;
+                end = last + tag - at;
                 all.Add(new(Kind.Text, ""));
             }
             else if (StartsWord(c))
@@ -91,17 +96,13 @@ internal sealed class SqlPlaceholders
                 all.Add(new(Kind.Word, sql[at..end]));
             }
             else if (c == '?') all.Add(new(Kind.Placeholder, "?"));
-            else if (char.IsAsciiDigit(c))
+            else
             {
-                while (end < n && (InWord(sql[end]) || sql[end] == '.')) end++;
+                if (char.IsAsciiDigit(c)) while (end < n && (InTag(sql[end]) || sql[end] == '.')) end++;
+                else if (c == ':' && next == ':') end++;
+                else if (c == ':') while (end < n && InTag(sql[end])) end++; // :name, whose value goes by its name
                 all.Add(new(Kind.Rest, sql[at..end]));
             }
-            else if (Comparisons.FirstOrDefault(s => Has(sql, at, s)) is { } sign)
-            {
-                end = at + sign.Length;
-                all.Add(new(Kind.Compare, sign));
-            }
-            else all.Add(new(Kind.Rest, c.ToString()));
         }
         return all;
     }
@@ -130,73 +131,117 @@ internal sealed class SqlPlaceholders
         return -1;
     }
 
-    /// <summary>Where PostgreSQL's $$ text $$ or $tag$ text $tag$ ends, or -1.</summary>
-    private static int DollarEnd(string sql, int at)
+    /// <summary>What comes after $$ or $tag$, or -1.</summary>
+    private static int TagEnd(string sql, int at)
     {
-        int tag = at + 1;
-        while (tag < sql.Length && sql[tag] != '$' && InWord(sql[tag])) tag++;
-        if (tag >= sql.Length || sql[tag] != '$') return -1;
-        int close = sql.IndexOf(sql[at..(tag + 1)], tag + 1, StringComparison.Ordinal);
-        return close < 0 ? -1 : close + tag + 1 - at;
+        int i = at + 1;
+        while (i < sql.Length && InTag(sql[i])) i++;
+        return i < sql.Length && sql[i] == '$' && !(i > at + 1 && char.IsAsciiDigit(sql[at + 1])) ? i + 1 : -1;
     }
 
-    private static HashSet<string> Words(string s) => s.Split(' ').ToHashSet(StringComparer.Ordinal);
+    // --- Which of them are columns ---
 
-    /// <summary>Ends end an expression, Compares do as = does, Fillers are no columns either.</summary>
-    private static readonly HashSet<string>
-        Ends = Words("AND OR WHERE SET ON HAVING SELECT FROM LIMIT OFFSET FETCH BY RETURNING UNION UPDATE USING VALUES WHEN THEN ELSE JOIN"),
-        Compares = Words("LIKE ILIKE IN BETWEEN IS REGEXP RLIKE GLOB MATCH SIMILAR"),
-        Fillers = Words("NOT NULL ALL ANY SOME DISTINCT AS TO BINARY TRUE FALSE DEFAULT ESCAPE COLLATE"),
-        BeforeTable = Words("OR REPLACE IGNORE ROLLBACK ABORT FAIL LOW_PRIORITY HIGH_PRIORITY DELAYED INTO"),
-        Starts = Words("VALUES SELECT SET WITH ("),
-        AfterSelected = Words("FROM WHERE UNION ON )");
+    /// <summary>What a word does that isn't a column. Any begins another expression anywhere; Query only as a part of a query, not in
+    /// EXTRACT(YEAR FROM token); Tables as that, and what follows is where the rows come from.</summary>
+    private enum Does { Nothing, Any, Query, Tables }
 
-    /// <summary>An open bracket.</summary>
-    private sealed class Bracket(string opened, string[]? outer)
+    private static readonly Dictionary<string, Does> Words = new[]
     {
-        /// <summary>What opened it: "(", "[" or "CASE".</summary>
-        public readonly string Is = opened;
-        /// <summary>The columns the whole bracket belongs to, those its current expression does, and the last name in it.</summary>
-        public string[]? Outer = outer, Column, Last;
-        /// <summary>The last name of each expression before this one: (secret, a) = (?, ?) and COALESCE(secret, '') = ? are about all of them.</summary>
-        public readonly List<string> Before = new();
-        /// <summary>Placeholders of this expression that nothing is known of yet (? = token).</summary>
-        public List<int> Waiting = new();
-        public bool Between, Query;
-        /// <summary>In a row of values: the columns they go to (null: this is no row), and which of them it is at.</summary>
-        public List<string?>? Row;
-        public int Item;
+        (Does.Any, "AND OR WHERE ON HAVING SELECT LIMIT OFFSET FETCH ORDER GROUP PARTITION RETURNING UNION INTERSECT EXCEPT MINUS UPDATE DELETE VALUES WHEN THEN ELSE"),
+        (Does.Query, "SET WINDOW"),
+        (Does.Tables, "FROM JOIN USING WITH"),
+        (Does.Nothing, "LIKE ILIKE IN BETWEEN IS REGEXP RLIKE GLOB MATCH SIMILAR NOT NULL ALL ANY SOME DISTINCT AS TO BINARY TRUE FALSE DEFAULT ESCAPE COLLATE BY FOR ASC DESC ARRAY ROW RECURSIVE END")
+    }.SelectMany(g => g.Item2.Split(' ').Select(w => (Word: w, g.Item1))).ToDictionary(w => w.Word, w => w.Item2, StringComparer.Ordinal);
 
-        public void Note(string[] names)
+    /// <summary>The words between INSERT and the table.</summary>
+    private static readonly HashSet<string> BeforeTable = "OR REPLACE IGNORE ROLLBACK ABORT FAIL LOW_PRIORITY HIGH_PRIORITY DELAYED INTO".Split(' ').ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>The columns of a row's values by their number; or, with <see cref="Later"/>, the place where these will be told.</summary>
+    private sealed record Row(Dictionary<int, string> Names, int Later = -1)
+    {
+        public static readonly Row Unknown = new(new Dictionary<int, string>());
+
+        public string Column(int item) => Later >= 0 ? $"\0{Later} {item}" : Names.GetValueOrDefault(item, SqlPlaceholders.Unknown);
+    }
+
+    /// <summary>
+    /// An expression that holds a placeholder or a bracket. Names: its columns, and which bracket in it they are from (0: none, they are
+    /// its own; -1: several). In: the expression its bracket is a part of, or -1. Bracket: that bracket's number. Sees: whether it takes
+    /// over all that this one is about, or only the columns from other brackets.
+    /// </summary>
+    private sealed record Expression(OrderedDictionary<string, int> Names, int In, int Bracket, bool SeesAll);
+
+    /// <summary>An expression put aside: the columns and placeholders it had, and its number.</summary>
+    private sealed record Aside(OrderedDictionary<string, int> Names, List<int> Places, int At)
+    {
+        public static readonly Aside Empty = new(new(), new(), -1);
+    }
+
+    /// <summary>An open bracket (the statement itself is the first), and the expression in it that is read now.</summary>
+    private sealed class Bracket(string opened, int number)
+    {
+        /// <summary>What opened it: "(", "[", "CASE", "VALUES", or "" for the statement.</summary>
+        public readonly string Is = opened;
+        public readonly int Number = number;
+        /// <summary>The expression it is a part of, or -1.</summary>
+        public int In = -1;
+        /// <summary>The word before a query's tables (FROM, USING ...), when it is one of them; and for what is read now.</summary>
+        public string? Source, Tables;
+        /// <summary>Whether it is a query, whose commas end an expression.</summary>
+        public bool Query;
+        /// <summary>The columns whose values it stands for.</summary>
+        public readonly OrderedDictionary<string, int> Given = new();
+        /// <summary>The columns that the SELECT in it is stored in, and those of the row that is read now, with the number of the value that comes.</summary>
+        public Row? Into, List;
+        public int Item;
+        /// <summary>The expression that the WHENs of CASE a WHEN ... are compared with; null for CASE WHEN.</summary>
+        public Aside? Kept;
+
+        public OrderedDictionary<string, int> Names = new();
+        public List<int> Places = new();
+        /// <summary>The number of this expression, if it has one, or -1.</summary>
+        public int At = -1;
+        /// <summary>Whether the next AND is BETWEEN's, whether the columns of this expression are among <see cref="Given"/>, and whether a SELECT can follow.</summary>
+        public bool Between, Gives, Fresh;
+
+        public Aside Put()
         {
-            foreach (string name in names) if (!Before.Contains(name)) Before.Add(name);
+            var aside = new Aside(Names, Places, At);
+            (Names, Places, At) = (new(), new(), -1);
+            return aside;
         }
+
+        public void Take(Aside aside) => (Names, Places, At) = (aside.Names, aside.Places, aside.At);
     }
 
     private readonly List<Token> _tokens;
-    private readonly List<List<string>> _found = new();
+    /// <summary>The expression each placeholder is in.</summary>
+    private readonly List<int> _places = new();
+    private readonly List<Expression?> _expressions = new();
+    /// <summary>The expressions that are alike: a statement may have 65,535 placeholders.</summary>
+    private readonly Dictionary<string, int> _alike = new(StringComparer.Ordinal);
     private readonly List<Bracket> _open = new();
-    /// <summary>The columns of the INSERT whose SELECT comes, and how many brackets are open there.</summary>
-    private List<string?>? _into;
-    private int _intoDepth;
+    private int _brackets;
+    /// <summary>The columns that are told after the rows: (VALUES (?, ?)) AS source (id, token).</summary>
+    private readonly List<Dictionary<int, string>> _later = new();
 
-    private SqlPlaceholders(string sql, bool backslash) => _tokens = Tokens(sql, backslash);
-
-    private List<List<string>>? Read()
-    {
-        _open.Add(new("(", null));
-        for (int i = 0; i < _tokens.Count && !TooDeep; i++) i = Next(i);
-        return TooDeep ? null : _found;
-    }
-
-    private bool TooDeep => _open.Count > Deepest + 1;
+    private SqlPlaceholders(List<Token> tokens) => _tokens = tokens;
 
     private Bracket Top => _open[^1];
 
-    /// <summary>Token <paramref name="i"/> as a word or a sign that isn't in quotes, in capitals; "" for any other.</summary>
-    private string At(int i) => i >= _tokens.Count || _tokens[i].Kind is Kind.Text or Kind.Quoted or Kind.Placeholder ? "" : _tokens[i].Text.ToUpperInvariant();
+    /// <summary>Null when it isn't the statement it looked like: words of a query straight in a CASE lose track of what was put aside.</summary>
+    private List<List<string>>? Read()
+    {
+        Push("");
+        for (int i = 0; i < _tokens.Count; i++) i = Next(i);
+        while (_open.Count > 1) Pop();
+        EndOfExpression();
+        return _places.Contains(-1) || _expressions.Contains(null) ? null : Result();
+    }
 
-    private static string[] Column(List<string?> list, int i) => new[] { (i < list.Count ? list[i] : null) ?? Unknown };
+    /// <summary>Whether token <paramref name="i"/> is this word or sign (not in quotes).</summary>
+    private bool Is(int i, string text) =>
+        i >= 0 && i < _tokens.Count && _tokens[i].Kind is not (Kind.Quoted or Kind.Text) && _tokens[i].Text.Equals(text, StringComparison.OrdinalIgnoreCase);
 
     /// <summary>Reads token <paramref name="i"/> and returns the last one that was read with it.</summary>
     private int Next(int i)
@@ -205,155 +250,241 @@ internal sealed class SqlPlaceholders
         var t = _tokens[i];
         switch (t.Kind)
         {
-            case Kind.Placeholder: Placeholder(); return i;
-            case Kind.Compare: top.Column = top.Last ?? top.Column; return i;
-            case Kind.Quoted: Name(i); return i;
-            case Kind.Word: return Word(i);
+            case Kind.Placeholder:
+                top.Places.Add(_places.Count);
+                _places.Add(-1);
+                return i;
+            case Kind.Quoted or Kind.Word: return Word(i, t.Text.ToUpperInvariant(), t.Kind == Kind.Quoted);
             case Kind.Text: return i;
         }
         switch (t.Text)
         {
-            case "(" or "[": _open.Add(new(t.Text, top.Column ?? top.Outer)); break;
-            case "]": if (top.Is == "[") Pop(); break;
+            case "(" or "[": Push(t.Text); break;
             case ")": Pop(); break;
-            case ",":
-                if (top.Last is not null && top.Before.Count < MostNames) top.Note(top.Last);
+            case "]" when top.Is == "[": Pop(); break;
+            case "," when top.Query:
                 EndOfExpression();
-                if (top.Row is not null) top.Outer = Column(top.Row, ++top.Item);
+                top.Item++;
                 break;
             case ";":
-                EndOfExpression();
-                _into = null;
+                Clause("");
+                top.Into = null;
+                break;
+            case "*" when top.List is not null && new[] { ".", ",", "SELECT", "DISTINCT", "ALL" }.Any(before => Is(i - 1, before)):
+                top.List = Row.Unknown; // SELECT u.*, ?: how many columns come before it isn't known
                 break;
         }
         return i;
     }
 
-    private int Word(int i)
+    private int Word(int i, string word, bool quoted)
     {
         var top = Top;
-        string w = At(i);
-        if (w is "INSERT" or "REPLACE") return Insert(i);
-        if (w == "VALUES" && At(i + 1) is "(" or "ROW") return Values(i);
-        if (w == "SELECT" && _into is not null && _intoDepth == _open.Count) return Selected(i);
-        if (w == "CASE") _open.Add(new("CASE", top.Column ?? top.Outer));
-        else if (w == "END" && top.Is == "CASE") Pop();
-        else if (Compares.Contains(w))
+        Does? does = !quoted && Words.TryGetValue(word, out var d) ? d : null;
+        if (!quoted && word is "INSERT" or "REPLACE") return Insert(i);
+        if (!quoted && word == "VALUES" && (Is(i + 1, "(") || Is(i + 1, "ROW"))) return Values(i);
+        if (!quoted && word == "CASE")
         {
-            top.Column = top.Last ?? top.Column;
-            top.Between = w == "BETWEEN";
+            Push("CASE");
+            Top.Kept = Is(i + 1, "WHEN") ? null : Aside.Empty; // CASE a WHEN ...: what a is compared with is one expression with it
         }
-        else if (w == "AND" && top.Between) top.Between = false; // BETWEEN ? AND ?
-        else if (Ends.Contains(w))
+        else if (!quoted && word == "END" && top.Is == "CASE") Pop();
+        else if (does is null or Does.Nothing)
         {
-            EndOfExpression();
-            top.Query |= w == "SELECT";
+            top.Between |= does is not null && word == "BETWEEN";
+            // (a name before a bracket is a function's, one before a dot a table's, one after :: a type's)
+            if (does is null && !Is(i + 1, "(") && !Is(i + 1, ".") && !Is(i - 1, "::"))
+            {
+                Add(top.Names, _tokens[i].Text, 0);
+                top.Fresh = false;
+            }
         }
-        else if (!Fillers.Contains(w)) Name(i);
+        else if (word == "AND" && top.Between) top.Between = false; // BETWEEN ? AND ?
+        else if (top.Is == "CASE" && word is "WHEN" or "THEN" or "ELSE") When(word);
+        else if (word is "AND" or "OR") EndOfExpression();
+        else if (word == "WITH" && top.Fresh
+            || (does == Does.Any || top.Query) && !(word is "FROM" or "ON" && Is(i - 1, "DISTINCT")) && (word != "WITH" || top.Names.Count == 0 && top.Places.Count == 0)) Clause(word);
         return i;
     }
 
-    private void Name(int i)
+    /// <summary>What begins with one of a query's words.</summary>
+    private void Clause(string word)
     {
-        if (At(i + 1) == "(") return; // a function's
-        Top.Last = new[] { _tokens[i].Text };
-        foreach (int at in Top.Waiting) _found[at].Add(_tokens[i].Text);
+        EndOfExpression();
+        var top = Top;
+        top.Query |= word is "SELECT" or "WITH" or "UPDATE" or "DELETE" or "VALUES";
+        top.Gives = word is "SELECT" or "VALUES" || !top.Query;
+        top.List = word == "SELECT" ? top.Into : null;
+        top.Item = 0;
+        top.Tables = Words.GetValueOrDefault(word) == Does.Tables ? word : null;
+        top.Fresh = word is "UNION" or "INTERSECT" or "EXCEPT" or "MINUS";
     }
 
-    private void Placeholder()
+    /// <summary>CASE [a] WHEN ... THEN ... ELSE ...: its value is one after THEN or ELSE, the others are only looked at.</summary>
+    private void When(string word)
     {
-        var columns = _open.SelectMany(b => (b.Outer ?? Array.Empty<string>()).Concat(b.Column ?? Array.Empty<string>())).Distinct(StringComparer.Ordinal).ToList();
-        if (columns.Count == 0) Top.Waiting.Add(_found.Count);
-        _found.Add(columns);
+        var top = Top;
+        if (word == "WHEN" && top.Kept is { } kept && kept != Aside.Empty)
+        {
+            EndOfExpression();
+            top.Take(kept);
+            top.Kept = Aside.Empty;
+        }
+        else if (word != "WHEN" && top.Kept is not null && !top.Gives) top.Kept = top.Put();
+        else if (word != "WHEN" || top.Kept is null) EndOfExpression();
+        top.Gives = word != "WHEN";
+    }
+
+    private static void Add(OrderedDictionary<string, int> names, string name, int bracket)
+    {
+        if (!names.ContainsKey(name) && names.Count >= Most) name = Unknown;
+        names[name] = !names.TryGetValue(name, out int from) || from == bracket ? bracket : -1;
+    }
+
+    private void Push(string opened, Row? list = null)
+    {
+        if (_open.Count > Deepest) throw new TooDeep();
+        var b = new Bracket(opened, ++_brackets) { List = list, Query = opened.Length == 0 || list is not null, Gives = opened is "(" or "[", Fresh = opened == "(" };
+        if (_open.Count > 0)
+        {
+            var top = Top;
+            if (top.At < 0)
+            {
+                top.At = _expressions.Count;
+                _expressions.Add(null);
+            }
+            b.In = top.At;
+            b.Source = top.Tables ?? (top.Query && list is null ? null : top.Source);
+            b.Into = opened == "(" && top.Fresh ? top.Into : null;
+        }
+        _open.Add(b);
     }
 
     private void Pop()
     {
         if (_open.Count == 1) return;
+        EndOfExpression();
         var closed = Top;
-        _open.RemoveAt(_open.Count - 1);
-        if (closed.Before.Count == 0 || closed.Query) Top.Last = closed.Last ?? Top.Last; // LOWER(token) = ?
-        else
+        if (closed.Kept is { } kept && kept != Aside.Empty)
         {
-            closed.Note(closed.Last ?? Array.Empty<string>());
-            Top.Last = closed.Before.Count > MostNames ? new[] { Unknown } : closed.Before.ToArray();
+            closed.Take(kept);
+            closed.Gives = false;
+            EndOfExpression();
         }
-        if (!closed.Query) Top.Waiting.AddRange(closed.Waiting);
+        _open.RemoveAt(_open.Count - 1);
+        foreach (string name in closed.Given.Keys) Add(Top.Names, name, closed.Number); // LOWER(token) = ?
+        Top.Fresh = false;
     }
 
     private void EndOfExpression()
     {
-        Top.Column = Top.Last = null;
-        Top.Waiting = new();
-        Top.Between = false;
+        var top = Top;
+        if (top.Gives) foreach (string name in top.Names.Keys) Add(top.Given, name, 0);
+        if (top.Places.Count > 0 || top.At >= 0)
+        {
+            var names = top.Names;
+            // A value of a query that is one of the tables of another: where that puts it isn't followed. MERGE's USING calls its
+            // values what the table does
+            bool table = top.Source is not null && top.Query, value = table && (top.List is not null || top.Gives);
+            if (value && (top.Source != "USING" || names.Count == 0 && top.List is null)) names = Before(Unknown, names);
+            if (top.List is not null) names = Before(top.List.Column(top.Item), names);
+            var e = new Expression(names, table && !value ? -1 : top.In, top.Given.Count == 0 && top.Is != "CASE" ? 0 : top.Number, !value);
+            if (top.At >= 0) _expressions[top.At] = e;
+            else
+            {
+                string key = new StringBuilder().Append(e.In).Append(' ').Append(e.Bracket).Append(' ').Append(e.SeesAll).Append('\0').AppendJoin('\0', names.Keys).ToString();
+                if (!_alike.TryGetValue(key, out top.At))
+                {
+                    _alike[key] = top.At = _expressions.Count;
+                    _expressions.Add(e);
+                }
+            }
+            foreach (int place in top.Places) _places[place] = top.At;
+        }
+        top.Put();
+        top.Between = top.Fresh = false;
     }
 
-    private void CloseTo(int depth) => _open.RemoveRange(depth, _open.Count - depth);
+    private static OrderedDictionary<string, int> Before(string first, OrderedDictionary<string, int> names)
+    {
+        var all = new OrderedDictionary<string, int> { [first] = 0 };
+        foreach (var (name, from) in names) all.TryAdd(name, from);
+        return all;
+    }
 
-    private void OpenRow(List<string?> columns) => _open.Add(new("(", Column(columns, 0)) { Row = columns });
+    private List<List<string>> Result()
+    {
+        var around = new List<OrderedDictionary<string, int>>();
+        var columns = new List<List<string>>();
+        var alike = new Dictionary<(int, int, bool), OrderedDictionary<string, int>>();
+        foreach (var e in _expressions)
+        {
+            var outside = new OrderedDictionary<string, int>();
+            if (e!.In >= 0) // (what a bracket is in has a lower number, so it is known by now)
+            {
+                var outer = _expressions[e.In]!.Names;
+                var key = (e.In, outer.Values.Contains(e.Bracket) ? e.Bracket : 0, e.SeesAll);
+                if (!alike.TryGetValue(key, out outside)) alike[key] = outside = Around(around[e.In], outer, key.Item2, e.SeesAll);
+            }
+            around.Add(outside);
+            columns.Add(outside.Keys.Concat(e.Names.Keys).Select(Told).Distinct(StringComparer.Ordinal).ToList());
+        }
+        return _places.Select(place => columns[place]).ToList();
+    }
+
+    /// <summary>The columns that an expression has from those around it: without what they have from its own bracket. In
+    /// (a = ? OR token = ?) the first value isn't the token.</summary>
+    private static OrderedDictionary<string, int> Around(OrderedDictionary<string, int> around, OrderedDictionary<string, int> names, int bracket, bool all)
+    {
+        var found = new OrderedDictionary<string, int>(around);
+        foreach (var (name, from) in names) if ((bracket == 0 || from != bracket) && (all || from != 0)) Add(found, name, 0);
+        return found;
+    }
+
+    /// <summary>A column's name, also of one that came after the rows.</summary>
+    private string Told(string name)
+    {
+        if (name.Length == 0 || name[0] != '\0') return name;
+        int space = name.IndexOf(' ');
+        return _later[int.Parse(name[1..space])].GetValueOrDefault(int.Parse(name[(space + 1)..]), Unknown);
+    }
 
     /// <summary>INSERT [OR ...|IGNORE] INTO table [AS alias] [(columns)], then VALUES (...), (...), or SELECT ..., or SET column = ...</summary>
     private int Insert(int at)
     {
         int i = at + 1;
-        var columns = new List<string?>();
-        if (At(i) == "(")
-        {
-            // Either MERGE's INSERT (columns) VALUES (...), or the function INSERT(...) or REPLACE(...)
-            i = Names(i, columns);
-            return At(i) == "VALUES" ? Rows(i + 1, columns, null) : at;
-        }
-        while (BeforeTable.Contains(At(i))) i++;
-        for (i++; At(i) == ".";) i += 2; // schema.table
-        if (At(i) == "AS") i += 2;
-        if (At(i) == "(" && At(i + 1) is not ("SELECT" or "WITH")) i = Names(i, columns);
-        EndOfExpression();
+        Dictionary<int, string>? columns;
+        // Either MERGE's INSERT (columns) VALUES (...), or the function INSERT(...) or REPLACE(...)
+        if (Is(i, "(")) return Names(ref i, out columns) && Is(i, "VALUES") ? Rows(i + 1, new(columns)) : at;
+        while (i < _tokens.Count && _tokens[i].Kind == Kind.Word && BeforeTable.Contains(_tokens[i].Text)) i++;
+        for (i++; Is(i, "."); i += 2) { } // schema.table
+        if (Is(i, "AS")) i += 2;
+        var into = Names(ref i, out columns) ? new Row(columns) : Row.Unknown;
+        var top = Top;
+        top.Query = true;
+        (top.Source, top.In) = (null, -1); // (WITH x AS (INSERT ...): the values are stored, whatever x is used for)
         // What may come first: OUTPUT (SQL Server), OVERRIDING ... VALUE (PostgreSQL)
-        while (i < _tokens.Count && !Starts.Contains(At(i)) && At(i + 1) != "(") i++;
-        if (At(i) is "VALUES" or "VALUE") return Rows(i + 1, columns, null); // (MySQL has both)
-        _into = columns;
-        _intoDepth = _open.Count + (At(i) == "(" ? 1 : 0);
+        while (i < _tokens.Count && !Is(i, "VALUES") && !Is(i + 1, "(") && !Is(i, "SELECT") && !Is(i, "SET") && !Is(i, "WITH") && !Is(i, "(")) i++;
+        if (Is(i, "VALUES") || Is(i, "VALUE")) return Rows(i + 1, into); // (MySQL has both)
+        Clause("");
+        top.Fresh = true;
+        top.Into = into;
         return i - 1;
     }
 
-    /// <summary>The values of INSERT INTO table (columns) SELECT ..., ...</summary>
-    private int Selected(int i)
+    /// <summary>Rows of values from token <paramref name="i"/> on. Returns the last token.</summary>
+    private int Rows(int i, Row columns)
     {
-        int depth = _open.Count;
-        OpenRow(_into!);
-        for (i++; i < _tokens.Count && !TooDeep; i++)
-        {
-            if (_open.Count == depth + 1 && AfterSelected.Contains(At(i))) break;
-            i = Next(i);
-        }
-        if (TooDeep) return i;
-        CloseTo(depth);
-        EndOfExpression();
-        return i - 1;
-    }
-
-    /// <summary>
-    /// Rows of values from token <paramref name="i"/> on. Returns the last token; <paramref name="items"/> gets which value of its row
-    /// each placeholder is in.
-    /// </summary>
-    private int Rows(int i, List<string?> columns, List<(int Placeholder, int Item)>? items)
-    {
+        Clause("VALUES");
         int depth = _open.Count;
         while (true)
         {
-            if (At(i) == "ROW") i++;
-            if (At(i) != "(") return i - 1;
-            OpenRow(columns);
-            for (i++; i < _tokens.Count && !TooDeep && !(At(i) == ")" && _open.Count == depth + 1); i++)
-            {
-                int before = _found.Count;
-                i = Next(i);
-                for (; items is not null && before < _found.Count; before++) items.Add((before, _open[depth].Item));
-            }
-            if (TooDeep) return i;
-            CloseTo(depth);
-            EndOfExpression();
-            if (At(i + 1) != ",") return i;
+            if (Is(i, "ROW")) i++;
+            if (!Is(i, "(")) return i - 1;
+            Push("VALUES", columns);
+            for (i++; i < _tokens.Count && !(Is(i, ")") && _open.Count == depth + 1); i++) i = Next(i);
+            Pop();
+            if (!Is(i + 1, ",")) return i;
             i += 2;
         }
     }
@@ -361,31 +492,32 @@ internal sealed class SqlPlaceholders
     /// <summary>VALUES that aren't an INSERT's: (VALUES (?, ?)) AS source (id, token), and MySQL's VALUES(column).</summary>
     private int Values(int i)
     {
-        if (At(i + 3) == ")" && _tokens[i + 2].Kind != Kind.Placeholder) return i;
-        var items = new List<(int Placeholder, int Item)>();
-        int end = Rows(i + 1, new(), items), at = end + 1;
-        if (TooDeep || At(at) != ")") return end;
-        at += At(at + 1) == "AS" ? 3 : 2;
-        if (At(at) != "(") return end;
-        var columns = new List<string?>();
-        Names(at, columns);
-        foreach (var (placeholder, item) in items)
-        {
-            _found[placeholder].Remove(Unknown);
-            _found[placeholder].AddRange(Column(columns, item));
-        }
-        return end;
+        if (Is(i + 3, ")") && _tokens[i + 2].Kind != Kind.Placeholder) return i;
+        if (Top.Into is { } into) return Rows(i + 1, into);
+        int number = _later.Count;
+        _later.Add(new());
+        int end = Rows(i + 1, new(_later[number], number)), at = end + 1;
+        if (!Is(at, ")")) return end;
+        at += Is(at + 1, "AS") ? 3 : 2;
+        if (!Names(ref at, out var names)) return end;
+        _later[number] = names;
+        Pop();
+        return at - 1;
     }
 
-    /// <summary>Adds the names in the bracket at token <paramref name="i"/>, null for one it can't read, and returns what comes after it.</summary>
-    private int Names(int i, List<string?> names)
+    /// <summary>The names in the bracket at token <paramref name="i"/>, which moves behind it; false when there is no list of names.</summary>
+    private bool Names(ref int i, out Dictionary<int, string> names)
     {
-        names.Add(null);
-        for (i++; i < _tokens.Count && At(i) != ")"; i++)
+        names = new();
+        if (!Is(i, "(")) return false;
+        int at = i + 1;
+        for (int item = 0; at < _tokens.Count && !Is(at, ")"); at++)
         {
-            if (At(i) == ",") names.Add(null);
-            else if (_tokens[i].Kind is Kind.Word or Kind.Quoted) names[^1] = _tokens[i].Text;
+            if (_tokens[at].Kind is Kind.Word or Kind.Quoted && names.TryAdd(item, _tokens[at].Text)) continue;
+            if (!Is(at, ",")) return false;
+            item++;
         }
-        return i + 1;
+        i = at + 1;
+        return true;
     }
 }

@@ -280,7 +280,8 @@ public sealed class LynStudio
             ["endpointsCount"] = _project.Endpoints.Count,
             ["serverFunctionsCount"] = Functions().Count,
             ["dbConnected"] = tables is not null,
-            ["dbDriver"] = tables is null ? null : Driver(LynDb.Connection().Dialect),
+            // Also of one that is down: what is wrong with it is said where its tables are
+            ["dbDriver"] = Driver(LynDb.Registered().FirstOrDefault(c => c.Name == Default).Dialect),
             ["tablesCount"] = tables?.Count ?? 0,
             ["recentRequests"] = entries.Count,
             ["recentErrors"] = entries.Count(e => (int)e["status"]! >= 500 || e["error"] is not null),

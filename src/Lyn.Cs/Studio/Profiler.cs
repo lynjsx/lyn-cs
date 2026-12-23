@@ -113,7 +113,7 @@ public sealed class Profiler
             ["totalSqlMs"] = Round(ran.Sum(q => q.DurationMs)),
             ["queries"] = ran.Take(MaxQueries).Select(q => new Dictionary<string, object?>
             {
-                ["connection"] = q.Connection, ["sql"] = Mask.Secrets(Forget(q.Sql, secrets)), ["bindings"] = Bindings(q, secrets), ["rows"] = q.Rows,
+                ["connection"] = q.Connection, ["sql"] = Statement(q.Sql, secrets), ["bindings"] = Bindings(q, secrets), ["rows"] = q.Rows,
                 ["durationMs"] = Round(q.DurationMs), ["time"] = q.Time
             }).ToList(),
             ["error"] = d.Error is null ? null : Mask.Message(Forget(d.Error, secrets))
@@ -123,6 +123,15 @@ public sealed class Profiler
             _entries.AddFirst(e);
             while (_entries.Count > MaxEntries) _entries.RemoveLast();
         }
+    }
+
+    private const int MaxSql = 100_000;
+
+    /// <summary>A long statement is kept in part, and says so; a secret in it is taken out before that.</summary>
+    private static string Statement(string sql, HashSet<string> secrets)
+    {
+        string whole = Mask.Secrets(Forget(sql, secrets)), kept = Mask.Cut(whole, MaxSql);
+        return kept == whole ? whole : kept + " (cut at 100,000 characters)";
     }
 
     /// <summary>The recorded requests, newest first.</summary>

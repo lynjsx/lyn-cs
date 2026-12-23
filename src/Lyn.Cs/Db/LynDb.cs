@@ -85,7 +85,7 @@ public static partial class LynDb
             if (Connections.TryGetValue(name, out c)) return c;
             if (Factories.TryGetValue(name, out var f))
             {
-                c = f();
+                c = f() ?? throw new InvalidOperationException($"The LynDb connection '{name}' wasn't opened: its factory returned null");
                 if (ReferenceEquals(Factories.GetValueOrDefault(name), f)) Connections[name] = c; // (registered anew meanwhile)
                 return c;
             }

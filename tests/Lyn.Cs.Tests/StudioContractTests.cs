@@ -163,6 +163,7 @@ public static class StudioContractTests
             Test("profiler: every kind of request, without its secrets", ProfilerEntries);
             Test("components: catalog, add, CRUD pages that work, export and install", Components);
             Test("online components: list, preview, install at the commit that was looked at", OnlineComponents);
+            Test("live events, schedules, sent mail and connections", Activity);
             Test("every answer the contract describes was compared", () =>
                 Same(Array.Empty<string>(), ContractShapes.Actions.Except(ContractShapes.Compared)
                     .Where(a => a != "schema" && !a.StartsWith("rbac", StringComparison.Ordinal) && !NotHere.Contains(a)), "not compared"));
@@ -193,6 +194,23 @@ public static class StudioContractTests
             AssertEqual("404 {\"error\":\"Unknown studio endpoint\"}", r.Status + " " + r.Body());
         });
     }
+
+    /// <summary>Their shapes with something in them; StudioActivityTests and StudioConnectionsTests have the cases.</summary>
+    private static void Activity() => InApp(Shop("{\"database\":\"app.sqlite\"}"), app =>
+    {
+        Lyn.Studio.Activity.KeepIn(app.Config.CacheDir); // (as the dev server does)
+        Get(app, "mail");
+        app.Project.LiveHub.Allow("orders");
+        Same(Map(("ok", true), ("registered", true)), Post(app, "live/send", ("channel", "orders"), ("payload", "{\"id\":7}")), "sent");
+        AssertEqual(1, Items(Get(app, "live"), "events").Count);
+        Lyn.Schedule.LynSchedule.Hourly("tidy", 5, () => { });
+        AssertEqual("ran", Post(app, "schedules/run", ("id", "0:tidy"))["status"]);
+        AssertEqual("ran", Value(Get(app, "schedules"), "tasks", 0, "lastRun", "status"));
+        Lyn.Mail.LynMail.Send("ann@example.com", "Hello", "<p>Hi</p>");
+        AssertEqual("<p>Hi</p>", Get(app, "mail/message?id=" + Value(Get(app, "mail"), "messages", 0, "id"))["html"]);
+        Post(app, "mail/clear");
+        AssertEqual("default", Get(app, "db/connections")["default"]);
+    });
 
     private static void OnePass()
     {

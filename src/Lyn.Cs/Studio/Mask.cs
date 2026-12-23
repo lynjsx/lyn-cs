@@ -23,8 +23,12 @@ internal static class Mask
     private static readonly Regex Password = new("""\b(password|passwd|pwd)(\s*=\s*)(?>"[^"]*"?|'[^']*'?|[^\s;,&)]+)""",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
 
-    /// <summary>Whether a setting of this name holds a secret. (The shell's PWD, OLDPWD and SSH_AUTH_SOCK are paths.)</summary>
-    public static bool IsSecretName(string name) => name is not ("PWD" or "OLDPWD" or "SSH_AUTH_SOCK") && SecretName.IsMatch(name);
+    /// <summary>Whether a setting of this name holds a secret.</summary>
+    public static bool IsSecretName(string name) => SecretName.IsMatch(name);
+
+    /// <summary>Whether a setting is a path of the shell's, or a folder: the app's own is in the message of each error in its files.</summary>
+    private static bool IsPath(string name, string value) =>
+        name is "PWD" or "OLDPWD" or "SSH_AUTH_SOCK" || Path.IsPathFullyQualified(value) && Directory.Exists(value);
 
     /// <summary>An error's message for a developer, without its secrets, at most 1,000 characters; its type when it has none.</summary>
     public static string Message(Exception e) => Message(Said(e));
@@ -58,7 +62,7 @@ internal static class Mask
     }
 
     private static List<string> ReadSecretValues() =>
-        LynEnv.FromFiles().Where(s => s.Value.Length >= 4 && IsSecretName(s.Key)) // (a shorter one is in every text)
+        LynEnv.FromFiles().Where(s => s.Value.Length >= 4 && IsSecretName(s.Key) && !IsPath(s.Key, s.Value)) // (a shorter one is in every text)
             .SelectMany(s => new[] { s.Value, Uri.EscapeDataString(s.Value), System.Net.WebUtility.UrlEncode(s.Value) })
             .Distinct(StringComparer.Ordinal).OrderByDescending(v => v.Length).ToList();
 
@@ -81,14 +85,21 @@ internal static class Mask
         if (at < 1) return word;
         int scheme = word.IndexOf("://", 0, at, StringComparison.Ordinal);
         if (scheme >= 0) return word[..(scheme + 3)] + Text + word[at..];
-        // Without a scheme too, app:secret@localhost: from the first colon with something behind it. The one after a name in
-        // JSON isn't it: {"id":7,"to":"ann@x.example"}
+        // Without a scheme too, app:secret@localhost: from the first colon with something behind it. One after a closing quote
+        // isn't it, as in {"id":7,"to":"ann@x.example"}
         for (int colon = word.IndexOf(':'); colon >= 0 && colon < at - 1; colon = word.IndexOf(':', colon + 1))
         {
-            if (colon > 0 && word[colon - 1] == '"') continue;
+            if (QuoteEnds(word.AsSpan(Math.Max(0, colon - 8), Math.Min(8, colon)))) continue;
             return word[..(colon == 0 ? 0 : word.LastIndexOfAny(BeforeAUser, colon - 1) + 1)] + Text + word[at..];
         }
         return word;
+    }
+
+    /// <summary>Whether a text ends with a quote that closes: one at the start, or after a sign (<c>dsn=':secret@host'</c>), opens.</summary>
+    private static bool QuoteEnds(ReadOnlySpan<char> text)
+    {
+        var name = text.TrimEnd("\"'\\"); // (also \", in JSON that is a text of other JSON)
+        return text.Length > 0 && text[^1] is '"' or '\'' && name.Length > 0 && !"(<[{=,;:`".Contains(name[^1]);
     }
 
     private static readonly char[] BeforeAUser = "\"'`(<[{=,;".ToCharArray();
