@@ -25,26 +25,30 @@ namespace Lyn.Cs.Tests;
 /// </summary>
 public static class StudioContractTests
 {
-    /// <summary>The files every port serves, as lyn-php has them (branch shared-ui, 68d1559).</summary>
+    /// <summary>The files every port serves, as lyn-php has them (branch studio-pages).</summary>
     private static readonly (string File, string Sha256)[] Shared =
     {
-        ("studio.html", "04cc6107cf1c3238d978b1d9bfcdb471a52253e23639d1922503d72c4b33a1e2"),
-        ("studio-graph.js", "69291bbca5b3c031b65b1c10d7aaad0e07db6b8586d3515fb286b7e72dd87d3c"),
-        ("admin.html", "9db13d259400e20d6bf354fabc84efa76c0f2383d833af903db3b1ad12124925"),
-        ("admin-login.html", "6bf88d207a20a44813e0b7640e2326c5bbe7a8d5819b4a17a820387a6501e530"),
-        ("admin-forbidden.html", "c0b658c5f8856905640bf945a088e5dd4a6d3075995d7f436e794ab0940e8bcc")
+        ("studio.html", "1af507295f019ce5d2013dccbcea52c4df0565350ab44c1b7bfd67b395355c7c"),
+        ("studio-graph.js", "7fa92d536a4584e9d39c6a51505d993c2cf44e47338fc7f1133c532c4e035125"),
+        ("admin.html", "f9b534977f4673dbffa9e72bfd425f4fba7b3fb0e84acf7d586c30bf368269ec"),
+        ("admin-login.html", "5220f7b6c6574481085bf999c6433bf12d7172de22af5c00d9eecd8f4c4ddc14"),
+        ("admin-forbidden.html", "0bed1b8ecdfe8ff33415ce8d042afc007ca486075eadeed1a5bd02b8ab32e16a")
     };
 
     private static readonly string[] Reads =
     {
-        "overview", "routes", "graph", "services", "middlewares", "impersonation", "db/tables", "migrations", "queue", "cache", "profiler", "ui/catalog", "diagnostics", "live"
+        "overview", "routes", "graph", "services", "middlewares", "impersonation", "db/connections", "db/tables", "migrations", "queue", "schedules", "cache", "profiler", "ui/catalog",
+        "diagnostics"
     };
-    private static readonly string[] StudioCalls = { "ui/remote", "ui/remote/preview" };
+    private static readonly string[] StudioCalls = { "ui/remote", "ui/remote/preview", "live", "mail", "mail/message" };
     private static readonly string[] Mutations =
     {
         "impersonation/start", "impersonation/stop", "env/reveal", "db/query", "migrations/run", "migrations/rollback", "queue/work", "queue/retry", "queue/forget",
-        "cache/forget", "cache/flush", "profiler/clear", "ui/remote/install", "ui/add", "ui/crud", "ui/export", "ui/install", "live/notify"
+        "cache/forget", "cache/flush", "profiler/clear", "ui/remote/install", "ui/add", "ui/crud", "ui/export", "ui/install", "live/send", "schedules/run", "mail/clear"
     };
+
+    /// <summary>What Lyn C# has nothing for: no durable workflows, no traces.</summary>
+    internal static readonly string[] NotHere = { "workflows", "workflows/run", "traces", "traces/trace", "traces/clear" };
 
     private const string LynJsonFile = """{"name":"Shop","navigation":"mpa"}""";
     private const string Secret = "0123456789abcdef0123456789abcdef";
@@ -160,7 +164,8 @@ public static class StudioContractTests
             Test("components: catalog, add, CRUD pages that work, export and install", Components);
             Test("online components: list, preview, install at the commit that was looked at", OnlineComponents);
             Test("every answer the contract describes was compared", () =>
-                Same(Array.Empty<string>(), ContractShapes.Actions.Except(ContractShapes.Compared).Where(a => a != "schema" && !a.StartsWith("rbac", StringComparison.Ordinal)), "not compared"));
+                Same(Array.Empty<string>(), ContractShapes.Actions.Except(ContractShapes.Compared)
+                    .Where(a => a != "schema" && !a.StartsWith("rbac", StringComparison.Ordinal) && !NotHere.Contains(a)), "not compared"));
         });
     }
 
@@ -203,7 +208,7 @@ public static class StudioContractTests
 
     private static void Guards() => InApp(Shop(), app =>
     {
-        foreach (string a in Reads.Concat(StudioCalls).Concat(Mutations).Append("ui/remote/demo").Append("db/rows").Append("nothing").Append(""))
+        foreach (string a in Reads.Concat(StudioCalls).Concat(Mutations).Append("ui/remote/demo").Append("db/rows").Concat(NotHere).Append("nothing").Append(""))
         {
             string m = Mutations.Contains(a) ? "POST" : "GET";
             int Status(string ip, params string[] more) => Ask(app, m, a, With(FromStudio, more), ip).Status;
@@ -323,9 +328,12 @@ public static class StudioContractTests
         Same(Map(("name", "Lyn C#"), ("id", "lyn-cs"), ("lang", "csharp"), ("version", LynConfig.Version), ("fileExt", ".lyncs"), ("runtime", ".NET"), ("componentsRepo", "lynjsx/cs-components")),
             Pick(f, "name", "id", "lang", "version", "fileExt", "runtime", "componentsRepo"), "framework");
         AssertTrue(Items(f, "keywords").All(k => System.Text.RegularExpressions.Regex.IsMatch((string)k!, @"\A[A-Za-z_][A-Za-z0-9_]*\z")), "keywords are words");
-        AssertEqual(24, Items(o, "features").Distinct().Count(), "every Studio feature");
+        AssertEqual(29, Items(o, "features").Distinct().Count(), "every Studio feature that Lyn C# has");
+        foreach (string none in new[] { "activity.workflows", "activity.traces" }) AssertFalse(Items(o, "features").Contains(none), none + " isn't one");
+        foreach (string a in NotHere)
+            AssertEqual("404 {\"error\":\"Unknown studio endpoint\"}", Ask(app, a == "traces/clear" ? "POST" : "GET", a, FromStudio) is var gone ? gone.Status + " " + gone.Body() : "", a);
         Keys("text", o["text"], "envEmpty", "cacheEmpty", "servicesEmpty", "rpcPlaceholder", "middlewareEmpty", "accountsEmpty", "dbNotConnected", "queueEmpty", "queueProgressEmpty",
-            "crudAuthLabel", "bundlePlaceholder");
+            "liveEmpty", "liveEventsEmpty", "schedulesEmpty", "schedulesNote", "mailEmpty", "crudAuthLabel", "bundlePlaceholder");
 
         AssertEqual("eu", Post(app, "env/reveal", ("key", "REGION"))["value"]);
         AssertEqual(Secret, Post(app, "env/reveal", ("key", "APP_KEY"))["value"]);
@@ -358,9 +366,6 @@ public static class StudioContractTests
         Same(Map(("replicas", 2), ("retries", 1), ("signed", true), ("prefixes", List("billing"))), Pick(By(services, "services", "name", "billing"), "replicas", "retries", "signed", "prefixes"), "billing");
         AssertFalse(Canonical(services).Contains("s3cret") || Canonical(services).Contains("user:pw"), "never its secret or a password in its URL");
         Get(app, "graph");
-        Post(app, "live/notify", ("channel", "news"), ("payload", Map(("a", 1))));
-        AssertContains(Canonical(Get(app, "live")), "\"news\"", "the live channels, which the page doesn't show");
-        Refused(400, app, "live/notify");
     });
 
     private static void Broken()
@@ -368,11 +373,17 @@ public static class StudioContractTests
         string dir = Shop();
         InApp(dir, app =>
         {
-            Same(Map(("files", 5), ("problems", List())), Get(app, "diagnostics"), "no problems");
+            var none = Get(app, "diagnostics");
+            Same(Map(("files", 5), ("problems", List())), Pick(none, "files", "problems"), "no problems");
+            Same(List("ui/api/notes.lyncs", "ui/pages/account.lyncs", "ui/pages/index.lyncs", "ui/pages/layout.lyncs", "ui/pages/me.lyncs"), Items(none, "checked").Select(c => At(c)["file"]).ToList(), "each file, by name");
+            AssertTrue(Items(none, "checked").All(c => At(c)["errors"] is 0 && At(c)["warnings"] is 0), "without a mistake");
             Write(dir, "ui/pages/me.lyncs", "public LynNode Me() {\n  return (<p>{unknownName}</p>);\n}");
             AssertEqual(200, Ask(app, "GET", "", Local).Status, "the page opens");
             Same(3, Get(app, "overview")["pagesCount"], "the overview describes the last good build");
-            var problems = Items(Get(app, "diagnostics"), "problems");
+            var broken = Get(app, "diagnostics");
+            var problems = Items(broken, "problems");
+            Same(Map(("file", "ui/pages/me.lyncs"), ("errors", 1), ("warnings", 0)), Items(broken, "checked")[0], "the file with the mistake comes first");
+            AssertEqual(5, Items(broken, "checked").Count, "and the others are there");
             AssertEqual(1, problems.Count, "one problem: " + Canonical(problems));
             Same(Map(("file", "ui/pages/me.lyncs"), ("line", 2)), Pick(At(problems[0]), "file", "line"), "where it is");
             var routes = Ask(app, "GET", "routes", FromStudio);
@@ -565,8 +576,8 @@ public static class StudioContractTests
         AssertEqual("System.InvalidOperationException", failed["exception_class"]);
         AssertFalse(Canonical(q).Contains("hunter2-password"), "nor in a failed one's");
         object id = failed["id"]!;
-        foreach (object? none in new object?[] { null, "", 0, "0" }) foreach (string a in new[] { "queue/retry", "queue/forget" }) Refused(400, app, a, ("id", none));
-        foreach (object none in new object[] { 12345, "nope", "../x", "\0" }) foreach (string a in new[] { "queue/retry", "queue/forget" }) Refused(404, app, a, ("id", none));
+        foreach (object? none in new object?[] { null, "" }) foreach (string a in new[] { "queue/retry", "queue/forget" }) Refused(400, app, a, ("id", none));
+        foreach (object none in new object[] { 0, "0", 12345, "nope", "../x", "\0" }) foreach (string a in new[] { "queue/retry", "queue/forget" }) Refused(404, app, a, ("id", none));
         foreach (string a in new[] { "queue/retry", "queue/forget" }) Refused(422, app, a, ("all", "yes"));
         Refused(422, app, "queue/work", ("maxJobs", "many"));
         Same(Map(("retried", 1)), Pick(Post(app, "queue/retry", ("id", id)), "retried"), "sent back exactly as it came");

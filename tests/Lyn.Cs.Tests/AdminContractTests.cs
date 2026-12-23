@@ -354,8 +354,10 @@ public static class AdminContractTests
         using Lyn.Db;
         using Lyn.Env;
         using Lyn.Http;
+        using Lyn.Mail;
         using Lyn.Queue;
         using Lyn.Runtime;
+        using Lyn.Schedule;
         using Lyn.Service;
 
         """ + $"public static class {name}\n{{\n" + string.Concat(bodies.Select((b, i) => $"    public static void S{i}(LynApp app)\n    {{\n{b}\n    }}\n")) + "}\n";
@@ -429,11 +431,11 @@ public static class AdminContractTests
         // Every <code>Class.Method(...)</code> of the texts, with what they leave to the reader
         var calls = new List<string>();
         foreach (string text in studio.Values.Concat(admin.Values).OfType<string>())
-            foreach (Match m in Regex.Matches(text, @"<code>((?:Lyn[A-Za-z]+|job|dispatch)[.(].*?\))</code>"))
+            foreach (Match m in Regex.Matches(text, @"<code>((?:Lyn[A-Za-z]+|LiveHub|job|dispatch)[.(].*?\))</code>"))
                 calls.Add("static void C" + calls.Count + "(string secret, LynQueue.JobContext job, int percent, string message, Dictionary<string, object?> payload) { "
-                    + WebUtility.HtmlDecode(m.Groups[1].Value).Replace("() => ...", "() => null!").Replace("LynDb.Connect(...)", "LynDb.Connect(\"x\")").Replace("dispatch(\"job_name\", dict(...))", "LynQueue.Dispatch(\"job_name\", payload)")
+                    + WebUtility.HtmlDecode(m.Groups[1].Value).Replace("() => ...", m.Groups[1].Value.StartsWith("LynSchedule.", StringComparison.Ordinal) ? "() => { }" : "() => null!").Replace("LynDb.Connect(...)", "LynDb.Connect(\"x\")").Replace("dispatch(\"job_name\", dict(...))", "LynQueue.Dispatch(\"job_name\", payload)")
                         .Replace("new NpgsqlConnection(\"...\")", "(System.Data.Common.DbConnection)null!") + "; }");
-        AssertTrue(calls.Count >= 6, "calls found in the texts: " + string.Join('\n', calls));
+        AssertTrue(calls.Count >= 10, "calls found in the texts: " + string.Join('\n', calls));
         var app_ = new List<string>();
         string attributes = "";
         foreach (var b in PortInfo.BuiltinMiddlewares())

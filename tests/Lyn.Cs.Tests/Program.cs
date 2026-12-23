@@ -29,6 +29,7 @@ foreach (var (name, run) in new (string, Action)[]
     ("EdgeCaseTests", EdgeCaseTests.Run),
     ("StudioContractTests", StudioContractTests.Run),
     ("AdminContractTests", AdminContractTests.Run),
+    ("SharedPagesTests", SharedPagesTests.Run),
     ("LspHostCheckTests", LspHostCheckTests.Run),
     ("LspHostCheckEdgeTests", LspHostCheckEdgeTests.Run),
 })

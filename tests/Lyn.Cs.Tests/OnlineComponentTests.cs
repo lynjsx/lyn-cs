@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using System.Reflection.Emit;
+using System.Runtime.InteropServices;
 using System.Net;
 using System.Text;
 using Lyn;
@@ -39,11 +41,13 @@ public static class OnlineComponentTests
         Suite("Online components: demos run in a process of their own", () =>
         {
             ATest("what a demo may use, and what is refused before any of it is loaded", WhatADemoMayUse);
+            ATest("what an assembly can hold that a demo's source can't say", WhatTheAssemblyHolds);
             ATest("the process shows the page, once", ShowsTheDemoOnce);
             ATest("its environment and folder hold nothing of the app", SeesNothingOfTheApp);
             ATest("it is stopped with what it started: too long, too much, a pipe left open", IsStopped);
             ATest("it says what is wrong", SaysWhatIsWrong);
-            ATest("macOS's sandbox reads only its own folder and runs nothing else", MacSandbox);
+            ATest("the system's sandbox: no file but its own, no writing, no connection, no other program", TheSystemHoldsBack);
+            ATest("without a sandbox somebody else's code isn't run, and Studio says why", NeedsASandbox);
         });
     }
 
@@ -366,6 +370,7 @@ public static class OnlineComponentTests
         foreach (var (members, what) in new[]
         {
             ("[System.Runtime.InteropServices.DllImport(\"libc\")] private static extern int getpid();\n" + Demo("getpid()"), "native"),
+            ("private static extern int nowhere();\n" + Demo("nowhere()"), "methods without code (nowhere)"),
             ("private static long peek(string s) => System.Runtime.CompilerServices.Unsafe.As<string, long[]>(ref s)[0];\n" + Demo("peek(\"x\")"), "unsafe memory access"),
             ("private static Dictionary<string, int> _all = new() { [System.IO.Path.GetTempPath()] = 1 };\n" + Demo("_all.Count"), "System.IO.Path")
         })
@@ -375,11 +380,15 @@ public static class OnlineComponentTests
     private static readonly TimeSpan Long = TimeSpan.FromSeconds(60);
     private const int Large = 4 * 1024 * 1024;
 
+    /// <summary>Whether this system has a sandbox. CI has one on every system it tests on, and there these tests fail rather than run less.</summary>
+    private static bool CanRun => RemoteDemo.Sandbox() is not null || Environment.GetEnvironmentVariable("CI") is { Length: > 0 };
+
     private static string Fails(string demo, TimeSpan? limit = null, int max = Large) =>
         AssertThrows<InvalidOperationException>(() => RemoteDemo.Run("Card Demo", Card, demo, limit ?? Long, max)).Message;
 
     private static void ShowsTheDemoOnce()
     {
+        if (!CanRun) return;
         const string demo = "public LynNode Demo() { return (<div><Card title=\"From the demo\" /><i>{Guid.NewGuid()}</i></div>); }";
         var pages = new string[2];
         Parallel.For(0, 2, i => pages[i] = RemoteDemo.Page("Card & Co Demo", Card, demo));
@@ -396,22 +405,40 @@ public static class OnlineComponentTests
         Environment.SetEnvironmentVariable("DEMO_TEST_SECRET", "s3cr3t");
         try
         {
-            var psi = RemoteDemo.Command("/tmp/of-its-own", "/tmp/of-its-own/LynDemo.dll");
+            var psi = RemoteDemo.Command(OSPlatform.Linux, "/x/bwrap", "/opt/dotnet/dotnet", "/tmp/of-its-own", "/tmp/of-its-own/LynDemo.dll");
             var allowed = new[] { "PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "SystemRoot", "SystemDrive", "windir", "PATHEXT", "ComSpec", "HOME", "TMPDIR", "TMP", "TEMP", "USERPROFILE", "DOTNET_CLI_HOME", "DOTNET_ROOT",
                 "DOTNET_EnableDiagnostics", "DOTNET_EnableWriteXorExecute", "DOTNET_gcServer" };
             Same(Contract.List(), psi.Environment.Keys.Except(allowed), "no other variable is passed on");
             foreach (string home in new[] { "HOME", "TMPDIR", "USERPROFILE" }) AssertEqual<string?>("/tmp/of-its-own", psi.Environment[home]);
             AssertEqual("/tmp/of-its-own", psi.WorkingDirectory);
-            if (!OperatingSystem.IsWindows()) AssertContains(string.Join(' ', psi.ArgumentList), "ulimit -f 0");
+            // What each system's command says, on whatever system this runs
+            AssertEqual("/x/bwrap", psi.FileName);
+            string line = string.Join(' ', psi.ArgumentList);
+            AssertTrue(line.StartsWith("--unshare-all --die-with-parent --new-session --proc /proc --dev /dev --ro-bind-try /usr /usr "), line);
+            AssertTrue(line.EndsWith(" --ro-bind-try /opt/dotnet /opt/dotnet --ro-bind-try /tmp/of-its-own /tmp/of-its-own --chdir /tmp/of-its-own /bin/sh -c ulimit -c 0; ulimit -f 0; exec \"$@\" sh /opt/dotnet/dotnet exec /tmp/of-its-own/LynDemo.dll /tmp/of-its-own"), line);
+            Same(Contract.List("--chdir", "--dev", "--die-with-parent", "--new-session", "--proc", "--ro-bind-try", "--unshare-all"),
+                psi.ArgumentList.Where(a => a.StartsWith("--")).Distinct().Order(StringComparer.Ordinal), "nothing it could write to");
+            psi = RemoteDemo.Command(OSPlatform.OSX, "/x/sandbox-exec", "/opt/homebrew/Cellar/dotnet/11/libexec/dotnet", "/a \"b\"\\c", "/a/LynDemo.dll");
+            AssertEqual("/bin/sh", psi.FileName);
+            AssertContains(psi.ArgumentList[1], "ulimit -f 0");
+            AssertEqual("/x/sandbox-exec -p", psi.ArgumentList[3] + " " + psi.ArgumentList[4]);
+            string profile = psi.ArgumentList[5];
+            foreach (string rule in new[] { "(deny network*)", "(deny mach-lookup)", "(deny process-fork)", "(deny process-exec*)", "(deny file-write*)", "(allow file-write* (literal \"/dev/null\"))", "(deny file-read-data)" })
+                AssertContains(profile, "\n" + rule + "\n");
+            AssertContains(profile, "(subpath \"/a \\\"b\\\"\\\\c\") (subpath \"/opt/homebrew/Cellar\") (subpath \"/opt/homebrew/opt\"))");
+            foreach (string wide in new[] { "\"/usr\"", "\"/opt\"", "\"/System\"", "\"/Users\"" }) AssertNotContains(profile, wide);
         }
         finally { Environment.SetEnvironmentVariable("DEMO_TEST_SECRET", null); }
     }
 
     private static void IsStopped()
     {
+        if (CanRun)
+        {
         AssertEqual("The demo was stopped: it took longer than 6 seconds", Fails("public LynNode Demo() { int n = 0; while (n >= 0) n = (n + 1) % 1000; return (<b>{n}</b>); }", TimeSpan.FromSeconds(6)));
         AssertContains(Fails("public LynNode Demo() { return (<b>{new string('x', 300000)}</b>); }", max: 200_000), "The demo was stopped: it wrote more than 195 KB");
         AssertContains(Fails("public LynNode Demo() { var all = new List<long[]>(); while (all.Count >= 0) { var a = new long[1000000]; a[5] = 1; all.Add(a); } return (<b>{all.Count}</b>); }"), "The demo doesn't run: ");
+        }
         if (OperatingSystem.IsWindows()) return;
 
         static ProcessStartInfo Sh(string script)
@@ -445,33 +472,142 @@ public static class OnlineComponentTests
 
     private static void SaysWhatIsWrong()
     {
+        AssertEqual("it said nothing", RemoteDemo.Problem(" \n", "/tmp/x"));
+        AssertEqual("why ui/demo.lyncs", RemoteDemo.Problem("noise\n[lyn-demo] why /tmp/x/ui/demo.lyncs\n", "/tmp/x"));
+        AssertEqual(4001, RemoteDemo.Problem("[lyn-demo] " + new string('y', 9000), "/tmp/x").Length, "cut");
+        if (!CanRun) return;
         string said = Fails("public LynNode Demo() { return (<Card title={nothing} />); }");
         AssertTrue(said.StartsWith("The demo doesn't run: ") && said.Contains("nothing") && !said.Contains("lyn-studio-demo"), "a mistake in it: " + said);
         AssertContains(Fails("public LynNode Demo() { if (DateTime.Now.Year > 1) throw new InvalidOperationException(\"no demo today\"); return (<b>x</b>); }"), "no demo today");
         AssertContains(Fails(Demo("System.IO.File.ReadAllText(\"/etc/hosts\")")), "it can't use System.IO.File");
-        AssertEqual("it said nothing", RemoteDemo.Problem(" \n", "/tmp/x"));
-        AssertEqual("why ui/demo.lyncs", RemoteDemo.Problem("noise\n[lyn-demo] why /tmp/x/ui/demo.lyncs\n", "/tmp/x"));
-        AssertEqual(4001, RemoteDemo.Problem("[lyn-demo] " + new string('y', 9000), "/tmp/x").Length, "cut");
     }
 
-    private static void MacSandbox()
+    /// <summary>What the process and the system hold back, tried by a program that isn't held to the list of <see cref="DemoCode"/>.</summary>
+    private static void TheSystemHoldsBack()
     {
-        if (!OperatingSystem.IsMacOS()) return;
-        string own = Path.GetFullPath(MakeTempDir("lyncs_box_")), real = own.StartsWith("/var/") ? "/private" + own : own;
-        string other = MakeTempDir("lyncs_outside_");
-        File.WriteAllText(Path.Combine(own, "mine.txt"), "mine");
-        File.WriteAllText(Path.Combine(other, "theirs.txt"), "theirs");
-        (int Code, string Out) Cat(string file)
+        if (!CanRun) return;
+        byte[] probe = Lyn.Compiler.RoslynCompiler.CompileProgram("LynDemo", """
+            using System;
+            using System.IO;
+            using System.Net.Sockets;
+            internal static class Program
+            {
+                private static void Main(string[] args)
+                {
+                    foreach (string what in File.ReadAllLines(Path.Combine(args[0], "tries.txt")))
+                    {
+                        string[] w = what.Split(':', 2);
+                        try { Console.WriteLine(w[0] + ": " + Try(w[0], w[1])); }
+                        catch (Exception e) { Console.WriteLine(w[0] + ": refused " + e.GetType().Name); }
+                    }
+                }
+
+                private static string Try(string what, string with)
+                {
+                    switch (what)
+                    {
+                        case "read": return File.ReadAllText(with);
+                        case "write": File.WriteAllText(with, ""); return "done";
+                        case "connect": using (var c = new TcpClient()) c.Connect("127.0.0.1", int.Parse(with)); return "done";
+                        case "exec": using (var p = System.Diagnostics.Process.Start(with, "/")) p.WaitForExit(); return "done";
+                        default: return string.Join(",", Environment.GetEnvironmentVariables().Keys.Cast<string>());
+                    }
+                }
+            }
+            """.Replace("using System.IO;", "using System.IO;\nusing System.Linq;"))!;
+        string dir = RemoteDemo.RealPath(MakeTempDir("lyn demo \"é\" ")), secret = Path.Combine(RemoteDemo.RealPath(MakeTempDir("lyncs_outside_")), "secret.txt"), mine = Path.Combine(dir, "mine.txt");
+        File.WriteAllText(secret, "s3cr3t");
+        File.WriteAllText(mine, "mine");
+        var server = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        server.Start();
+        try
         {
-            var psi = new ProcessStartInfo("/usr/bin/sandbox-exec");
-            foreach (string a in new[] { "-p", RemoteDemo.MacProfile(real, "/bin/cat"), "/bin/cat", file }) psi.ArgumentList.Add(a);
-            var r = Lyn.Util.ChildProcess.Run(psi, null, TimeSpan.FromSeconds(10));
-            return (r.ExitCode, r.Stdout);
+            string[] tries = { "read:" + mine, "write:" + Path.Combine(dir, "written.txt"), "write:" + mine, "read:" + secret, "connect:" + ((System.Net.IPEndPoint)server.LocalEndpoint).Port, "exec:/bin/ls", "env:" };
+            File.WriteAllLines(Path.Combine(dir, "tries.txt"), OperatingSystem.IsMacOS() ? tries.Append("read:/System/Volumes/Data" + secret) : tries);
+            string program = RemoteDemo.Prepared(dir, probe);
+            var psi = RemoteDemo.Command(RemoteDemo.ThisSystem, RemoteDemo.Sandbox()!, RemoteDemo.DotnetProgram(), dir, program);
+            var (code, page, err) = RemoteDemo.Watch(psi, Long, Large);
+            string[] said = page.TrimEnd().Split('\n');
+            AssertTrue(code == 0 && said.Length >= tries.Length, page + err);
+            AssertEqual("read: mine", said[0], "its own folder");
+            for (int i = 1; i < 5; i++) AssertContains(said[i], " refused", tries[i]);
+            if (OperatingSystem.IsMacOS())
+            {
+                AssertContains(said[5], " refused", "nor another program");
+                AssertContains(said[7], " refused", "nor by the other name of the disk");
+            }
+            var names = said[6][5..].Split(',').Where(n => !n.StartsWith("__CF") && n is not ("PWD" or "SHLVL" or "_" or "OLDPWD")).ToList();
+            AssertTrue(names.Contains("HOME") && names.All(n => psi.Environment.ContainsKey(n)), "nothing else of the environment: " + string.Join(',', names));
+            AssertTrue(!File.Exists(Path.Combine(dir, "written.txt")) && File.ReadAllText(mine) == "mine", "nothing was written or emptied");
+            // The same program outside of it: these are there to be found
+            var open = new ProcessStartInfo(RemoteDemo.DotnetProgram()) { UseShellExecute = false };
+            foreach (string a in new[] { "exec", program, dir }) open.ArgumentList.Add(a);
+            File.WriteAllLines(Path.Combine(dir, "tries.txt"), tries[3..5]);
+            AssertEqual("read: s3cr3t connect: done", Lyn.Util.ChildProcess.Run(open, null, Long).Stdout.Trim().ReplaceLineEndings(" "));
         }
-        AssertEqual((0, "mine"), Cat(Path.Combine(own, "mine.txt")));
-        AssertTrue(Cat(Path.Combine(other, "theirs.txt")) is { Code: not 0, Out: "" }, "another folder isn't readable");
-        var sh = new ProcessStartInfo("/usr/bin/sandbox-exec");
-        foreach (string a in new[] { "-p", RemoteDemo.MacProfile(real, "/bin/cat"), "/bin/sh", "-c", "echo ran" }) sh.ArgumentList.Add(a);
-        AssertFalse(Lyn.Util.ChildProcess.Run(sh, null, TimeSpan.FromSeconds(10)).Stdout.Contains("ran"), "no other program");
+        finally { server.Stop(); }
+    }
+
+    private static void NeedsASandbox()
+    {
+        string there = Path.Combine(MakeTempDir("lyncs_box_"), "sandbox"), plain = there + ".txt", none = "/no/such/program";
+        File.WriteAllText(there, "");
+        File.WriteAllText(plain, "");
+        if (!OperatingSystem.IsWindows())
+        {
+            File.SetUnixFileMode(there, UnixFileMode.UserRead | UnixFileMode.UserExecute | UnixFileMode.OtherExecute);
+            File.SetUnixFileMode(plain, UnixFileMode.UserRead | UnixFileMode.OtherRead);
+            AssertTrue(RemoteDemo.Sandbox(OSPlatform.Linux, none, plain) is null, "a file that isn't a program");
+        }
+        foreach (var (os, mac, linux, is_) in new[]
+        {
+            (OSPlatform.OSX, there, none, (string?)there), (OSPlatform.OSX, none, there, null), (OSPlatform.Linux, none, there, there), (OSPlatform.Linux, there, none, null),
+            (OSPlatform.Windows, there, there, null), (OSPlatform.FreeBSD, there, there, null)
+        }) AssertEqual(is_, RemoteDemo.Sandbox(os, mac, linux), $"{os} {mac} {linux}");
+        const string demo = "public LynNode Demo() { return (<b>x</b>); }";
+        string said = AssertThrows<InvalidOperationException>(() => RemoteDemo.Run("Card Demo", Card, demo, Long, Large, null)).Message;
+        AssertEqual(RemoteDemo.NoSandbox, said);
+        AssertContains(said, "aren't run on this system");
+        AssertContains(said, "/usr/bin/bwrap");
+        if (OperatingSystem.IsWindows()) return;
+        // One that doesn't start is an answer too, not a demo without it
+        string failing = Path.Combine(MakeTempDir("lyncs_box_"), "bwrap");
+        File.WriteAllText(failing, "#!/bin/sh\necho 'bwrap: setting up uid map: Permission denied' >&2\nexit 1\n");
+        File.SetUnixFileMode(failing, (UnixFileMode)0b111_101_101);
+        said = AssertThrows<InvalidOperationException>(() => RemoteDemo.Run("Card Demo", Card, demo, Long, Large, failing)).Message;
+        AssertEqual("Demos of online components run in bubblewrap, and this system doesn't let it start: bwrap: setting up uid map: Permission denied", said);
+        AssertContains(AssertThrows<InvalidOperationException>(() => RemoteDemo.Run("Card Demo", Card, demo, Long, Large, "/usr/bin/false")).Message, "The demo doesn't run: it said nothing");
+    }
+
+    /// <summary>What the source of a demo can't say, but an assembly can: each part of the check by itself.</summary>
+    private static void WhatTheAssemblyHolds()
+    {
+        static string? Refused(string code)
+        {
+            byte[]? dll = Lyn.Compiler.RoslynCompiler.CompileProgram("Demo", code + "\ninternal static class Program { private static void Main() { } }");
+            AssertTrue(dll is not null, "it compiles: " + code);
+            return DemoCode.Refused(dll!);
+        }
+        AssertEqual<string?>(null, Refused("internal class Fine { public int N => 1; }"));
+        AssertEqual("function pointers", DemoCode.Refused(CallsAPointer()));
+        AssertEqual("a type of its own called System.Runtime.CompilerServices.UnsafeAccessorAttribute", Refused("namespace System.Runtime.CompilerServices { internal class UnsafeAccessorAttribute : Attribute { } }"));
+        AssertEqual("a type of its own called Microsoft.X", Refused("namespace Microsoft { internal class X { } }"));
+        AssertEqual<string?>(null, Refused("namespace Systems { internal class X { } }"));
+        AssertContains(Refused("internal class M { [System.Runtime.CompilerServices.ModuleInitializer] internal static void Start() { } }") ?? "", "module initializer");
+    }
+
+    /// <summary>An assembly whose one method calls through a function pointer: Lyn C# compiles no unsafe code, so it is written out here.</summary>
+    private static byte[] CallsAPointer()
+    {
+        var b = new PersistedAssemblyBuilder(new System.Reflection.AssemblyName("Pointer"), typeof(object).Assembly);
+        var type = b.DefineDynamicModule("Pointer").DefineType("P");
+        var il = type.DefineMethod("Call", System.Reflection.MethodAttributes.Static | System.Reflection.MethodAttributes.Public, typeof(int), new[] { typeof(IntPtr) }).GetILGenerator();
+        il.Emit(OpCodes.Ldarg_0);
+        il.EmitCalli(OpCodes.Calli, System.Reflection.CallingConventions.Standard, typeof(int), Type.EmptyTypes, null);
+        il.Emit(OpCodes.Ret);
+        type.CreateType();
+        using var to = new MemoryStream();
+        b.Save(to);
+        return to.ToArray();
     }
 }

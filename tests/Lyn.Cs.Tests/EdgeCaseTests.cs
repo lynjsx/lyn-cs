@@ -134,7 +134,7 @@ public static class EdgeCaseTests
             ("INSERT INTO users VALUES (1, ?, ?)", "-,-"),
             ("UPDATE users SET password = ?, name = upper(?) WHERE id = ? AND token IN (?, ?) LIMIT ?", "password,name,id,token,token,-")
         })
-            AssertEqual(columns, string.Join(',', Profiler.PlaceholderColumns(sql).Select(c => c ?? "-")), sql);
+            AssertEqual(columns, string.Join(',', SqlPlaceholders.Columns(sql, columns.Count(c => c == ',') + 1).Select(c => c.Count == 0 || c.Contains(SqlPlaceholders.Unknown) ? "-" : string.Join('|', c))), sql);
 
         // And what Studio shows of it
         InApp(Shop("{\"database\":\"app.sqlite\"}"), app =>

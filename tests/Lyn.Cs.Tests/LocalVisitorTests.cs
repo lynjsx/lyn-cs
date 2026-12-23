@@ -64,6 +64,14 @@ public static class LocalVisitorTests
         new[] { "Host", "localhost", "Forwarded", "for=127.0.0.1 for=203.0.113.9;proto=https" },
         new[] { "Host", "localhost", "Forwarded", "for=\"127.0.0.1\"203.0.113.9" },
         new[] { "Host", "localhost", "Forwarded", "proto=https" },
+        // The proxy's own part, behind something of the visitor's that isn't a pair
+        new[] { "Host", "localhost", "Forwarded", "for=127.0.0.1;proto=https for=203.0.113.9" },
+        new[] { "Host", "localhost", "Forwarded", "for=127.0.0.1;proto=\"https, for=203.0.113.9" },
+        new[] { "Host", "localhost", "Forwarded", "for=127.0.0.1;x, for=127.0.0.1" },
+        new[] { "Host", "localhost", "Forwarded", "for=127.0.0.1;by=\"a\\\", for=203.0.113.9;proto=\"" },
+        new[] { "Host", "localhost", "Forwarded", "for=127.0.0.1;for=" },
+        new[] { "Host", "localhost", "Forwarded", "for=127.0.0.1;for=\"\"" },
+        new[] { "Host", "localhost", "Forwarded", "for=127.0.0.1;host=\"[::1].evil.example\"" },
         new[] { "Host", "localhost", "X-Forwarded-Host", Name },
         new[] { "Host", "localhost", "X-Forwarded-Host", "localhost, " + Name },
         // Left by ASP.NET Core's forwarded-headers middleware, which has replaced the address and the Host
