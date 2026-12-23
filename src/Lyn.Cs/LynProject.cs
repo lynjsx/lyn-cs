@@ -42,7 +42,11 @@ public sealed partial class LynProject : IDisposable
         string Html, int Status, Dictionary<string, string> Headers,
         string? RedirectUrl, int RedirectStatus, ComponentContext Context, bool RedirectExternal = false);
 
-    public sealed record CheckResult(int Files, List<Dictionary<string, object?>> Diagnostics, bool Ok);
+    public sealed record CheckResult(int Files, List<Dictionary<string, object?>> Diagnostics, bool Ok)
+    {
+        /// <summary>The checked files, called as in the diagnostics.</summary>
+        public List<string> Paths { get; init; } = new();
+    }
     public sealed record RouteMatch<T>(T Route, Dictionary<string, string> Params);
     public sealed record FragmentResult(string Html, ComponentContext Context);
 
@@ -477,7 +481,7 @@ public sealed partial class LynProject : IDisposable
         }
         // Then what takes the whole project: component names, guards and the C# compiler
         if (diagnostics.Count == others && WholeBuildProblem(null) is { } problem) diagnostics.Add(problem);
-        return new CheckResult(paths.Count, diagnostics, diagnostics.Count == 0);
+        return new CheckResult(paths.Count, diagnostics, diagnostics.Count == 0) { Paths = paths.Select(DisplayPath).ToList() };
     }
 
     private static Dictionary<string, object?> Diagnostic(string file, int line, int col, string message) =>

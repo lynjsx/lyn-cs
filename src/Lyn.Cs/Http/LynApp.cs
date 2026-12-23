@@ -110,6 +110,14 @@ public sealed class LynApp
 
     private bool StudioOn => _studioOpened || Config.StudioEnabled();
 
+    private int _served;
+
+    /// <summary>A server serves this app from now on: see <see cref="Activity.ServerStarts"/>.</summary>
+    internal void ServerStarts()
+    {
+        if (StudioOn && Interlocked.Exchange(ref _served, 1) == 0) Lyn.Studio.Activity.ServerStarts(Config.CacheDir);
+    }
+
     private int _databaseChecked;
 
     /// <summary>
@@ -128,7 +136,7 @@ public sealed class LynApp
         {
             Directory.CreateDirectory(Path.GetDirectoryName(file)!);
             return new Lyn.Db.LynDb.Conn(file, false, null);
-        });
+        }, "default", Lyn.Db.LynDb.SqlDialect.Sqlite);
     }
 
     /// <summary>
@@ -891,8 +899,9 @@ public sealed class LynApp
         // Native SSE streaming (`/_lyn/live?stream=1&channels=...`)
         if (req.Query("stream") == "1" || (req.Header("accept") ?? "").Contains("text/event-stream", StringComparison.OrdinalIgnoreCase))
         {
-            var initialEvents = Project.LiveHub.Since(afterCursor, channels);
+            // The cursor first, here and below: an event that comes between the two reads is sent twice, not lost
             long cur = Project.LiveHub.Cursor;
+            var initialEvents = Project.LiveHub.Since(afterCursor, channels);
             var ssePayload = new StringBuilder();
             ssePayload.Append($"id: {cur}\nevent: init\ndata: {LynJson.Stringify(new Dictionary<string, object?> { ["cursor"] = cur, ["events"] = initialEvents })}\n\n");
 
@@ -915,6 +924,7 @@ public sealed class LynApp
             return LynResponse.Stream("text/event-stream; charset=utf-8", async (stream, outerCt) =>
             {
                 Interlocked.Increment(ref _liveStreams);
+                using var open = Project.LiveHub.Follow(channels);
                 // Also ends a write that blocks because the client stopped reading
                 using var limit = CancellationTokenSource.CreateLinkedTokenSource(outerCt);
                 limit.CancelAfter(TimeSpan.FromSeconds(30));
@@ -930,10 +940,11 @@ public sealed class LynApp
                     while (!ct.IsCancellationRequested && DateTime.UtcNow < deadline)
                     {
                         await Task.Delay(250, ct);
+                        long newest = Project.LiveHub.Cursor;
                         var evs = Project.LiveHub.Since(lastCur, channels);
                         if (evs.Count > 0)
                         {
-                            lastCur = Project.LiveHub.Cursor;
+                            lastCur = newest;
                             string frame = $"id: {lastCur}\nevent: update\ndata: {LynJson.Stringify(new Dictionary<string, object?> { ["cursor"] = lastCur, ["events"] = evs })}\n\n";
                             byte[] fb = Encoding.UTF8.GetBytes(frame);
                             await stream.WriteAsync(fb, ct);

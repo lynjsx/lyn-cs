@@ -13,17 +13,23 @@ namespace Lyn.Studio;
 /// </summary>
 internal static class PortInfo
 {
-    /// <summary>Every Studio section (tab.section); the pages hide the ones a port leaves out.</summary>
-    public static readonly string[] StudioFeatures =
+    /// <summary>Mails are kept in development only: they hold sign-in links and people's addresses.</summary>
+    public static bool KeepsMail => !LynConfig.IsProductionEnv();
+
+    /// <summary>Every Studio section (tab.section) there is here; the pages hide the ones a port leaves out.</summary>
+    public static List<string> StudioFeatures() => Sections.Where(s => s != "activity.mail" || KeepsMail).ToList();
+
+    private static readonly string[] Sections =
     {
         "overview.summary", "overview.env", "overview.cache",
         "routes.pages", "routes.endpoints", "routes.rpc", "routes.services", "routes.playground",
         "graph",
         "auth.impersonation", "auth.matrix", "auth.global", "auth.builtin",
-        "db.tables", "db.sql", "db.migrations", "db.queue",
+        "db.tables", "db.sql", "db.migrations", "db.queue", "db.connections",
+        "activity.live", "activity.schedules", "activity.mail",
         "ui.catalog", "ui.remote", "ui.crud", "ui.export", "ui.install",
         "profiler",
-        "diagnostics"
+        "diagnostics", "diagnostics.files"
     };
 
     /// <summary>Every feature of the Admin Console.</summary>
@@ -58,6 +64,15 @@ internal static class PortInfo
             + " or call <code>LynDb.ConnectAdo(new NpgsqlConnection(\"...\"))</code> in app/LynStartup.cs.",
         ["queueEmpty"] = "No active or delayed jobs in queue. Dispatch jobs with <code>dispatch(\"job_name\", dict(...))</code>.",
         ["queueProgressEmpty"] = "No tracked progress yet. Call <code>job.Progress(percent, message)</code> inside a job handler.",
+        ["liveEmpty"] = "No channels registered. Name them with <code>LiveHub.Global.Allow(\"orders\", \"orders:*\")</code> in app/LynStartup.cs"
+            + " (without it a page can follow any channel), and follow one in a component with <code>live(\"orders\", ...)</code>.",
+        ["liveEventsEmpty"] = "No events yet. Publish one with <code>liveNotify(\"orders\", dict(\"id\", 7))</code> in a server function,"
+            + " or <code>LiveHub.Global.Notify(\"orders\", payload)</code> elsewhere.",
+        ["schedulesEmpty"] = "No scheduled tasks. Add one with <code>LynSchedule.Cron(\"clean-up\", \"0 3 * * *\", () =&gt; ...)</code> in app/LynStartup.cs,"
+            + " and run <code>lyncs schedule:work</code>.",
+        ["schedulesNote"] = "Tasks run while <code>lyncs schedule:work</code> (or <code>lyncs serve --worker</code>) does. The lock of"
+            + " <code>PreventOverlap()</code> is in the memory of one process: two schedulers can run the same task at once.",
+        ["mailEmpty"] = "No mail sent yet. Send one with <code>LynMail.Send(\"ann@example.com\", \"Welcome\", \"&lt;p&gt;Hello&lt;/p&gt;\")</code>.",
         ["crudAuthLabel"] = "Protect with <code>[Auth]</code>",
         ["bundlePlaceholder"] = "{\"schema\":\"lyn-ui/v1\",\"language\":\"lyncs\",\"name\":\"MyCard\",\"source\":\"public LynNode MyCard() { ... }\"}"
     };

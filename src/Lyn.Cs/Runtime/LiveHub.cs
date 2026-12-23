@@ -45,6 +45,8 @@ public sealed class LiveHub
     private readonly int _maxEvents;
     private readonly LinkedList<LiveEvent> _events = new();
     private readonly HashSet<string> _allowed = new(StringComparer.Ordinal);
+    private readonly List<string> _registered = new(); // the same, in the app's order
+    private readonly HashSet<Follower> _followers = new();
     private readonly Dictionary<string, Func<string, object?, bool>> _channelGuards = new(StringComparer.Ordinal);
     private bool _allowAll = true;
     private long _cursor;
@@ -74,7 +76,7 @@ public sealed class LiveHub
         {
             _allowAll = false;
             foreach (var ch in channels)
-                if (!string.IsNullOrWhiteSpace(ch)) _allowed.Add(ch.Trim());
+                if (!string.IsNullOrWhiteSpace(ch)) Register(ch.Trim());
         }
         return this;
     }
@@ -88,10 +90,15 @@ public sealed class LiveHub
         {
             _allowAll = false;
             string p = pattern.Trim();
-            _allowed.Add(p);
+            Register(p);
             if (guard is not null) _channelGuards[p] = guard;
         }
         return this;
+    }
+
+    private void Register(string name)
+    {
+        if (_allowed.Add(name)) _registered.Add(name);
     }
 
     public LiveHub Authorize(Func<string, object?, bool>? check)
@@ -139,16 +146,58 @@ public sealed class LiveHub
 
     public LiveEvent Notify(string channel, object? payload = null)
     {
-        LiveEvent ev;
-        lock (_lock)
-        {
-            _cursor++;
-            ev = new LiveEvent(_cursor, channel, payload, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
-            _events.AddLast(ev);
-            while (_events.Count > _maxEvents) _events.RemoveFirst();
-        }
+        var ev = Add(channel, payload);
         try { _transport?.Publish(channel, payload); } catch { /* best-effort scale-out publish */ }
         return ev;
+    }
+
+    /// <summary>As <see cref="Notify"/>, but what the transport throws comes out, and nobody gets the event then.</summary>
+    internal void Publish(string channel, object? payload)
+    {
+        _transport?.Publish(channel, payload);
+        Add(channel, payload);
+    }
+
+    private LiveEvent Add(string channel, object? payload)
+    {
+        lock (_lock)
+        {
+            var ev = new LiveEvent(++_cursor, channel, payload, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+            _events.AddLast(ev);
+            while (_events.Count > _maxEvents) _events.RemoveFirst();
+            return ev;
+        }
+    }
+
+    // What Lyn Studio shows
+
+    /// <summary>What events are also handed to, or null.</summary>
+    internal ILiveTransport? Transport => _transport;
+
+    /// <summary>Whether the name stands for many channels: "orders:*", as <see cref="IsAllowed"/> reads it.</summary>
+    internal static bool IsPattern(string name) => name.IndexOf(':') is > 0 and var colon && name[colon..] == ":*";
+
+    /// <summary>The channels and patterns given to <see cref="Allow"/> and <see cref="Channel"/>, in their order.</summary>
+    internal List<string> Registered() { lock (_lock) return _registered.ToList(); }
+
+    /// <summary>The events in memory, newest first, at most so many.</summary>
+    internal List<LiveEvent> Recent(int limit) { lock (_lock) return _events.Reverse().Take(limit).ToList(); }
+
+    /// <summary>The channels of each event stream that is open.</summary>
+    internal List<IReadOnlyCollection<string>> Streams() { lock (_lock) return _followers.Select(f => f.Channels).ToList(); }
+
+    /// <summary>Counts an event stream as open until the result is disposed.</summary>
+    internal IDisposable Follow(IReadOnlyCollection<string> channels)
+    {
+        var f = new Follower(this, channels);
+        lock (_lock) _followers.Add(f);
+        return f;
+    }
+
+    private sealed class Follower(LiveHub hub, IReadOnlyCollection<string> channels) : IDisposable
+    {
+        public IReadOnlyCollection<string> Channels => channels;
+        public void Dispose() { lock (hub._lock) hub._followers.Remove(this); }
     }
 
     public long Cursor
@@ -297,10 +346,17 @@ public sealed class RedisLiveTransport : ILiveTransport
         if (!string.IsNullOrEmpty(_password))
         {
             WriteResp(stream, "AUTH", _password);
-            ReadLine(stream);
+            Expect(stream);
         }
         WriteResp(stream, args);
-        ReadLine(stream);
+        Expect(stream);
+    }
+
+    private static void Expect(NetworkStream stream)
+    {
+        string answer = ReadLine(stream);
+        if (answer.Length == 0) throw new IOException("Redis closed the connection");
+        if (answer.StartsWith('-')) throw new IOException("Redis: " + answer[1..]);
     }
 
     private static void WriteResp(NetworkStream stream, params string[] args)
@@ -360,7 +416,8 @@ public sealed class MercureLiveTransport : ILiveTransport
             new KeyValuePair<string, string>("topic", "lyn/" + channel),
             new KeyValuePair<string, string>("data", data)
         });
-        using var _ = SharedHttp.Send(req);
+        using var res = SharedHttp.Send(req);
+        res.EnsureSuccessStatusCode();
     }
 
     public List<Dictionary<string, object?>> Poll(long afterCursor, List<string> channels) => new();

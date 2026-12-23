@@ -10,6 +10,9 @@ public static class LynEnv
     private static readonly ConcurrentDictionary<string, string> Loaded = new(StringComparer.Ordinal);
     /// <summary>The keys of <see cref="Loaded"/> that a .env file gave, not <see cref="Set"/>.</summary>
     private static readonly ConcurrentDictionary<string, bool> InFile = new(StringComparer.Ordinal);
+    private static int _version;
+    /// <summary>Changes with every value.</summary>
+    internal static int Version => Volatile.Read(ref _version);
 
     public static void Load(string path, bool overrideExisting = false)
     {
@@ -43,6 +46,7 @@ public static class LynEnv
             {
                 Loaded[key] = val;
                 InFile[key] = true;
+                Interlocked.Increment(ref _version);
             }
         }
     }
@@ -61,6 +65,7 @@ public static class LynEnv
     {
         Loaded[key] = value;
         InFile.TryRemove(key, out _);
+        Interlocked.Increment(ref _version);
     }
 
     public static string? Get(string key, string? fallback = null)
@@ -126,5 +131,6 @@ public static class LynEnv
     {
         Loaded.Clear();
         InFile.Clear();
+        Interlocked.Increment(ref _version);
     }
 }

@@ -166,6 +166,10 @@ public sealed class LynResponse
         return new LynResponse(status, hdrs, Encoding.UTF8.GetBytes(text ?? ""));
     }
 
+    /// <summary>
+    /// Sends the browser to <paramref name="location"/>, wherever that is: unlike Page.redirect it doesn't check the site. For
+    /// an address that came with the request use <see cref="Lyn.Runtime.Page.SanitizeLocalPath"/> first.
+    /// </summary>
     public static LynResponse Redirect(string location, int status = 302)
     {
         return new LynResponse(status, new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)

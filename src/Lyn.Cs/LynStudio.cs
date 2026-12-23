@@ -27,15 +27,11 @@ public sealed class LynStudio
     /// <summary>Environment variable (or .env): more host names Studio answers to, separated by commas.</summary>
     public const string HostsEnv = "LYN_STUDIO_HOSTS";
 
-    private static readonly Regex SecretRe = new(
-        "(?:SECRET|TOKEN|PASS|PWD|KEY|CREDENTIAL|AUTH|PRIVATE|DSN|DATABASE_URL|CONNECTION|SALT|SIGN|COOKIE|SESSION|CERT)",
-        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
-    // scheme://user:password@host: credentials in any value that looks like a URL
-    private static readonly Regex UrlCredentials = new(@"([a-z][a-z0-9+.-]*://)[^/\s@]*@", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
     private static readonly Regex Commit = new(@"\A(?:[0-9a-f]{40}|[0-9a-f]{64})\z", RegexOptions.CultureInvariant);
 
     private readonly LynProject _project;
     private readonly Profiler _profiler;
+    private readonly StudioActivity _activity;
 
     /// <summary>Opens Studio to the requests it returns true for, instead of to this computer only.</summary>
     internal Func<LynRequest, bool>? Guard { get; set; }
@@ -52,6 +48,7 @@ public sealed class LynStudio
     {
         _project = project;
         _profiler = profiler;
+        _activity = new StudioActivity(project);
     }
 
     private static readonly Dictionary<string, string> PageHeaders = new()
@@ -64,6 +61,7 @@ public sealed class LynStudio
     /// <summary>The answer to a request that <see cref="Refusal"/> had nothing against.</summary>
     internal LynResponse Answer(LynRequest req)
     {
+        _activity.Renew();
         string sub = req.Path.StartsWith(Prefix, StringComparison.Ordinal) ? req.Path[Prefix.Length..] : "";
         LynResponse res;
         if (sub is "" or "/") res = LynResponse.Html(SharedUi.StudioPage());
@@ -72,7 +70,7 @@ public sealed class LynStudio
         {
             try { res = Api(sub[5..], req); }
             catch (LynErrors.HttpError e) { res = Error(e.Message, e.Status); }
-            catch (Exception e) { res = Error(e.Message, 500); }
+            catch (Exception e) { res = Error(Mask.Message(e), 500); }
         }
         foreach (var kv in PageHeaders) res.HeaderIfAbsent(kv.Key, kv.Value);
         return res;
@@ -85,9 +83,10 @@ public sealed class LynStudio
 
     private static LynResponse Ok(params (string Key, object? Value)[] fields) => LynResponse.Json(Map(fields));
 
+    /// <summary>A refusal too can repeat what it was given: every message goes through <see cref="Mask"/>.</summary>
     private static LynResponse Error(string message, int status)
     {
-        var res = LynResponse.Json(Map(("error", message)), status);
+        var res = LynResponse.Json(Map(("error", Mask.Message(message))), status);
         foreach (var kv in PageHeaders) res.HeaderIfAbsent(kv.Key, kv.Value);
         return res;
     }
@@ -167,12 +166,13 @@ public sealed class LynStudio
         "impersonation/start" => Mutation(req, () => Impersonate(req)),
         "impersonation/stop" => Mutation(req, () => StopImpersonating(req)),
         "env/reveal" => Mutation(req, () => RevealEnv(req)),
-        "db/tables" => LynResponse.Json(DbTables()),
+        "db/connections" => LynResponse.Json(Connections()),
+        "db/tables" => LynResponse.Json(DbTables(req)),
         "db/rows" => DbRows(req),
         "db/query" => Mutation(req, () => DbQuery(req)),
-        "migrations" => LynResponse.Json(Migrations()),
-        "migrations/run" => Mutation(req, () => Migrate("applied", m => m.Up())),
-        "migrations/rollback" => Mutation(req, () => Migrate("rolledBack", m => m.DownBatch())),
+        "migrations" => LynResponse.Json(Migrations(req)),
+        "migrations/run" => Mutation(req, () => Migrate(req, "applied", m => m.Up())),
+        "migrations/rollback" => Mutation(req, () => Migrate(req, "rolledBack", m => m.DownBatch())),
         "queue" => LynResponse.Json(Queue()),
         "queue/work" => Mutation(req, () => QueueWork(req)),
         "queue/retry" => Mutation(req, () => QueueRetry(req)),
@@ -201,9 +201,14 @@ public sealed class LynStudio
         "ui/export" => Mutation(req, () => UiExport(req)),
         "ui/install" => Mutation(req, () => UiInstall(req)),
         "diagnostics" => LynResponse.Json(Diagnostics()),
-        // Lyn C#'s own: the live channels (Studio's page doesn't show them)
-        "live" => LynResponse.Json(_project.LiveHub.Stats()),
-        "live/notify" => Mutation(req, () => LiveNotify(req)),
+        // What the app sent to people: only for Studio's own page
+        "live" => StudioCall(req, () => LynResponse.Json(_activity.Live())),
+        "live/send" => Mutation(req, () => LynResponse.Json(_activity.Send(Body(req)))),
+        "schedules" => LynResponse.Json(_activity.Schedules()),
+        "schedules/run" => Mutation(req, () => LynResponse.Json(_activity.Run(Body(req)))),
+        "mail" when PortInfo.KeepsMail => StudioCall(req, () => LynResponse.Json(_activity.Mail())),
+        "mail/message" when PortInfo.KeepsMail => StudioCall(req, () => LynResponse.Json(_activity.Message(req.Query("id")))),
+        "mail/clear" when PortInfo.KeepsMail => Mutation(req, () => LynResponse.Json(_activity.ClearMail())),
         _ => Error("Unknown studio endpoint", 404)
     };
 
@@ -275,7 +280,7 @@ public sealed class LynStudio
             ["endpointsCount"] = _project.Endpoints.Count,
             ["serverFunctionsCount"] = Functions().Count,
             ["dbConnected"] = tables is not null,
-            ["dbDriver"] = tables is null ? null : Driver(),
+            ["dbDriver"] = tables is null ? null : Driver(LynDb.Connection().Dialect),
             ["tablesCount"] = tables?.Count ?? 0,
             ["recentRequests"] = entries.Count,
             ["recentErrors"] = entries.Count(e => (int)e["status"]! >= 500 || e["error"] is not null),
@@ -283,7 +288,7 @@ public sealed class LynStudio
             ["refreshMs"] = Profiler.Round(refreshMs),
             ["env"] = EnvRows(),
             ["framework"] = PortInfo.Framework(),
-            ["features"] = PortInfo.StudioFeatures,
+            ["features"] = PortInfo.StudioFeatures(),
             ["text"] = PortInfo.StudioText()
         };
     }
@@ -294,11 +299,11 @@ public sealed class LynStudio
     /// <summary>The database's tables; null without a database, or when it doesn't answer (the Database tab says why).</summary>
     private static List<string>? Tables()
     {
-        try { return LynDb.HasConnection() ? LynDb.Connection().TableNames() : null; }
+        try { return Open(null)?.TableNames(); }
         catch (Exception) { return null; }
     }
 
-    private static string Driver() => LynDb.Connection().Dialect.ToString().ToLowerInvariant();
+    private static string? Driver(LynDb.SqlDialect? of) => of?.ToString().ToLowerInvariant();
 
     // Environment
 
@@ -309,7 +314,7 @@ public sealed class LynStudio
     /// </summary>
     internal static List<Dictionary<string, object?>> EnvRows() => LynEnv.FromFiles().Select(kv =>
     {
-        bool secret = SecretRe.IsMatch(kv.Key);
+        bool secret = Mask.IsSecretName(kv.Key);
         string shown = secret ? LynEnv.MaskMiddle(kv.Value) : RedactValue(kv.Value);
         return Map(("key", kv.Key), ("value", shown), ("masked", secret || shown != kv.Value));
     }).ToList();
@@ -320,8 +325,8 @@ public sealed class LynStudio
         return LynEnv.LoadedValue(key) is { } value ? Ok(("key", key), ("value", value)) : Error("Unknown .env variable", 404);
     }
 
-    /// <summary>Masks a URL's credentials in a value whose name looks harmless (MIRROR=postgres://u:p@db/x).</summary>
-    public static string RedactValue(string? v) => v is null ? "" : UrlCredentials.Replace(v, "$1••••••••@");
+    /// <summary>Masks the secrets in a value whose name looks harmless (MIRROR=postgres://u:p@db/x).</summary>
+    public static string RedactValue(string? v) => Mask.Secrets(v);
 
     // Routes, services, middleware
 
@@ -380,11 +385,8 @@ public sealed class LynStudio
     {
         var shown = Who(req);
         // The page sends an account back by its "id", whatever the table calls that column
-        shown["accounts"] = LynAuth.ImpersonatableAccounts(50).Select(a =>
-        {
-            a["id"] = a.GetValueOrDefault(LynAuth.IdColumn) ?? a.GetValueOrDefault("id") ?? "";
-            return a;
-        }).ToList();
+        if (!LynAuth.HasAccountsResolver) Open(null); // a database that doesn't answer isn't one without accounts
+        shown["accounts"] = LynAuth.ImpersonatableAccounts(50).Select(LynAuth.WithId).Where(a => a.GetValueOrDefault("id") is not (null or "" or DBNull)).ToList();
         return shown;
     }
 
@@ -392,7 +394,7 @@ public sealed class LynStudio
     {
         object? user = req.Impersonated ?? CurrentUser(req);
         return Map(
-            ("currentUser", user is null ? null : LynAuth.StripPassword(user as Dictionary<string, object?> ?? Map((LynAuth.IdColumn, user.ToString())))),
+            ("currentUser", user is null ? null : LynAuth.WithId(LynAuth.StripPassword(user as Dictionary<string, object?> ?? Map((LynAuth.IdColumn, user.ToString()))))),
             ("isImpersonating", req.Impersonated is not null),
             ("impersonatorId", req.Impersonated is null ? null : IdOf(req.OwnUser)));
     }
@@ -447,24 +449,66 @@ public sealed class LynStudio
     private static List<Dictionary<string, object?>> Columns(IEnumerable<LynDb.Conn.ColumnInfo> of) =>
         of.Select(c => Map(("name", c.Name), ("type", c.Type), ("nullable", c.Nullable), ("default", c.Default), ("pk", c.PrimaryKey))).ToList();
 
-    private static Dictionary<string, object?> DbTables()
+    /// <summary>How long Studio waits for a database to open.</summary>
+    internal static TimeSpan OpenWait = TimeSpan.FromSeconds(5);
+
+    private static Dictionary<string, object?> Connections()
     {
-        if (!LynDb.HasConnection()) return Map(("connected", false), ("tables", Array.Empty<object>()));
-        var db = LynDb.Connection();
-        return Map(("connected", true), ("driver", Driver()), ("tables", db.TableNames().Select(table =>
+        var all = LynDb.Registered().OrderBy(c => c.Name != Default).ThenBy(c => c.Name, StringComparer.Ordinal).ToList();
+        return Map(("default", LynDb.HasConnection() ? Default : null),
+            ("connections", all.Select(c => Map(("name", c.Name), ("driver", Driver(c.Dialect)))).ToList()));
+    }
+
+    private const string Default = "default";
+
+    /// <summary>
+    /// The connection of this name, opened; null, "" and "default" are the app's default one, and null comes back when it has
+    /// none. Another name must be one of the app's.
+    /// </summary>
+    private static LynDb.Conn? Open(string? name)
+    {
+        string wanted = string.IsNullOrEmpty(name) ? Default : name;
+        if (!LynDb.HasConnection(wanted))
+            return string.IsNullOrEmpty(name) ? null : throw new LynErrors.HttpError($"No connection is called \"{Mask.Cut(name, 100)}\"", 404);
+        // On a thread of its own: some drivers wait for minutes, and can't be told to stop
+        var opening = Task.Run(() =>
         {
-            try { return Map(("name", table), ("rows", db.RowCount(table)), ("columns", Columns(db.ColumnDetails(table)))); }
+            var conn = LynDb.Connection(wanted);
+            conn.Open();
+            return conn;
+        });
+        try
+        {
+            if (opening.Wait(OpenWait)) return opening.Result;
+        }
+        catch (AggregateException e) { System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(e.InnerException!); }
+        _ = opening.ContinueWith(t => t.Exception, TaskScheduler.Default); // (looked at, or it counts as unobserved)
+        throw new TimeoutException($"The database didn't open within {OpenWait.TotalSeconds:0.#} seconds");
+    }
+
+    /// <summary>The "connection" of a body. Compared exactly, so not trimmed.</summary>
+    private static string? Chosen(Dictionary<string, object?> body) => body.GetValueOrDefault("connection") as string ?? Text(body, "connection");
+
+    private static bool IsDefault(string? name) => name is null or "" or Default;
+
+    private static Dictionary<string, object?> DbTables(LynRequest req)
+    {
+        string? name = req.Query("connection");
+        if (Open(name) is not { } db) return Map(("connected", false), ("tables", Array.Empty<object>()));
+        return Map(("connected", true), ("driver", Driver(db.Dialect)), ("tables", db.TableNames().Select(table =>
+        {
+            // Nothing is counted in another database: a reporting one can have tables of billions
+            try { return Map(("name", table), ("rows", IsDefault(name) ? db.RowCount(table) : null), ("columns", Columns(db.ColumnDetails(table)))); }
             catch (Exception e) // no permission, a missing extension: the other tables are still shown
             {
-                return Map(("name", table), ("rows", null), ("columns", Array.Empty<object>()), ("error", e.Message));
+                return Map(("name", table), ("rows", null), ("columns", Array.Empty<object>()), ("error", Mask.Message(e)));
             }
         }).ToList()));
     }
 
     private static LynResponse DbRows(LynRequest req)
     {
-        if (!LynDb.HasConnection()) return Error(NotConnected, 400);
-        var db = LynDb.Connection();
+        if (Open(req.Query("connection")) is not { } db) return Error(NotConnected, 400);
         if (req.Query("table") is not { } table || !db.TableNames().Contains(table)) return Error("Unknown table", 404);
         int perPage = Number(req.Query("perPage"), 25, 1, 100);
         long total = db.RowCount(table), last = Math.Max(1, (total + perPage - 1) / perPage);
@@ -512,12 +556,11 @@ public sealed class LynStudio
 
     private static LynResponse DbQuery(LynRequest req)
     {
-        if (!LynDb.HasConnection()) return Error(NotConnected, 400);
         var body = Body(req);
+        if (Open(Chosen(body)) is not { } db) return Error(NotConnected, 400);
         string sql = Text(body, "sql");
         if (sql.Length == 0) return Error("SQL query is required", 400);
         if (body.GetValueOrDefault("allowWrite") is not (null or bool)) return Error("\"allowWrite\" must be true or false", 422);
-        var db = LynDb.Connection();
         string? problem = SqlGuard.Problem(sql, db.Dialect);
         if (problem is not null && body.GetValueOrDefault("allowWrite") is not true)
             return Error($"Not run, because {problem}. To run it anyway, enable \"Allow write queries\"", 403);
@@ -527,15 +570,24 @@ public sealed class LynStudio
         return Ok(("type", "select"), ("rows", Shown(rows, !db.IsAdo)), ("count", count), ("durationMs", Profiler.Round(clock.Elapsed.TotalMilliseconds)));
     }
 
-    private Dictionary<string, object?> Migrations() =>
-        !LynDb.HasConnection() ? Map(("connected", false), ("migrations", Array.Empty<object>()))
-            : Map(("connected", true), ("directory", _project.Config.MigrationsDir), ("migrations", new LynDb.Migrator().AddFrom(_project).History()));
-
-    private LynResponse Migrate(string what, Func<LynDb.Migrator, List<string>> run)
+    private Dictionary<string, object?> Migrations(LynRequest req)
     {
-        if (!LynDb.HasConnection()) return Error(NotConnected, 400);
+        string? name = req.Query("connection");
+        return Open(name) is not { } db ? Map(("connected", false), ("migrations", Array.Empty<object>()))
+            : Map(("connected", true), ("directory", _project.Config.MigrationsDir), ("runnable", IsDefault(name)), ("migrations", new LynDb.Migrator(db).AddFrom(_project).History()));
+    }
+
+    /// <summary>
+    /// On the default connection only: a migration may name none (LynDb.Table("...")), and every other request of this moment
+    /// uses the default one too, so no other can stand in for it.
+    /// </summary>
+    private LynResponse Migrate(LynRequest req, string what, Func<LynDb.Migrator, List<string>> run)
+    {
+        string? name = Chosen(Body(req));
+        if (Open(name) is not { } db) return Error(NotConnected, 400);
+        if (!IsDefault(name)) return Error("This app's migrations run on the default connection only", 422);
         Refresh(); // a migration written a moment ago
-        var migrator = new LynDb.Migrator().AddFrom(_project);
+        var migrator = new LynDb.Migrator(db).AddFrom(_project);
         var done = run(migrator);
         return Ok(("ok", true), (what, done), ("migrations", migrator.History()));
     }
@@ -549,10 +601,18 @@ public sealed class LynStudio
         List<Dictionary<string, object?>> Readable(List<Dictionary<string, object?>> jobs, bool asText)
         {
             foreach (var j in jobs) j["payload"] = asText ? LynJson.Stringify(Profiler.Sanitize(j["payload"])) : Profiler.Sanitize(j["payload"]);
-            return jobs;
+            return Masked(jobs, "lastError", "error_message", "trace");
+        }
+        // A job's own message can repeat an address with its password; masked, but whole
+        static List<Dictionary<string, object?>> Masked(List<Dictionary<string, object?>> of, params string[] fields)
+        {
+            foreach (var row in of)
+                foreach (string f in fields)
+                    if (row.GetValueOrDefault(f) is string text) row[f] = Mask.Secrets(text);
+            return of;
         }
         return Map(("connected", true), ("initialized", true), ("stats", q.Counts()), ("jobs", Readable(q.OpenJobs(50), false)),
-            ("failed", Readable(q.FailedJobs(50), true)), ("progress", q.RecentProgress(25)));
+            ("failed", Readable(q.FailedJobs(50), true)), ("progress", Masked(q.RecentProgress(25), "message", "error")));
     }
 
     private static LynResponse QueueWork(LynRequest req)
@@ -573,7 +633,7 @@ public sealed class LynStudio
         var q = LynQueue.Default;
         if (Flag(Body(req), "all")) return Ok(("ok", true), ("retried", q.RetryAll()), ("stats", q.Counts()));
         string id = Text(Body(req), "id");
-        if (id is "" or "0") return Error(WhichJob, 400);
+        if (id.Length == 0) return Error(WhichJob, 400);
         return q.Retry(id) ? Ok(("ok", true), ("retried", 1), ("jobId", id), ("stats", q.Counts())) : Error($"No failed job has the id {id}", 404);
     }
 
@@ -582,7 +642,7 @@ public sealed class LynStudio
         var q = LynQueue.Default;
         if (Flag(Body(req), "all")) return Ok(("ok", true), ("removed", q.ForgetAll()), ("stats", q.Counts()));
         string id = Text(Body(req), "id");
-        if (id is "" or "0") return Error(WhichJob, 400);
+        if (id.Length == 0) return Error(WhichJob, 400);
         return q.Forget(id) ? Ok(("ok", true), ("removed", 1), ("stats", q.Counts())) : Error($"No failed job has the id {id}", 404);
     }
 
@@ -594,7 +654,7 @@ public sealed class LynStudio
         var entries = new List<Dictionary<string, object?>>();
         string? problem = null;
         try { entries.AddRange(((LynCache.Store as LynCache.IListing)?.Entries(200) ?? new()).Select(e => Map(("key", e.Key), ("bytes", e.Bytes), ("expiresAt", e.ExpiresAt)))); }
-        catch (Exception e) { problem = e.Message; }
+        catch (Exception e) { problem = Mask.Message(e); }
         return Map(("store", LynCache.Store.GetType().Name), ("listed", LynCache.Store is LynCache.IListing), ("entries", entries),
             ("now", DateTimeOffset.UtcNow.ToUnixTimeSeconds()), ("error", problem));
     }
@@ -663,7 +723,7 @@ public sealed class LynStudio
                 res = LynResponse.Html(RemoteDemo.Page(Path.GetFileName(file).Split('.')[0] + " Demo", component.Source, shown.Source));
             }
         }
-        catch (Exception e) { res = LynResponse.Text(e.Message, 500); } // shown in the frame, as text
+        catch (Exception e) { res = LynResponse.Text(Mask.Message(e), e is LynErrors.HttpError refused ? refused.Status : 500); } // shown in the frame, as text
         // An error too (it may repeat the demo's own words): also right when it is opened by itself
         res.Headers["Cache-Control"] = "no-store";
         res.Headers["Content-Security-Policy"] = "sandbox allow-scripts; frame-ancestors 'self'; form-action 'none'; base-uri 'none'";
@@ -733,20 +793,14 @@ public sealed class LynStudio
         return Written(("ok", true), ("path", _project.DisplayPath(path)), ("namespace", Namespace));
     }
 
-    // Diagnostics, live channels
+    // Diagnostics
 
     private Dictionary<string, object?> Diagnostics()
     {
         var check = _project.CheckAll();
-        return Map(("files", check.Files), ("problems", check.Diagnostics.Select(d =>
+        var errors = check.Diagnostics.GroupBy(d => (string)d["file"]!, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
+        var checkedFiles = check.Paths.Union(errors.Keys, StringComparer.Ordinal).OrderByDescending(f => errors.GetValueOrDefault(f)).ThenBy(f => f, StringComparer.Ordinal);
+        return Map(("files", check.Files), ("checked", checkedFiles.Select(f => Map(("file", f), ("errors", errors.GetValueOrDefault(f)), ("warnings", 0))).ToList()), ("problems", check.Diagnostics.Select(d =>
             Map(("message", d["message"]), ("file", d["file"]), ("line", d["line"]), ("column", d["col"]))).ToList()));
-    }
-
-    private LynResponse LiveNotify(LynRequest req)
-    {
-        string channel = Text(Body(req), "channel");
-        if (channel.Length == 0) return Error("Channel required", 400);
-        var ev = _project.LiveHub.Notify(channel, Body(req).GetValueOrDefault("payload"));
-        return Ok(("ok", true), ("event", Map(("id", ev.Id), ("channel", ev.Channel), ("ts", ev.Timestamp))));
     }
 }

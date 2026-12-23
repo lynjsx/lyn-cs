@@ -65,6 +65,7 @@ public sealed class AspNetCoreAdapter
         string remoteIp = connection?.GetType().GetProperty("RemoteIpAddress")?.GetValue(connection)?.ToString() ?? "unknown";
         var lynReq = new LynRequest(method, path, rawQs, headers, bodyBytes, remoteIp, currentUser);
         lynReq.PeerAddr = ConnectedAddress(ctxType.GetProperty("Features")?.GetValue(httpContext)) ?? lynReq.RemoteAddr;
+        App.ServerStarts();
         if (reqType.GetProperty("IsHttps")?.GetValue(request) is bool https && https) lynReq.IsHttps = true;
         var lynRes = App.Handle(lynReq);
 

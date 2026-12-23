@@ -37,6 +37,7 @@ public static class LynReset
         LynCache.Reset();
         LynQueue.Reset();
         LynSchedule.Reset();
+        Studio.Activity.KeepIn(null);
         LynEvents.Reset();
         LynStorage.Reset();
         LynMail.Reset();

@@ -20,6 +20,8 @@ public static partial class LynDb
 {
     private static readonly ConcurrentDictionary<string, Func<Conn>> Factories = new(StringComparer.Ordinal);
     private static readonly ConcurrentDictionary<string, Conn> Connections = new(StringComparer.Ordinal);
+    private static readonly ConcurrentDictionary<string, object> Opening = new(StringComparer.Ordinal);
+    private static readonly ConcurrentDictionary<string, SqlDialect> Dialects = new(StringComparer.Ordinal);
     private static readonly Regex IdentRe = new(@"^[A-Za-z_][A-Za-z0-9_]{0,127}\z", RegexOptions.Compiled);
     private static readonly HashSet<string> AllowedOps = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -29,8 +31,16 @@ public static partial class LynDb
     public static void Register(Func<Conn> factory, string name = "default")
     {
         Factories[name] = factory;
+        Dialects.TryRemove(name, out _);
         Connections.TryRemove(name, out _);
         DatabaseChanged();
+    }
+
+    /// <summary>As the other one, and tells Lyn Studio which database it is before it is opened.</summary>
+    public static void Register(Func<Conn> factory, string name, SqlDialect dialect)
+    {
+        Register(factory, name);
+        Dialects[name] = dialect;
     }
 
     public static Conn Connect(string sqlitePath, string name = "default", bool wal = false)
@@ -69,11 +79,16 @@ public static partial class LynDb
     public static Conn Connection(string name = "default")
     {
         if (Connections.TryGetValue(name, out var c)) return c;
-        if (Factories.TryGetValue(name, out var f))
+        // One request opens it, and the others wait for that: two at once would each have a connection of their own
+        lock (Opening.GetOrAdd(name, _ => new object()))
         {
-            c = f();
-            Connections[name] = c;
-            return c;
+            if (Connections.TryGetValue(name, out c)) return c;
+            if (Factories.TryGetValue(name, out var f))
+            {
+                c = f();
+                if (ReferenceEquals(Factories.GetValueOrDefault(name), f)) Connections[name] = c; // (registered anew meanwhile)
+                return c;
+            }
         }
         throw new InvalidOperationException($"No LynDb connection registered for '{name}'");
     }
@@ -99,6 +114,7 @@ public static partial class LynDb
     public static void Reset()
     {
         Factories.Clear();
+        Dialects.Clear();
         Connections.Clear();
         DatabaseChanged();
     }
@@ -1285,7 +1301,7 @@ public static partial class LynDb
         /// <summary>What ran, oldest first. Creates nothing.</summary>
         private List<Ran> RanSoFar()
         {
-            if (!_conn.HasTable("lyn_migrations")) return new List<Ran>();
+            if (!_conn.TableIsThere("lyn_migrations")) return new List<Ran>();
             string batch = HasBatches() ? ", " + _conn.Ident("batch") : "";
             return _conn.QueryRows($"SELECT {_conn.Ident("name")}, {_conn.Ident("ran_at")}{batch} FROM {Table} ORDER BY {_conn.Ident("id")};")
                 .Select(r => new Ran(Convert.ToString(r.GetValueOrDefault("name"), CultureInfo.InvariantCulture) ?? "",

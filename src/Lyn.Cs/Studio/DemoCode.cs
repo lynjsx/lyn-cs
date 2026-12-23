@@ -128,7 +128,21 @@ internal static class DemoCode
             if ((m.Attributes & System.Reflection.MethodAttributes.PinvokeImpl) != 0
                 || (m.ImplAttributes & (System.Reflection.MethodImplAttributes.CodeTypeMask | System.Reflection.MethodImplAttributes.InternalCall | System.Reflection.MethodImplAttributes.Unmanaged)) is not (0 or System.Reflection.MethodImplAttributes.Runtime))
                 return "native methods (" + md.GetString(m.Name) + ")";
+            if (m.RelativeVirtualAddress == 0 && (m.Attributes & System.Reflection.MethodAttributes.Abstract) == 0 && (m.ImplAttributes & System.Reflection.MethodImplAttributes.Runtime) == 0)
+                return "methods without code (" + md.GetString(m.Name) + ")";
         }
+        // The runtime goes by the names of some types (UnsafeAccessorAttribute, IgnoresAccessChecksToAttribute): the demo's own
+        // may not have them. And its first type is where a module initializer is.
+        foreach (var h in md.TypeDefinitions)
+        {
+            var t = md.GetTypeDefinition(h);
+            string ns = md.GetString(t.Namespace);
+            if (Regex.IsMatch(ns, @"\A(System|Microsoft)(\.|\z)") && !(ns == "Microsoft.CodeAnalysis" && md.GetString(t.Name) == "EmbeddedAttribute")) return $"a type of its own called {ns}.{md.GetString(t.Name)}";
+            if (md.GetString(t.Name) == "<Module>" && t.GetMethods().Count > 0) return "a module initializer";
+        }
+        // A call through a function pointer names no method that could be looked up here
+        for (int row = 1; row <= md.GetTableRowCount(TableIndex.StandAloneSig); row++)
+            if (md.GetStandaloneSignature(MetadataTokens.StandaloneSignatureHandle(row)).GetKind() == StandaloneSignatureKind.Method) return "function pointers";
         foreach (var h in md.TypeReferences)
         {
             string type = NameOf(md, h);

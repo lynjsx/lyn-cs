@@ -27,7 +27,6 @@ public sealed class Profiler
     private const int MaxBodyChars = 4096;
     private const int MaxParsedResponse = 256 * 1024;
     private const int MaxQueries = 50;
-    internal const string Mask = "••••••••";
 
     private static readonly HashSet<string> RedactHeaders = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -114,10 +113,10 @@ public sealed class Profiler
             ["totalSqlMs"] = Round(ran.Sum(q => q.DurationMs)),
             ["queries"] = ran.Take(MaxQueries).Select(q => new Dictionary<string, object?>
             {
-                ["connection"] = q.Connection, ["sql"] = Forget(q.Sql, secrets), ["bindings"] = Bindings(q, secrets), ["rows"] = q.Rows,
+                ["connection"] = q.Connection, ["sql"] = Mask.Secrets(Forget(q.Sql, secrets)), ["bindings"] = Bindings(q, secrets), ["rows"] = q.Rows,
                 ["durationMs"] = Round(q.DurationMs), ["time"] = q.Time
             }).ToList(),
-            ["error"] = d.Error is null ? null : Forget(d.Error, secrets)
+            ["error"] = d.Error is null ? null : Mask.Message(Forget(d.Error, secrets))
         };
         lock (_entries)
         {
@@ -159,6 +158,7 @@ public sealed class Profiler
     private static Dictionary<string, object?>? UserSummary(object? user)
     {
         if (user is not Dictionary<string, object?> u) return null;
+        u = Auth.LynAuth.WithId(u);
         var shown = UserFields.Where(u.ContainsKey).ToDictionary(k => k, k => Sanitize(u[k]), StringComparer.Ordinal);
         return shown.Count == 0 ? null : shown;
     }
@@ -204,20 +204,20 @@ public sealed class Profiler
     {
         // Some more than is shown, so that a value at the end isn't cut before it is recognized
         string s = Forget(text.Length > max * 2 ? text[..(max * 2)] : text, secrets);
-        s = SecretInText.Replace(s, "$1" + Mask);
+        s = SecretInText.Replace(s, "$1" + Mask.Text);
         // "tokens": [... or "args": [... (those go by position): all that follows
         foreach (Match m in ListInText.Matches(s))
         {
             if (m.Groups[1].Value != "args" && !IsSensitiveKey(m.Groups[1].Value)) continue;
-            s = s[..(m.Index + m.Length)] + Mask;
+            s = s[..(m.Index + m.Length)] + Mask.Text;
             break;
         }
         s = PairInText.Replace(s, HideNamed);
         s = FieldInText.Replace(s, HideNamed);
-        return Cut(HashOrJwt.Replace(s, Mask), max);
+        return Cut(Mask.Secrets(HashOrJwt.Replace(s, Mask.Text)), max);
     }
 
-    private static string HideNamed(Match m) => IsSensitiveKey(WebUtility.UrlDecode(m.Groups[2].Value)) ? m.Groups[1].Value + Mask : m.Value;
+    private static string HideNamed(Match m) => IsSensitiveKey(WebUtility.UrlDecode(m.Groups[2].Value)) ? m.Groups[1].Value + Mask.Text : m.Value;
 
     /// <summary>Takes out the values hidden elsewhere in this request, however they are escaped (not ones so short that they are in every text).</summary>
     internal static string Forget(string text, HashSet<string> secrets)
@@ -229,17 +229,17 @@ public sealed class Profiler
             string json = LynJson.Stringify(secret);
             forms.UnionWith(new[] { secret, json[1..^1], WebUtility.UrlEncode(secret), Uri.EscapeDataString(secret), LynProject.EscHtml(secret) });
         }
-        foreach (string form in forms.OrderByDescending(f => f.Length)) text = text.Replace(form, Mask, StringComparison.Ordinal);
+        foreach (string form in forms.OrderByDescending(f => f.Length)) text = text.Replace(form, Mask.Text, StringComparison.Ordinal);
         return text;
     }
 
-    /// <summary><see cref="Forget"/> in every text of a sanitized value.</summary>
-    private static object? ForgetIn(object? value, HashSet<string> secrets) => secrets.Count == 0 ? value : value switch
+    /// <summary><see cref="Forget"/>, and the passwords of addresses, in every text of a sanitized value.</summary>
+    private static object? ForgetIn(object? value, HashSet<string> secrets) => value switch
     {
-        string s => Forget(s, secrets),
+        string s => Mask.Secrets(Forget(s, secrets)),
         Dictionary<string, object?> d => d.ToDictionary(kv => kv.Key, kv => ForgetIn(kv.Value, secrets), StringComparer.Ordinal),
         List<object?> list => list.Select(v => ForgetIn(v, secrets)).ToList(),
-        _ when IsNumber(value) && secrets.Contains(NumberText(value!)) => Mask,
+        _ when IsNumber(value) && secrets.Contains(NumberText(value!)) => Mask.Text,
         _ => value
     };
 
@@ -291,53 +291,22 @@ public sealed class Profiler
             // A function that isn't known can't be matched by name: keep nothing that could be a secret
             bool hide = fn is null ? value is string : names.Count > 0 && IsSensitiveKey(names[Math.Min(i, names.Count - 1)]);
             if (hide) Remember(value, secrets);
-            return hide ? Mask : value;
+            return hide ? Mask.Text : value;
         }).ToList();
         return call;
     }
 
     private static List<object?> Bindings(LynDb.QueryRecord q, HashSet<string> secrets)
     {
-        var columns = q.Bindings.Count == 0 ? new List<string?>() : PlaceholderColumns(q.Sql);
+        if (q.Bindings.Count == 0) return new();
+        var columns = SqlPlaceholders.Columns(q.Sql, q.Bindings.Count);
         return q.Bindings.Take(100).Select((v, i) =>
         {
-            bool hide = (i < columns.Count && columns[i] is { } column && IsSensitiveKey(column))
-                || (IsNumber(v) && secrets.Contains(NumberText(v!)))
-                || (v is string s && (secrets.Contains(s) || PasswordHash.IsMatch(s)));
-            return hide ? Mask : ForgetIn(Sanitize(v), secrets);
+            bool hide = v is not null && columns[i].Any(c => IsSensitiveKey(c) || v is string && c == SqlPlaceholders.Unknown)
+                || IsNumber(v) && secrets.Contains(NumberText(v!))
+                || v is string s && (secrets.Contains(s) || PasswordHash.IsMatch(s));
+            return hide ? Mask.Text : ForgetIn(Sanitize(v), secrets);
         }).ToList();
-    }
-
-    private static readonly Regex Insert = new(@"\A\s*(?:INSERT|REPLACE)\s+(?:OR\s+\w+\s+)?INTO\s+(?:[\w$.]|""[^""]*""|`[^`]*`|\[[^\]]*\])+\s*\(([^)]*)\)\s*VALUES", Fast | RegexOptions.IgnoreCase);
-    private static readonly Regex AfterValues = new(@"\b(?:ON\s+(?:DUPLICATE|CONFLICT)|RETURNING)\b", Fast | RegexOptions.IgnoreCase);
-    private static readonly Regex Compared = new(@"([A-Za-z_][A-Za-z0-9_]*)[""`\]]?\s*(?:=|<>|!=|<=|>=|<|>|\bLIKE|\bIN\s*\((?:\s*\?\s*,)*)\s*(?:\w+\s*\(\s*)*\z", Fast | RegexOptions.IgnoreCase);
-
-    /// <summary>The column each ? is compared with or put into, in order (null when it can't be told).</summary>
-    internal static List<string?> PlaceholderColumns(string sql)
-    {
-        string plain = Regex.Replace(sql, "'[^']*'", "''"); // a ? or a comma inside a string is none
-        var insert = Insert.Match(plain);
-        string[] columns = insert.Success ? insert.Groups[1].Value.Split(',').Select(c => c.Trim(' ', '\t', '\r', '\n', '"', '`', '[', ']')).ToArray() : Array.Empty<string>();
-        int valuesAt = insert.Success ? insert.Index + insert.Length : int.MaxValue;
-        int valuesEnd = insert.Success && AfterValues.Match(plain, valuesAt) is { Success: true } after ? after.Index : int.MaxValue;
-        var found = new List<string?>();
-        int depth = 0, column = 0;
-        for (int at = 0; at < plain.Length && found.Count < 1000; at++)
-        {
-            char c = plain[at];
-            bool inValues = at >= valuesAt && at < valuesEnd;
-            if (inValues)
-            {
-                // In VALUES (1, ?, lower(?)), (...) the place in its row says the column, whatever the other values are
-                if (c == '(' && depth++ == 0) column = 0;
-                else if (c == ')') depth--;
-                else if (c == ',' && depth == 1) column++;
-            }
-            if (c != '?') continue;
-            if (inValues) found.Add(column < columns.Length ? columns[column] : null);
-            else found.Add(Compared.Match(plain[Math.Max(0, at - 80)..at]) is { Success: true } m ? m.Groups[1].Value : null);
-        }
-        return found;
     }
 
     /// <summary>Notes the values under sensitive keys, to hide them again where SQL binds them.</summary>
@@ -352,7 +321,7 @@ public sealed class Profiler
 
     // Referer and Location have URLs
     private static Dictionary<string, object?> HeadersOf(Dictionary<string, string> headers, HashSet<string> secrets) =>
-        headers.ToDictionary(kv => kv.Key, kv => (object?)(RedactHeaders.Contains(kv.Key) || IsSensitiveKey(kv.Key) ? Mask : RedactText(kv.Value ?? "", secrets, 1024)), StringComparer.Ordinal);
+        headers.ToDictionary(kv => kv.Key, kv => (object?)(RedactHeaders.Contains(kv.Key) || IsSensitiveKey(kv.Key) ? Mask.Text : RedactText(kv.Value ?? "", secrets, 1024)), StringComparer.Ordinal);
 
     /// <summary>A copy that is safe to keep and to show: sensitive keys hidden, long and deep values cut.</summary>
     public static object? Sanitize(object? value, int depth = 0)
@@ -369,7 +338,7 @@ public sealed class Profiler
             {
                 if (map.Count >= 100) { map["…"] = $"({d.Count - 100} more)"; break; }
                 string k = Convert.ToString(kv.Key, CultureInfo.InvariantCulture) ?? "";
-                map[k] = IsSensitiveKey(k) ? Mask : Sanitize(kv.Value, depth + 1);
+                map[k] = IsSensitiveKey(k) ? Mask.Text : Sanitize(kv.Value, depth + 1);
             }
             return map;
         }

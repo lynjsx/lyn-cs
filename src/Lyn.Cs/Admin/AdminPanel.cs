@@ -98,6 +98,7 @@ public sealed class AdminPanel
         _project = project;
         _cfg = cfg ?? new Config();
         if (string.IsNullOrWhiteSpace(_cfg.Prefix)) _cfg.Prefix = DefaultPrefix;
+        if (_cfg.Prefix.Any(c => c < 0x20 || c == 0x7f || c == '\\')) throw new ArgumentException("The Admin Console's Prefix is a path of this site, such as /admin: no backslash and no control character");
         _cfg.Prefix = "/" + _cfg.Prefix.Trim().Trim('/');
         if (_cfg.Prefix == "/") _cfg.Prefix = DefaultPrefix;
     }
@@ -205,7 +206,7 @@ public sealed class AdminPanel
     }
 
     private static LynResponse Error(string message, int status, Dictionary<string, string>? headers = null) =>
-        LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = message }, status, headers);
+        LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = Mask.Message(message) }, status, headers);
 
     private static LynResponse NotAllowed(string allow) => Error("Method Not Allowed", 405, new() { ["Allow"] = allow });
 
@@ -220,7 +221,7 @@ public sealed class AdminPanel
 
     private string ErrorText(Exception ex)
     {
-        if (ShowErrorDetails()) return ex.Message;
+        if (ShowErrorDetails()) return Mask.Message(ex);
         Console.Error.WriteLine("[lyn] admin error: " + LynResponse.LogBlock(ex.ToString()));
         return "Internal Server Error";
     }
@@ -350,8 +351,9 @@ public sealed class AdminPanel
             if (ep.Admin.Hidden) return null;
             return BuildItem(id, "endpoint", ep.Name, ep.Method, ep.FnParams, ep.Auth, ep.Permissions, ep.Admin, ep, primary, ep.DocSummary, source, "attribute", Attributes.Of(ep));
         }
-        if (!_cfg.IncludeAll && !(_cfg.AutoDiscover && MatchesConvention(ep.Name, ep.Pattern, ep.Auth))) return null;
-        return BuildItem(id, "endpoint", ep.Name, ep.Method, ep.FnParams, ep.Auth, ep.Permissions, InferMeta(ep.Name, ep.Method, ep, primary), ep, primary, ep.DocSummary, source, "convention", Attributes.Of(ep));
+        bool byName = _cfg.AutoDiscover && MatchesConvention(ep.Name, ep.Pattern, ep.Auth);
+        if (!byName && !_cfg.IncludeAll) return null;
+        return BuildItem(id, "endpoint", ep.Name, ep.Method, ep.FnParams, ep.Auth, ep.Permissions, InferMeta(ep.Name, ep.Method, ep, primary), ep, primary, ep.DocSummary, source, byName ? "convention" : "all", Attributes.Of(ep));
     }
 
     private Dictionary<string, object?>? InspectRpc(ServerRegistry.Entry rpc)
@@ -363,8 +365,9 @@ public sealed class AdminPanel
             if (rpc.Admin.Hidden) return null;
             return BuildItem(id, "rpc", rpc.Name, rpc.Method, rpc.Params, rpc.Auth, rpc.Permissions, rpc.Admin, null, null, rpc.DocSummary, source, "attribute", Attributes.Of(rpc));
         }
-        if (!_cfg.IncludeAll && !(_cfg.AutoDiscover && MatchesConvention(rpc.Name, null, rpc.Auth))) return null;
-        return BuildItem(id, "rpc", rpc.Name, rpc.Method, rpc.Params, rpc.Auth, rpc.Permissions, InferMeta(rpc.Name, rpc.Method, null, "POST"), null, null, rpc.DocSummary, source, "convention", Attributes.Of(rpc));
+        bool byName = _cfg.AutoDiscover && MatchesConvention(rpc.Name, null, rpc.Auth);
+        if (!byName && !_cfg.IncludeAll) return null;
+        return BuildItem(id, "rpc", rpc.Name, rpc.Method, rpc.Params, rpc.Auth, rpc.Permissions, InferMeta(rpc.Name, rpc.Method, null, "POST"), null, null, rpc.DocSummary, source, byName ? "convention" : "all", Attributes.Of(rpc));
     }
 
     private static bool MatchesConvention(string? fnName, string? path, Analyzer.AuthAnn? auth)
@@ -425,6 +428,14 @@ public sealed class AdminPanel
         };
     }
 
+    /// <summary>The address with {name} for each part of it that varies, as the page fills it in.</summary>
+    private static string PathOf(string pattern) =>
+        "/" + string.Join('/', pattern.Trim().Trim('/').Split('/').Select(s => s.Length > 1 && s[0] is ':' or '*' ? "{" + s[1..] + "}" : s));
+
+    /// <summary>Whether the page may call it by itself, on Refresh too: never what changes something, whatever the app says.</summary>
+    private static bool AutoLoads(AdminMeta admin, bool hasRequired) =>
+        admin.Type is not (AdminType.Form or AdminType.Action or AdminType.Import or AdminType.Custom) && (admin.AutoLoad ?? (AdminMeta.DefaultAutoLoad(admin.Type) && !hasRequired));
+
     private static Dictionary<string, object?> BuildItem(
         string id, string kind, string fn, MethodInfo method, List<Analyzer.Param> declared,
         Analyzer.AuthAnn? auth, List<Analyzer.PermissionAnn> perms, AdminMeta admin,
@@ -437,7 +448,7 @@ public sealed class AdminPanel
 
         bool hasUpload = parameters.Any(p => Equals(p["input"], "file"));
         bool hasRequired = parameters.Any(p => Equals(p["required"], true) && (p["default"] is null || Equals(p["default"], "")));
-        bool autoLoad = admin.AutoLoad ?? (AdminMeta.DefaultAutoLoad(admin.Type) && !hasRequired);
+        bool autoLoad = AutoLoads(admin, hasRequired);
 
         string? authAbility = admin.Ability;
         if (string.IsNullOrEmpty(authAbility) && !string.IsNullOrEmpty(auth?.Ability)) authAbility = auth.Ability;
@@ -452,7 +463,7 @@ public sealed class AdminPanel
             ["id"] = id, ["kind"] = kind, ["group"] = admin.Group, ["groupSlug"] = null,
             ["groupOrder"] = admin.GroupOrder, ["type"] = admin.Type, ["title"] = title, ["description"] = desc,
             ["icon"] = admin.Icon, ["order"] = admin.Order, ["ability"] = authAbility,
-            ["method"] = ep is not null ? primaryMethod : "POST", ["path"] = ep?.Pattern, ["fn"] = fn,
+            ["method"] = ep is not null ? primaryMethod : "POST", ["path"] = ep is null ? null : PathOf(ep.Pattern), ["fn"] = fn,
             ["placeholders"] = placeholders, ["hasUpload"] = hasUpload, ["params"] = parameters,
             ["columns"] = new List<string>(admin.Columns), ["attributes"] = attributes, ["source"] = source, ["confirm"] = admin.Confirm,
             ["danger"] = admin.Danger, ["autoLoad"] = autoLoad,
@@ -473,7 +484,7 @@ public sealed class AdminPanel
 
         bool hasUpload = parameters.Any(p => Equals(p["input"], "file"));
         bool hasRequired = parameters.Any(p => Equals(p["required"], true) && (p["default"] is null || Equals(p["default"], "")));
-        bool autoLoad = admin.AutoLoad ?? (AdminMeta.DefaultAutoLoad(admin.Type) && !hasRequired);
+        bool autoLoad = AutoLoads(admin, hasRequired);
 
         return new Dictionary<string, object?>(StringComparer.Ordinal)
         {
@@ -545,19 +556,27 @@ public sealed class AdminPanel
     {
         if ((action == "rbac" || action.StartsWith("rbac/", StringComparison.Ordinal)) && RbacError(action, req, rawUser, isAdminSession) is { } refused)
             return refused;
+        if (action is "rbac/permissions" or "rbac/roles" or "rbac/groups" && req.Method is "POST" or "DELETE")
+            // Asked again in the transaction that changes it: another request may have changed the role meanwhile
+            return Permissions.Together(() => RbacError(action, req, rawUser, isAdminSession) ?? ChangeRbac(action, req));
         return action switch
         {
             "schema" => ApiSchema(req, activeUser, rawUser),
             "invoke" => ApiInvoke(req, rawUser),
             "docs" => req.Method == "GET" ? LynResponse.Json(new Dictionary<string, object?> { ["ok"] = true, ["sections"] = PortInfo.AdminDocs() }) : NotAllowed("GET"),
             "rbac" => ApiRbacState(req),
-            "rbac/permissions" => ApiRbacPermissions(req),
-            "rbac/roles" => ApiRbacRoles(req),
-            "rbac/groups" => ApiRbacGroups(req),
+            "rbac/permissions" or "rbac/roles" or "rbac/groups" => NotAllowed("POST, DELETE"),
             "rbac/inspect" => ApiRbacInspect(req),
             _ => Error("Unknown admin API endpoint", 404)
         };
     }
+
+    private static LynResponse ChangeRbac(string action, LynRequest req) => action switch
+    {
+        "rbac/permissions" => ApiRbacPermissions(req),
+        "rbac/roles" => ApiRbacRoles(req),
+        _ => ApiRbacGroups(req)
+    };
 
     private LynResponse ApiSchema(LynRequest req, Dictionary<string, object?>? activeUser, object? rawUser)
     {
@@ -665,18 +684,23 @@ public sealed class AdminPanel
                 try { if (lr.Body().TrimStart() is ['{' or '[', ..]) body = LynJson.Parse(lr.Body()); } catch (System.Text.Json.JsonException) { /* shown as text */ }
                 var answer = new Dictionary<string, object?> { ["ok"] = lr.Status < 400, ["status"] = lr.Status, ["durationMs"] = ms, ["result"] = body };
                 // A refusal, by the function or by its middleware: the page shows "error"
-                if (lr.Status >= 400) answer["error"] = Str((body as Dictionary<string, object?>)?.GetValueOrDefault("error")) is { Length: > 0 } why ? why : $"HTTP {lr.Status}";
+                if (lr.Status >= 400)
+                {
+                    var said = body as Dictionary<string, object?>;
+                    answer["error"] = Str(said?.GetValueOrDefault("error")) is { Length: > 0 } why ? Mask.Message(why) : $"HTTP {lr.Status}";
+                    if (said?.GetValueOrDefault("error") is string) said["error"] = answer["error"];
+                }
                 return LynResponse.Json(answer, lr.Status >= 400 ? lr.Status : 200);
             }
             return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = true, ["status"] = 200, ["result"] = result, ["durationMs"] = ms });
         }
         catch (LynErrors.ValidationError ve)
         {
-            return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["status"] = 422, ["error"] = ve.Message, ["errors"] = ErrorLists(ve.Errors), ["durationMs"] = Math.Round(sw.Elapsed.TotalMilliseconds, 2) }, 422);
+            return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["status"] = 422, ["error"] = Mask.Message(ve), ["errors"] = ErrorLists(ve.Errors), ["durationMs"] = Math.Round(sw.Elapsed.TotalMilliseconds, 2) }, 422);
         }
         catch (LynErrors.HttpError he)
         {
-            return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["status"] = he.Status, ["error"] = he.Message, ["durationMs"] = Math.Round(sw.Elapsed.TotalMilliseconds, 2) }, he.Status);
+            return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["status"] = he.Status, ["error"] = Mask.Message(he), ["durationMs"] = Math.Round(sw.Elapsed.TotalMilliseconds, 2) }, he.Status);
         }
         catch (Exception ex)
         {
@@ -686,7 +710,8 @@ public sealed class AdminPanel
 
     /// <summary>Every field's problems as a list: Validate() keeps the first one as text.</summary>
     private static Dictionary<string, object?> ErrorLists<T>(IEnumerable<KeyValuePair<string, T>> errors) =>
-        errors.ToDictionary(e => e.Key, e => (object?)(e.Value is IEnumerable list and not string ? list : new object?[] { e.Value }), StringComparer.Ordinal);
+        errors.ToDictionary(e => e.Key, e => (object?)(e.Value is IEnumerable list and not string ? list.Cast<object?>() : new object?[] { e.Value })
+            .Select(v => v is string text ? Mask.Message(text) : v).ToList(), StringComparer.Ordinal);
 
     /// <summary>Who is signed in, and nothing else from the row.</summary>
     private static Dictionary<string, object?>? ShownUser(Dictionary<string, object?>? user) => user is null ? null : new(StringComparer.Ordinal)
@@ -698,11 +723,9 @@ public sealed class AdminPanel
     private LynResponse ApiRbacState(LynRequest req)
     {
         if (req.Method != "GET") return NotAllowed("GET");
-        bool stored = LynDb.HasConnection();
-        if (stored) Permissions.EnsureTables();
         return LynResponse.Json(new Dictionary<string, object?>(StringComparer.Ordinal)
         {
-            ["ok"] = true, ["dbAvailable"] = stored,
+            ["ok"] = true, ["dbAvailable"] = LynDb.HasConnection(),
             ["permissions"] = Permissions.DiscoverInProject(_project), ["roles"] = Permissions.ListRoles(), ["groups"] = Permissions.ListUserGroups(),
             ["users"] = RbacUsers()
         });
@@ -710,7 +733,6 @@ public sealed class AdminPanel
 
     private static LynResponse ApiRbacPermissions(LynRequest req)
     {
-        if (req.Method is not ("POST" or "DELETE")) return NotAllowed("POST, DELETE");
         var body = LynStudio.Body(req);
         if (req.Method == "POST")
         {
@@ -727,9 +749,8 @@ public sealed class AdminPanel
 
     private static LynResponse ApiRbacRoles(LynRequest req)
     {
-        if (req.Method is not ("POST" or "DELETE")) return NotAllowed("POST, DELETE");
         var body = LynStudio.Body(req);
-        int id = TargetId(req, body);
+        int id = TargetId(req, body, "Role");
         if (req.Method == "DELETE")
             return id == 0 ? Error("Role id is required", 400) : LynResponse.Json(new Dictionary<string, object?> { ["ok"] = true, ["deleted"] = Permissions.DeleteRole(id) });
         string name = LynStudio.Text(body, "name"), slug = LynStudio.Text(body, "slug"), description = LynStudio.Text(body, "description");
@@ -740,9 +761,8 @@ public sealed class AdminPanel
 
     private static LynResponse ApiRbacGroups(LynRequest req)
     {
-        if (req.Method is not ("POST" or "DELETE")) return NotAllowed("POST, DELETE");
         var body = LynStudio.Body(req);
-        int id = TargetId(req, body);
+        int id = TargetId(req, body, "User group");
         if (req.Method == "DELETE")
             return id == 0 ? Error("User group id is required", 400) : LynResponse.Json(new Dictionary<string, object?> { ["ok"] = true, ["deleted"] = Permissions.DeleteUserGroup(id) });
         string name = LynStudio.Text(body, "name"), slug = LynStudio.Text(body, "slug"), description = LynStudio.Text(body, "description");
@@ -767,15 +787,17 @@ public sealed class AdminPanel
     }
 
     // The id of the role or group an answer is about, in the body or the address; 0 without one
-    private static int TargetId(LynRequest req, Dictionary<string, object?> body) =>
-        RowId(body.TryGetValue("id", out object? id) ? id : req.Method == "DELETE" ? req.Query("id") : null, "id");
+    private static int TargetId(LynRequest req, Dictionary<string, object?> body, string what) =>
+        RowId(body.TryGetValue("id", out object? id) ? id : req.Method == "DELETE" ? req.Query("id") : null, "id", what);
 
     // Anything else than a whole number is refused: it must not name another row, or make a new one
-    private static int RowId(object? value, string key)
+    private static int RowId(object? value, string key, string what)
     {
         string text = value switch { null => "", string s => s.Trim(), int or long => value.ToString()!, _ => "?" };
         if (text is "" or "0") return 0;
-        return int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out int id) ? id : throw new ArgumentException($"\"{key}\" must be a whole number, 1 or more");
+        if (Regex.IsMatch(text, @"\A[1-9][0-9]*\z")) // more than 32 bits: no role of Lyn C#'s has it
+            return int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out int id) ? id : throw new ArgumentException($"{what} #{Mask.Cut(text, 40)} not found.");
+        throw new ArgumentException($"\"{key}\" must be a whole number, 1 or more");
     }
 
     // A list field; null when it isn't there. Anything else is refused, not read as an empty list that takes everything away
@@ -786,7 +808,7 @@ public sealed class AdminPanel
         ListOf(body, key)?.Select(v => LynStudio.Text(new() { [key] = v }, key)).Where(v => v.Length > 0).ToList();
 
     private static List<int>? Ids(Dictionary<string, object?> body, string key) =>
-        ListOf(body, key)?.Select(v => RowId(v, key) is > 0 and var id ? id : throw new ArgumentException($"\"{key}\" must hold ids")).ToList();
+        ListOf(body, key)?.Select(v => RowId(v, key, "Role") is > 0 and var id ? id : throw new ArgumentException($"\"{key}\" must hold ids")).ToList();
 
     // --- Auth: Login, Localhost Dev Quick Login, Logout, Access Control ---
 
@@ -1015,7 +1037,7 @@ public sealed class AdminPanel
             return null;
         }
 
-        int target = TargetId(req, body);
+        int target = TargetId(req, body, action == "rbac/roles" ? "Role" : "User group");
         if (action == "rbac/roles") return RolesOutOfReach(new[] { target }) ?? OutOfReach(Texts(body, "permissions") ?? new());
         var current = Permissions.ListUserGroups().FirstOrDefault(g => (int)g["id"]! == target)?["roleIds"] as List<int> ?? new();
         return RolesOutOfReach(current.Concat(Ids(body, "roleIds") ?? new()));
@@ -1051,7 +1073,7 @@ public sealed class AdminPanel
     private List<Dictionary<string, object?>> RbacUsers()
     {
         var accs = LynAuth.ImpersonatableAccounts(200);
-        return accs.Select(row =>
+        return accs.Where(row => Str(row.GetValueOrDefault(LynAuth.IdColumn) ?? row.GetValueOrDefault("id")).Length > 0).Select(row =>
         {
             string id = Str(row.GetValueOrDefault(LynAuth.IdColumn) ?? row.GetValueOrDefault("id"));
             string email = Str(row.GetValueOrDefault("email"));

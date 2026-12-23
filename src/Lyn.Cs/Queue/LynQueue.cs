@@ -167,7 +167,8 @@ public static class LynQueue
                 rec = NextReady(now);
                 if (rec is null) return null;
                 id = rec["id"]!.ToString()!;
-                _handlers.TryGetValue(rec["name"]?.ToString() ?? "", out spec);
+                string name = rec["name"]?.ToString() ?? "";
+                if (!_handlers.TryGetValue(name, out spec) && name == Lyn.Mail.LynMail.QueueJob) spec = new HandlerSpec(Lyn.Mail.LynMail.SendQueued, 3);
                 rec["status"] = "running";
                 rec["attempts"] = Convert.ToInt32(rec["attempts"] ?? 0) + 1;
                 rec["message"] = "Running";

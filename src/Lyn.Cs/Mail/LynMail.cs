@@ -3,6 +3,7 @@ using System.Net.Sockets;
 using System.Text;
 using Lyn.Json;
 using Lyn.Queue;
+using Lyn.Studio;
 
 namespace Lyn.Mail;
 
@@ -24,6 +25,8 @@ public static class LynMail
     {
         private readonly List<Message> _sent = new();
         private readonly object _lock = new();
+        /// <summary>Made by <see cref="Fake"/>, for a test.</summary>
+        internal bool IsFake { get; init; }
         public void Deliver(Message msg) { lock (_lock) _sent.Add(msg); }
         public List<Message> Sent() { lock (_lock) return new List<Message>(_sent); }
         public void Clear() { lock (_lock) _sent.Clear(); }
@@ -40,6 +43,7 @@ public static class LynMail
     {
         private static readonly HttpClient Http = Lyn.Util.OutboundHttp.Create(TimeSpan.FromSeconds(15));
         private readonly string _provider;
+        internal string Provider => _provider;
         private readonly string _apiKey;
         private readonly string _endpoint;
 
@@ -145,15 +149,21 @@ public static class LynMail
             CmdLines(stream, reader, $"RCPT TO:<{Envelope(msg.To)}>", "250");
             CmdLines(stream, reader, "DATA", "354");
 
-            string ct = msg.Html is not null ? "text/html; charset=utf-8" : "text/plain; charset=utf-8";
+            string own = string.Concat(Headers(msg).Select(h => $"{h.Name}: {h.Value}\r\n"));
             string body = DotStuff(msg.Html ?? msg.Text ?? "");
-            string mime = $"From: {msg.From}\r\nTo: {msg.To}\r\nSubject: {msg.Subject}\r\nMIME-Version: 1.0\r\nContent-Type: {ct}\r\n\r\n{body}\r\n.\r\n";
+            string mime = $"From: {msg.From}\r\nTo: {msg.To}\r\nSubject: {msg.Subject}\r\n{own}\r\n{body}\r\n.\r\n";
             byte[] mimeBytes = Encoding.UTF8.GetBytes(mime);
             stream.Write(mimeBytes, 0, mimeBytes.Length);
             stream.Flush();
             Expect(reader, "250");
             try { CmdLines(stream, reader, "QUIT", "221"); } catch { /* ignore */ }
         }
+
+        /// <summary>The headers of the message besides the addresses and the subject.</summary>
+        internal static List<(string Name, string Value)> Headers(Message msg) => new()
+        {
+            ("MIME-Version", "1.0"), ("Content-Type", (msg.Html is not null ? "text/html" : "text/plain") + "; charset=utf-8")
+        };
 
         private static void CheckHeader(string name, string val)
         {
@@ -215,7 +225,7 @@ public static class LynMail
 
     public static ArrayDriver Fake()
     {
-        var arr = new ArrayDriver();
+        var arr = new ArrayDriver { IsFake = true };
         _driver = arr;
         return arr;
     }
@@ -226,8 +236,38 @@ public static class LynMail
         _defaultFrom = "no-reply@localhost";
     }
 
-    public static void Send(string to, string subject, string? html = null, string? text = null, string? from = null) =>
-        _driver.Deliver(new Message(OneAddress(to), from ?? _defaultFrom, subject, html, text));
+    public static void Send(string to, string subject, string? html = null, string? text = null, string? from = null)
+    {
+        var msg = new Message(OneAddress(to), from ?? _defaultFrom, subject, html, text);
+        var driver = _driver;
+        long at = Activity.Now();
+        try { driver.Deliver(msg); }
+        catch (Exception e)
+        {
+            Keep(msg, driver, at, e);
+            throw;
+        }
+        Keep(msg, driver, at, null);
+    }
+
+    /// <summary>For Studio's Sent Mail, in development: <see cref="Activity"/> says when. The mail went out, or failed, whatever
+    /// becomes of this.</summary>
+    private static void Keep(Message msg, IDriver driver, long at, Exception? failed)
+    {
+        if (driver is ArrayDriver { IsFake: true } || Activity.Keeping() is not { } store) return;
+        store.Add(new Activity.Mail(msg.From, msg.To, msg.Subject, msg.Text, msg.Html, Transport(driver),
+            failed is not null ? "failed" : driver is ArrayDriver or LogDriver ? "logged" : "sent", failed?.Message,
+            driver is SmtpDriver ? SmtpDriver.Headers(msg) : Array.Empty<(string, string)>()), at);
+    }
+
+    private static string Transport(IDriver driver) => driver switch
+    {
+        SmtpDriver => "smtp",
+        LogDriver => "log",
+        ArrayDriver => "memory",
+        HttpApiDriver api => api.Provider is "resend" or "postmark" or "mailgun" ? api.Provider : "http",
+        _ => driver.GetType().Name is { } own && own.Contains('<') ? "custom" : driver.GetType().Name
+    };
 
     // "a@x.test, b@y.test" reaches both at a mail API, so a form field could add recipients. A comma or semicolon is
     // only part of one address inside a quoted name: "Doe, Jane" <jane@x.test>
@@ -250,19 +290,24 @@ public static class LynMail
 
     public static string Queue(string to, string subject, string? html = null, string? text = null, string? from = null)
     {
-        LynQueue.Define("lyn:mail", 3, (payload, _) =>
-        {
-            Send(
-                payload.GetValueOrDefault("to")?.ToString() ?? "",
-                payload.GetValueOrDefault("subject")?.ToString() ?? "",
-                payload.GetValueOrDefault("html")?.ToString(),
-                payload.GetValueOrDefault("text")?.ToString(),
-                payload.GetValueOrDefault("from")?.ToString());
-            return true;
-        });
-        return LynQueue.Dispatch("lyn:mail", new Dictionary<string, object?>
+        LynQueue.Define(QueueJob, 3, SendQueued);
+        return LynQueue.Dispatch(QueueJob, new Dictionary<string, object?>
         {
             ["to"] = OneAddress(to), ["from"] = from ?? _defaultFrom, ["subject"] = subject, ["html"] = html, ["text"] = text
         });
+    }
+
+    internal const string QueueJob = "lyn:mail";
+
+    /// <summary>What a queue worker does with a mail of <see cref="Queue"/>, also in a process that has queued none itself.</summary>
+    internal static object? SendQueued(Dictionary<string, object?> payload, LynQueue.JobContext job)
+    {
+        Send(
+            payload.GetValueOrDefault("to")?.ToString() ?? "",
+            payload.GetValueOrDefault("subject")?.ToString() ?? "",
+            payload.GetValueOrDefault("html")?.ToString(),
+            payload.GetValueOrDefault("text")?.ToString(),
+            payload.GetValueOrDefault("from")?.ToString());
+        return true;
     }
 }

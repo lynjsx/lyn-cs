@@ -368,6 +368,12 @@ public static class LynAuth
         || key.EndsWith("_hash", StringComparison.OrdinalIgnoreCase)
         || key.EndsWith("_secret", StringComparison.OrdinalIgnoreCase);
 
+    /// <summary>The account with its id as "id" too, whatever the app calls that column: Lyn's pages look for it there.</summary>
+    internal static Dictionary<string, object?> WithId(Dictionary<string, object?> account) =>
+        account.GetValueOrDefault(IdColumn) is { } id && !id.Equals(account.GetValueOrDefault("id")) ? new(account, StringComparer.Ordinal) { ["id"] = id } : account;
+
+    internal static bool HasAccountsResolver => _accountsResolver is not null;
+
     /// <summary>The stored row of an account, password included; null when there is none.</summary>
     internal static Dictionary<string, object?>? StoredAccount(string id) =>
         AccountRow(id) ?? RegisteredUsersRaw().FirstOrDefault(u => SameId(u, id));
@@ -387,9 +393,9 @@ public static class LynAuth
     private static Dictionary<string, object?>? AccountRow(string id)
     {
         if (id.Length == 0 || !LynDb.HasConnection() || !LynDb.HasTable(TableName)) return null;
-        // PostgreSQL compares a number column with numbers only, and a text column with texts
+        // PostgreSQL compares a number column with numbers only, a text column with texts and a uuid column with uuids
         bool number = long.TryParse(id, out long n) && n.ToString(System.Globalization.CultureInfo.InvariantCulture) == id;
-        foreach (object key in number ? new object[] { n, id } : new object[] { id })
+        foreach (object key in number ? new object[] { n, id } : Guid.TryParseExact(id, "D", out var guid) ? new object[] { guid, id } : new object[] { id })
         {
             try
             {

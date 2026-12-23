@@ -30,7 +30,7 @@ public static partial class LynDb
     /// <summary>One statement a request ran: Rows are those it read (0 for a write), Time is in Unix seconds.</summary>
     public sealed record QueryRecord(string Connection, string Sql, IReadOnlyList<object?> Bindings, int Rows, double DurationMs, double Time);
 
-    private const int MaxRecorded = 200;
+    private const int MaxRecorded = 200, MaxRecordedSql = 100_000;
     private static readonly AsyncLocal<List<QueryRecord>?> Recording = new();
 
     /// <summary>Notes the statements of this flow of execution (the first 200) in <paramref name="into"/>; null stops.</summary>
@@ -53,15 +53,43 @@ public static partial class LynDb
         {
             lock (log)
                 if (log.Count < MaxRecorded)
-                    log.Add(new QueryRecord(NameOf(on), sql, parameters?.ToArray() ?? Array.Empty<object?>(), rows, clock.Elapsed.TotalMilliseconds, at));
+                    log.Add(new QueryRecord(NameOf(on), sql.Length > MaxRecordedSql ? sql[..MaxRecordedSql] + "…" : sql, parameters?.ToArray() ?? Array.Empty<object?>(), rows, clock.Elapsed.TotalMilliseconds, at));
         }
     }
 
     private static string NameOf(Conn conn) =>
         Connections.FirstOrDefault(e => ReferenceEquals(e.Value, conn)).Key ?? "default"; // made with new Conn(), or replaced since
 
+    /// <summary>Every connection of the app, and which database it is where that is known without opening it.</summary>
+    internal static List<(string Name, SqlDialect? Dialect)> Registered() => Factories.Keys.Union(Connections.Keys, StringComparer.Ordinal)
+        .Select(name => (name, Connections.TryGetValue(name, out var open) ? open.Dialect : Dialects.TryGetValue(name, out var said) ? said : (SqlDialect?)null)).ToList();
+
+    /// <summary>The connections with a transaction that this flow of execution has open.</summary>
+    internal static List<Conn> OpenTransactions() => Connections.Values.Where(c => c.InTransaction).ToList();
+
+    /// <summary>Rolls back what a task left open (with a raw BEGIN): the app's own later writes would end up in it.</summary>
+    internal static void RollBackAllBut(List<Conn> before)
+    {
+        foreach (var c in OpenTransactions().Except(before)) c.RollBackOpen();
+    }
+
     public sealed partial class Conn
     {
+        /// <summary>Opens it, when a driver has it and it isn't yet.</summary>
+        internal void Open()
+        {
+            if (_ado is not null && _ado.State != ConnectionState.Open) WithAdo(() => { if (_ado.State != ConnectionState.Open) _ado.Open(); return true; });
+        }
+
+        /// <summary>As <see cref="HasTable"/>, but a database that doesn't answer is an error, not one without tables.</summary>
+        internal bool TableIsThere(string table) => HasTable(table)
+            || QueryOne(Dialect == SqlDialect.Sqlite ? "SELECT name FROM sqlite_master WHERE type='table' AND name = ?;" : CatalogSql("tables") + " AND table_name = ?;", new object?[] { table }) is not null;
+
+        internal void RollBackOpen()
+        {
+            if (_tx.Value is { Depth: > 0 } open) RollbackOuter(open);
+        }
+
         private static readonly Regex WritesRowsRe = new(@"\A(?:\s|--[^\n]*(?:\n|\z)|/\*.*?\*/)*(?:INSERT|UPDATE|DELETE|REPLACE|WITH)\b",
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Singleline | RegexOptions.Compiled);
 
@@ -88,7 +116,14 @@ public static partial class LynDb
         /// <summary>The tables of the database by name, whatever they are called (not SQLite's own, sqlite_*).</summary>
         public List<string> TableNames()
         {
-            var rows = QueryRows(Dialect == SqlDialect.Sqlite ? "SELECT name FROM sqlite_master WHERE type = 'table';" : CatalogSql("tables") + ";");
+            var rows = QueryRows(Dialect switch
+            {
+                SqlDialect.Sqlite => "SELECT name FROM sqlite_master WHERE type = 'table';",
+                // All that a statement finds without naming a schema: the search_path can hold several
+                SqlDialect.Postgres => "SELECT c.relname AS name FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace"
+                    + " WHERE c.relkind IN ('r', 'p') AND n.nspname = ANY (current_schemas(false)) AND pg_catalog.pg_table_is_visible(c.oid);",
+                _ => CatalogSql("tables") + ";"
+            });
             return rows.Select(r => Convert.ToString(r.GetValueOrDefault("name"), CultureInfo.InvariantCulture) ?? "")
                 .Where(n => n.Length > 0 && (Dialect != SqlDialect.Sqlite || !n.StartsWith("sqlite_", StringComparison.OrdinalIgnoreCase)))
                 .OrderBy(n => n, StringComparer.Ordinal).ToList();
@@ -115,7 +150,7 @@ public static partial class LynDb
                     JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
                     LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = c.oid AND d.adnum = a.attnum
                     LEFT JOIN pg_catalog.pg_index i ON i.indrelid = c.oid AND i.indisprimary AND a.attnum = ANY (i.indkey)
-                    WHERE n.nspname = current_schema() AND c.relname = ? AND c.relkind IN ('r', 'p') ORDER BY a.attnum;
+                    WHERE pg_catalog.pg_table_is_visible(c.oid) AND c.relname = ? AND c.relkind IN ('r', 'p') ORDER BY a.attnum;
                     """,
                 SqlDialect.MySql => """
                     SELECT column_name AS name, column_type AS type, CASE WHEN is_nullable = 'YES' THEN 1 ELSE 0 END AS nullable,

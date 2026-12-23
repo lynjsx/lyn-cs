@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Text;
 using Lyn.Compiler;
 using Lyn.Json;
@@ -11,14 +12,16 @@ namespace Lyn.Studio;
 /// Runs the demo of a component from the online registry, which is somebody else's code: never in the dev server's own
 /// process, but in a .NET process of its own, which ends after it. What holds it back:
 ///
+/// - the system's own sandbox: no network, no file written, and of the developer's files it sees none. That is sandbox-exec on
+///   macOS, where it can't start another program either, and bubblewrap (bwrap) on Linux. Where there is neither, as on
+///   Windows, the demo isn't run, and Studio says why;
 /// - what it may use is a list (<see cref="DemoCode"/>), checked before any of it is loaded: no files, network, programs,
 ///   environment, reflection or native code;
 /// - the process gets no value of .env and no other setting of the app, only the few environment variables .NET needs, and a
 ///   temporary folder of its own as home and working folder, deleted afterwards;
-/// - time, memory and output are limited, and it can write no file: its page comes through a pipe;
-/// - on macOS the system's sandbox takes network, other programs and the developer's files away as well.
+/// - time, memory and output are limited, and its page comes through a pipe.
 ///
-/// These are layers, not a container: Studio asks before it runs the code of another repository. The page is shown in a
+/// These are layers, not a virtual machine: Studio asks before it runs the code of another repository. The page is shown in a
 /// sandboxed frame.
 /// </summary>
 internal static class RemoteDemo
@@ -26,7 +29,11 @@ internal static class RemoteDemo
     /// <summary>For the whole process, .NET's start and the compiler included; the demo's own code gets <see cref="OwnSeconds"/>.</summary>
     private const int Seconds = 30, OwnSeconds = 10;
     private const int MaxBytes = 4 * 1024 * 1024, HeapMb = 400, Kept = 16;
-    private const string MacSandbox = "/usr/bin/sandbox-exec", Failed = "[lyn-demo] ", Program = "LynDemo";
+    /// <summary>The programs that put another one in a sandbox, by their full names: not whatever PATH finds first.</summary>
+    internal const string MacSandbox = "/usr/bin/sandbox-exec", LinuxSandbox = "/usr/bin/bwrap";
+    internal const string NoSandbox = "Demos of online components aren't run on this system: they are other people's code, and it has no sandbox that Studio can use to keep them "
+        + "from your files and the network. On Linux, install bubblewrap (" + LinuxSandbox + "); on Windows, use WSL. The preview shows the source, and the component can be installed all the same";
+    private const string Failed = "[lyn-demo] ", Program = "LynDemo";
     /// <summary>The environment variables passed on: what a .NET process needs, nothing that could hold a secret.</summary>
     private static readonly string[] PassedOn = { "PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "SystemRoot", "SystemDrive", "windir", "PATHEXT", "ComSpec" };
 
@@ -52,8 +59,22 @@ internal static class RemoteDemo
         }
     }
 
-    internal static string Run(string title, string component, string demo, TimeSpan limit, int maxBytes)
+    /// <summary>The sandbox of the system, the first of the two (macOS) or the second (Linux); null when it has none.</summary>
+    internal static string? Sandbox(OSPlatform os, string mac = MacSandbox, string linux = LinuxSandbox)
     {
+        string? program = os == OSPlatform.OSX ? mac : os == OSPlatform.Linux ? linux : null;
+        return program is not null && File.Exists(program) && (OperatingSystem.IsWindows() || (File.GetUnixFileMode(program) & UnixFileMode.OtherExecute) != 0) ? program : null;
+    }
+
+    internal static OSPlatform ThisSystem => OperatingSystem.IsMacOS() ? OSPlatform.OSX : OperatingSystem.IsLinux() ? OSPlatform.Linux : OSPlatform.Windows;
+
+    internal static string? Sandbox() => Sandbox(ThisSystem);
+
+    internal static string Run(string title, string component, string demo, TimeSpan limit, int maxBytes) => Run(title, component, demo, limit, maxBytes, Sandbox());
+
+    internal static string Run(string title, string component, string demo, TimeSpan limit, int maxBytes, string? sandbox)
+    {
+        if (sandbox is null) throw new InvalidOperationException(NoSandbox);
         _program ??= RoslynCompiler.CompileProgram(Program, $$"""
             using System.Reflection;
             [assembly: AssemblyVersion("1.0.0.0")]
@@ -74,25 +95,11 @@ internal static class RemoteDemo
             File.WriteAllText(Path.Combine(ui, "component.lyncs"), component);
             File.WriteAllText(Path.Combine(ui, "demo.lyncs"), demo);
             File.WriteAllText(Path.Combine(dir, "title.txt"), title);
-            string program = Path.Combine(dir, Program + ".dll");
-            File.WriteAllBytes(program, _program);
-            File.Copy(Framework, Path.Combine(dir, "Lyn.Cs.dll"));
-            File.WriteAllText(Path.Combine(dir, Program + ".runtimeconfig.json"), LynJson.Stringify(new Dictionary<string, object?>
-            {
-                ["runtimeOptions"] = new Dictionary<string, object?>
-                {
-                    ["framework"] = new Dictionary<string, object?> { ["name"] = "Microsoft.NETCore.App", ["version"] = Environment.Version.ToString() },
-                    ["configProperties"] = new Dictionary<string, object?>
-                    {
-                        ["System.GC.HeapHardLimit"] = HeapMb * 1024 * 1024,
-                        ["System.GC.Concurrent"] = false,
-                        ["System.Runtime.TieredPGO"] = false
-                    }
-                }
-            }));
-
-            var psi = Command(dir, program);
-            var (code, page, said) = Watch(psi, limit, maxBytes);
+            string program = Prepared(dir, _program);
+            var (code, page, said) = Watch(Command(ThisSystem, sandbox, DotnetProgram(), dir, program), limit, maxBytes);
+            // Ubuntu 24.04 keeps programs without a profile of their own from making namespaces
+            if (code != 0 && said.StartsWith("bwrap: ", StringComparison.Ordinal))
+                throw new InvalidOperationException("Demos of online components run in bubblewrap, and this system doesn't let it start: " + Problem(said, dir));
             if (code != 0) throw new InvalidOperationException("The demo doesn't run: " + Problem(said, dir));
             if (page.Length == 0) throw new InvalidOperationException("The demo doesn't run: it ended without a page");
             return page;
@@ -103,15 +110,42 @@ internal static class RemoteDemo
         }
     }
 
-    internal static ProcessStartInfo Command(string dir, string program)
+    /// <summary>Puts a program into <paramref name="dir"/>, with the library and the settings of its runtime. Returns its path.</summary>
+    internal static string Prepared(string dir, byte[] assembly)
     {
-        string dotnet = DotnetProgram();
-        var command = new List<string>();
-        if (!OperatingSystem.IsWindows())
+        string program = Path.Combine(dir, Program + ".dll");
+        File.WriteAllBytes(program, assembly);
+        File.Copy(Framework, Path.Combine(dir, "Lyn.Cs.dll"));
+        File.WriteAllText(Path.Combine(dir, Program + ".runtimeconfig.json"), LynJson.Stringify(new Dictionary<string, object?>
         {
-            // No core dump, and no file it could write to: what it makes comes through the pipe
-            command.AddRange(new[] { "/bin/sh", "-c", "ulimit -c 0; ulimit -f 0; exec \"$@\"", "sh" });
-            if (OperatingSystem.IsMacOS() && File.Exists(MacSandbox)) command.AddRange(new[] { MacSandbox, "-p", MacProfile(dir, dotnet) });
+            ["runtimeOptions"] = new Dictionary<string, object?>
+            {
+                ["framework"] = new Dictionary<string, object?> { ["name"] = "Microsoft.NETCore.App", ["version"] = Environment.Version.ToString() },
+                ["configProperties"] = new Dictionary<string, object?>
+                {
+                    ["System.GC.HeapHardLimit"] = HeapMb * 1024 * 1024,
+                    ["System.GC.Concurrent"] = false,
+                    ["System.Runtime.TieredPGO"] = false
+                }
+            }
+        }));
+        return program;
+    }
+
+    /// <summary>Starts <paramref name="program"/>, a .dll in <paramref name="dir"/>, in <paramref name="sandbox"/>, the program that the system <paramref name="os"/> has for it.</summary>
+    internal static ProcessStartInfo Command(OSPlatform os, string sandbox, string dotnet, string dir, string program)
+    {
+        // On both no core dump, and no file grows: what it makes comes through the pipe
+        string[] limits = { "/bin/sh", "-c", "ulimit -c 0; ulimit -f 0; exec \"$@\"", "sh" };
+        var command = new List<string>();
+        if (os == OSPlatform.OSX) command.AddRange(limits.Concat(new[] { sandbox, "-p", MacProfile(dir, dotnet) }));
+        else
+        {
+            // Nothing of the system is there but what is named: the programs, .NET and the demo, all read-only
+            command.AddRange(new[] { sandbox, "--unshare-all", "--die-with-parent", "--new-session", "--proc", "/proc", "--dev", "/dev" });
+            foreach (string path in new[] { "/usr", "/bin", "/lib", "/lib32", "/lib64", "/libx32", "/etc/ld.so.cache", "/etc/localtime", Path.GetDirectoryName(dotnet)!, dir })
+                command.AddRange(new[] { "--ro-bind-try", path, path });
+            command.AddRange(new[] { "--chdir", dir }.Concat(limits));
         }
         command.AddRange(new[] { dotnet, "exec", program, dir });
         var psi = new ProcessStartInfo(command[0]) { WorkingDirectory = dir, UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true, RedirectStandardInput = true };
@@ -131,7 +165,7 @@ internal static class RemoteDemo
     /// The dotnet program that this process's own runtime belongs to (&lt;root&gt;/shared/Microsoft.NETCore.App/&lt;version&gt;/), or the
     /// one it was started with.
     /// </summary>
-    private static string DotnetProgram()
+    internal static string DotnetProgram()
     {
         string name = OperatingSystem.IsWindows() ? "dotnet.exe" : "dotnet";
         string root = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(typeof(object).Assembly.Location) ?? "/", "..", "..", ".."));
@@ -145,11 +179,19 @@ internal static class RemoteDemo
     internal static string MacProfile(string dir, string dotnet)
     {
         static string Quote(string path) => "\"" + path.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"";
-        var read = new[] { "/System", "/usr", "/opt", "/Library/Apple", "/private/etc/localtime", "/private/var/db/timezone", "/dev", Path.GetDirectoryName(dotnet)!, dir };
+        // (/System/Volumes/Data would be everything once more)
+        var read = new List<string> { "/System/Library", "/System/Cryptexes", "/System/Volumes/Preboot", "/usr/lib", "/usr/share", "/Library/Apple", "/private/etc/localtime", "/private/var/db/timezone",
+            "/dev", Path.GetDirectoryName(dotnet)!, dir };
+        // Homebrew's .NET uses libraries of other packages
+        int brew = dotnet.IndexOf("/Cellar/", StringComparison.Ordinal);
+        if (brew > 0) read.AddRange(new[] { dotnet[..brew] + "/Cellar", dotnet[..brew] + "/opt" });
         return $"""
             (version 1)
             (allow default)
             (deny network*)
+            (deny mach-lookup)
+            (allow mach-lookup (global-name "com.apple.cfprefsd.daemon"))
+            (deny signal (target others))
             (deny process-fork)
             (deny process-exec*)
             (allow process-exec* (literal {Quote(dotnet)}))
@@ -161,7 +203,7 @@ internal static class RemoteDemo
     }
 
     /// <summary>The path without symbolic links: macOS's temporary folder is one, and its sandbox compares real paths.</summary>
-    private static string RealPath(string path)
+    internal static string RealPath(string path)
     {
         string full = Path.GetFullPath(path), real = Path.GetPathRoot(full)!;
         foreach (string part in full[real.Length..].Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries))

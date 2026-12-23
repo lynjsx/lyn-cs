@@ -192,6 +192,7 @@ public static class LynCli
         }
         // In development every app has a console; one that the startup class configured keeps its guard and title
         if (enableAdmin && app.AdminPanel is null) app.Admin();
+        if (OtherServer(host, port) is { } other) stderr.WriteLine(other);
         using var server = new DevServer(app, host, port);
         try { server.Start(); }
         catch (System.Net.Sockets.SocketException e)
@@ -239,6 +240,25 @@ public static class LynCli
         workerThread?.Join(TimeSpan.FromSeconds(30));
         server.Stop();
         return 0;
+    }
+
+    /// <summary>
+    /// macOS lets a server listen on 127.0.0.1 while another program has the port on all addresses, or on [::1]: a browser may
+    /// then get that one's pages at localhost.
+    /// </summary>
+    internal static string? OtherServer(string host, int port)
+    {
+        if (port == 0 || host is not ("127.0.0.1" or "localhost" or "::1")) return null;
+        foreach (var at in new[] { System.Net.IPAddress.Loopback, System.Net.IPAddress.IPv6Loopback })
+        {
+            try
+            {
+                using var probe = new System.Net.Sockets.Socket(at.AddressFamily, System.Net.Sockets.SocketType.Stream, System.Net.Sockets.ProtocolType.Tcp);
+                if (probe.ConnectAsync(at, port).Wait(300)) return $"WARNING: another program answers at port {port} already, and http://localhost:{port} may lead to it. Use another --port.";
+            }
+            catch (Exception e) when (e is AggregateException or System.Net.Sockets.SocketException) { /* nobody there */ }
+        }
+        return null;
     }
 
     private static int PortNumber(string text, string flag) =>
@@ -746,6 +766,7 @@ public static class LynCli
         var app = LoadApp(dir, stderr);
         if (app is null) return 1;
         using var project = app.Project;
+        Lyn.Studio.Activity.WorkerStarts(app.Config.CacheDir);
         bool once = flags.ContainsKey("once");
         bool stopWhenEmpty = once || flags.ContainsKey("stop-when-empty");
         int maxJobs = once ? 1 : IntFlag(flags, "max-jobs", 0);
@@ -807,16 +828,40 @@ public static class LynCli
         using var project = app.Project;
         var tasks = LynSchedule.Tasks();
         if (tasks.Count == 0) stdout.WriteLine("No scheduled tasks.");
-        foreach (var t in tasks) stdout.WriteLine($"  {t.Expression,-16} {t.Name}");
+        foreach (var t in tasks) stdout.WriteLine($"  {t.Expression,-16} {t.Name}{(t.Problem is { } problem ? $"  (never runs: {problem})" : "")}");
         return 0;
     }
 
     private static int CmdScheduleRun(string[] args, TextWriter stdout, TextWriter stderr)
     {
-        var app = LoadApp(DirAndFlags(args).Dir, stderr);
+        var (dir, flags) = DirAndFlags(args);
+        if (flags.TryGetValue("studio", out string? one)) return RunForStudio(one, dir, stderr); // Studio's Run now
+        var app = LoadApp(dir, stderr);
         if (app is null) return 1;
         using var project = app.Project;
+        Lyn.Studio.Activity.WorkerStarts(app.Config.CacheDir);
         return RunDueOnce(stdout, DateTimeOffset.UtcNow);
+    }
+
+    private static int RunForStudio(string file, string dir, TextWriter stderr)
+    {
+        LynApp? app = null;
+        try
+        {
+            return Lyn.Studio.StudioActivity.RunOne(file, dir, () =>
+            {
+                var why = new StringWriter();
+                app = LoadApp(dir, why);
+                if (app is null)
+                {
+                    stderr.Write(why);
+                    return Lyn.Studio.Mask.Message(why.ToString().Trim());
+                }
+                Lyn.Studio.Activity.WorkerStarts(app.Config.CacheDir);
+                return null;
+            });
+        }
+        finally { app?.Project.Dispose(); }
     }
 
     private static int RunDueOnce(TextWriter stdout, DateTimeOffset at)
@@ -837,6 +882,7 @@ public static class LynCli
         var app = LoadApp(dir, stderr);
         if (app is null) return 1;
         using var project = app.Project;
+        Lyn.Studio.Activity.WorkerStarts(app.Config.CacheDir);
         if (flags.ContainsKey("once")) return RunDueOnce(stdout, DateTimeOffset.UtcNow);
         using var stop = new CancellationTokenSource();
         ConsoleCancelEventHandler onCancel = (_, e) => { e.Cancel = true; stop.Cancel(); };
