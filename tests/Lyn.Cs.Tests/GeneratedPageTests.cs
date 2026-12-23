@@ -25,7 +25,7 @@ public static class GeneratedPageTests
         }
         """;
 
-    public static void Run() => Suite("Generated pages and .env (v0.8.2)", () =>
+    public static void Run() => Suite("Generated pages and .env (v0.8.3)", () =>
     {
         Test("make:crud: the page and its functions send the page's own columns only", OwnColumns);
         LynReset.All();
