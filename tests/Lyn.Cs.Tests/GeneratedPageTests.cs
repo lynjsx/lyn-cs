@@ -147,12 +147,12 @@ public static class GeneratedPageTests
         AssertTrue(LynJson.Exact((Dictionary<string, object?>?)null) is null);
     }
 
-    private static string? Read(string text, string key)
+    private static string? Read(string text, string key, System.Text.Encoding? encoding = null)
     {
         string file = Path.Combine(MakeTempDir("lyncs_env_"), ".env");
         try
         {
-            File.WriteAllText(file, text);
+            File.WriteAllText(file, text, encoding ?? new System.Text.UTF8Encoding(false));
             LynEnv.Reset();
             LynEnv.Load(file);
             return LynEnv.LoadedValue(key);
@@ -170,6 +170,16 @@ public static class GeneratedPageTests
         {
             AssertEqual("production", Read("\uFEFF" + line + "\nNEXT=1\n", "APP_ENV"), line);
             AssertTrue(LynConfig.IsProductionEnv(), line);
+        }
+        // Each by itself: a plain comment, export, Windows line endings, and a letter that isn't UTF-8 (é in Latin-1)
+        foreach (string text in new[]
+        {
+            "APP_ENV=production # x", "export APP_ENV=production", "\uFEFFAPP_ENV=production", "A=1\r\nAPP_ENV=production\r\nB=1\r\n", "A=1\r\nAPP_ENV=\"production\" # x\r\nB=1\r\n",
+            "NAME=Caf\u00E9\nAPP_ENV=production\n", "NAME=\"Caf\u00E9\"\nAPP_ENV=\"production\" # Caf\u00E9\n"
+        })
+        {
+            AssertEqual("production", Read(text, "APP_ENV", text.Contains('\u00E9') ? System.Text.Encoding.Latin1 : null), text);
+            AssertTrue(LynConfig.IsProductionEnv(), text);
         }
     }
 
