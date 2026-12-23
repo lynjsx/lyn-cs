@@ -719,7 +719,7 @@ public static class StudioContractTests
             Same(1, Value(t.Rpc("listBooks", "", "id; DROP TABLE books", "x", 0, 99999).AssertOk().Json(), "result", "total"), "odd arguments do nothing");
             Same("Dune Messiah", Value(t.Rpc("updateBook", "1", Map(("title", "Dune Messiah"))).AssertOk().Json(), "result", "title"), "changed");
             Same(true, t.Rpc("deleteBook", "1").AssertOk().Json()["result"], "deleted");
-            Same(false, t.Rpc("deleteBook", "1").AssertOk().Json()["result"], "once");
+            t.Rpc("deleteBook", "1").AssertStatus(404); // once
             AssertEqual(401, t.Get("/user_notes").Status);
             AssertEqual(401, t.Rpc("listUserNotes").Status);
 

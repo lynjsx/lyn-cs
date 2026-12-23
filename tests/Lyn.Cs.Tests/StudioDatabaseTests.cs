@@ -200,7 +200,7 @@ public static class StudioDatabaseTests
         AssertTrue(Guid.TryParse(id, out _), id);
         Same("blue", Value(t.Rpc("updateTag", id, Map(("name", "blue"))).AssertOk().Json(), "result", "name"), "changed");
         Same(true, t.Rpc("deleteTag", id).AssertOk().Json()["result"], "deleted");
-        Same(false, t.Rpc("deleteTag", "not a uuid").AssertOk().Json()["result"], "an id that can't be one");
+        t.Rpc("deleteTag", "not a uuid").AssertStatus(404); // an id that can't be one
 
         // Accounts whose ids are uuids: signed in again from their session
         db.Execute("CREATE TABLE users (id UUID PRIMARY KEY, email TEXT, username TEXT, name TEXT, password TEXT);");
