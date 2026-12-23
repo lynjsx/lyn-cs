@@ -90,7 +90,9 @@ LynSchedule.Command(
 ).PreventOverlap();
 ```
 
-A `Command` task **fails** when the program is missing, exits with a non-zero code, or runs past `timeoutSeconds` (Lyn then kills it and everything it started). The error names the task and includes the first part of the program's error output.
+A `Command` task **fails** when the program is missing, exits with a non-zero code, or runs past `timeoutSeconds` (Lyn then kills it and everything it started). The error names the task and includes the first part of the program's error output. When the program itself ends but leaves another one running in the background, the task has ended too: Lyn doesn't wait for that one, and doesn't stop it.
+
+`fileName` is looked up on `PATH`; a program that isn't there is looked for in the folder the app runs in.
 
 > **Best Practice:** For tasks that take more than a few seconds or talk to external APIs (sending emails, generating reports, calling webhooks), use `LynSchedule.Job(...)` to enqueue a durable `LynQueue` job instead of blocking the scheduler loop. That way you automatically get retries, exponential backoff, and dead-letter visibility!
 
@@ -114,7 +116,7 @@ List<string> ranNames = LynSchedule.RunDue(mondayMorning);
 IReadOnlyList<string> failed = LynSchedule.LastFailures;      // tasks that threw in that RunDue
 ```
 
-`RunDue` keeps going when one task throws or has an expression that can't be read: it logs the error to stderr, runs the remaining tasks, and lists the failed names in `LynSchedule.LastFailures`. It returns only the names of tasks that finished.
+`RunDue` keeps going when one task throws or has a time that can't be read: it logs the error to stderr, runs the remaining tasks, and lists the failed names in `LynSchedule.LastFailures`. It returns only the names of tasks that finished.
 
 ---
 
@@ -123,8 +125,10 @@ IReadOnlyList<string> failed = LynSchedule.LastFailures;      // tasks that thre
 A cron entry like `30 2 * * *` means "02:30 on the clock", so Lyn has to know **which** clock. It uses, in this order:
 
 1. `LynSchedule.UseTimeZone("Europe/Berlin")` or `LynSchedule.TimeZone = ...` in your startup code,
-2. the `LYN_SCHEDULE_TZ` environment variable (for example `LYN_SCHEDULE_TZ=America/New_York`; IANA or Windows zone ids; an unknown id throws),
+2. the `LYN_SCHEDULE_TZ` environment variable (for example `LYN_SCHEDULE_TZ=America/New_York`; IANA or Windows zone ids),
 3. otherwise the machine's local time zone.
+
+With a zone that doesn't exist, no task runs, because it would run at another hour than you asked for. The app itself starts and goes on: each `RunDue` reports every task as failed with `unknown time zone '...'`, and Studio's **Schedules** and `lyncs schedule:list` show it at each task. Reading `LynSchedule.TimeZone` throws an `InvalidOperationException` then.
 
 ```csharp
 // Startup: run "02:30" and "09:00" entries on New York time, wherever the server is
@@ -203,8 +207,8 @@ Example Linux/macOS `crontab` entry:
 **My `Weekly` task ran on Tuesday instead of Monday**
 `DayOfWeek` in .NET and standard cron starts at `0 = Sunday`, so `1 = Monday`, `2 = Tuesday`, ..., `6 = Saturday`.
 
-**`DailyAt("backup", "2:30 PM", ...)` throws `FormatException`**
-`DailyAt` and `Weekly` expect 24-hour `"HH:mm"` strings (for example `"14:30"` or `"02:30"`).
+**`DailyAt("backup", "2:30 PM", ...)` never runs**
+`DailyAt` and `Weekly` expect 24-hour `"HH:mm"` strings (for example `"14:30"` or `"02:30"`). With anything else the task never runs, and it is reported like an expression that can't be read (see below).
 
 **`the scheduled task '...' never runs` on stderr**
 `LynSchedule` uses standard 5-field Unix cron (`minute hour day month dow`), in numbers. An expression that can't be read (6 fields, `0 25 * * *`, `MON`) matches no time: its task never runs, `RunDue` and `lyncs schedule:run` report it as failed, and Studio's **Schedules** says what is wrong with it. The other tasks run.

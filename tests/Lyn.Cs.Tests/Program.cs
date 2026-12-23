@@ -35,6 +35,7 @@ foreach (var (name, run) in new (string, Action)[]
     ("StudioConnectionsTests", StudioConnectionsTests.Run),
     ("SqlPlaceholdersTests", SqlPlaceholdersTests.Run),
     ("StudioActivityTests", StudioActivityTests.Run),
+    ("ErrorDetailsTests", ErrorDetailsTests.Run),
     ("StudioContractTests", StudioContractTests.Run),
     ("AdminContractTests", AdminContractTests.Run),
     ("SharedPagesTests", SharedPagesTests.Run),

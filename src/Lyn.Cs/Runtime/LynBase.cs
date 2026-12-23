@@ -74,6 +74,13 @@ public abstract class LynBase
     protected static LynNode renderComponent(string name, Dictionary<string, object?> props) =>
         LynProject.RenderActiveComponent(name, props);
 
+    protected static LynNode renderComponent(MarkupPlace before, string name, Dictionary<string, object?> props)
+    {
+        var node = LynProject.RenderActiveComponent(name, props);
+        LynSourceMap.Render(before);
+        return node;
+    }
+
     protected static string _esc(object? val)
     {
         if (val is null or bool) return "";
@@ -99,14 +106,34 @@ public abstract class LynBase
     /// <summary>A condition the server decides for the browser's code; null when it fails (as it would have when that code ran here).</summary>
     protected static bool? _decide(Func<bool?> cond)
     {
+        var before = LynSourceMap.Render(default);
         try { return cond(); }
         catch (Exception) { return null; }
+        finally { LynSourceMap.Render(before); }
     }
 
     /// <summary>Notes that html, which marks something the browser updates, was rendered.</summary>
     protected static string _seen(HashSet<string> seen, string mark, string html)
     {
         seen.Add(mark);
+        return html;
+    }
+
+    /// <summary>Says which line of the .lyncs file is rendered next, and gives what it was before; the call it is an argument of puts that back.</summary>
+    protected static MarkupPlace _at(int line, string cls, [System.Runtime.CompilerServices.CallerMemberName] string member = "") =>
+        LynSourceMap.Render(new MarkupPlace(cls, member, line));
+
+    /// <summary>A value that was read at a line of markup (see <see cref="_at"/>).</summary>
+    protected static object? _was(MarkupPlace before, object? val)
+    {
+        LynSourceMap.Render(before);
+        return val;
+    }
+
+    protected static string _renderChild(MarkupPlace before, object? val)
+    {
+        string html = _renderChild(val);
+        LynSourceMap.Render(before);
         return html;
     }
 
@@ -164,8 +191,37 @@ public abstract class LynBase
     /// value's own comes twice.</summary>
     protected static string _areaText(object? val)
     {
-        string text = val is null or false ? "" : _esc(val);
+        string text = _esc(_valueText(val));
         return text.StartsWith('\n') || text.StartsWith('\r') ? "\n" + text : text;
+    }
+
+    /// <summary>A value={...} as the browser's code writes it: true is 1.</summary>
+    private static string _valueText(object? val) =>
+        val is true ? "1" : val is null or false ? "" : Convert.ToString(val, CultureInfo.InvariantCulture) ?? "";
+
+    private static readonly Regex OptionRe = new(@"<option\b([^>]*)>(.*?)(?=</option>|<option\b|</select>|</optgroup>|\z)", RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.Singleline);
+    private static readonly Regex SelectedRe = new(@"\sselected(?:=""[^""]*"")?(?=[\s>/]|\z)", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    private static readonly Regex OptionValueRe = new(@"\svalue=""([^""]*)""", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    private static readonly Regex TagRe = new("<[^>]*>", RegexOptions.Compiled);
+
+    /// <summary>What stands in a &lt;select value={...}&gt;: the option of that value is marked (each one of them, for a list), no other.</summary>
+    protected static string _options(object? val, string html)
+    {
+        bool many = val is IEnumerable and not string;
+        var wanted = many ? ((IEnumerable)val!).Cast<object?>().Select(_valueText).ToList() : new List<string> { _valueText(val) };
+        bool found = false;
+        return OptionRe.Replace(html, m =>
+        {
+            string attrs = SelectedRe.Replace(m.Groups[1].Value, "");
+            var own = OptionValueRe.Match(attrs);
+            string value = System.Net.WebUtility.HtmlDecode(own.Success ? own.Groups[1].Value : TagRe.Replace(m.Groups[2].Value, "").Trim());
+            if ((many || !found) && wanted.Contains(value))
+            {
+                found = true;
+                attrs += " selected";
+            }
+            return $"<option{attrs}>{m.Groups[2].Value}";
+        });
     }
 
     protected static string _renderAttr(string name, object? val)
@@ -232,7 +288,7 @@ public abstract class LynBase
     protected static Dictionary<string, object?> _liveSpec(string channel, string? rpc, List<object?>? args)
     {
         var ctx = ComponentContext.Current;
-        long cur = ctx is not null ? ctx.LiveHub.Cursor : LiveHub.Global.Cursor;
+        long cur = ctx?.LiveFrom ?? LiveHub.Global.Cursor;
         return new Dictionary<string, object?>(StringComparer.Ordinal)
         {
             ["channels"] = new List<object?> { channel },
@@ -245,7 +301,7 @@ public abstract class LynBase
     protected static Dictionary<string, object?> _liveSpecMany(List<string> tracked, string fallbackChannel, string? rpc, List<object?>? args)
     {
         var ctx = ComponentContext.Current;
-        long cur = ctx is not null ? ctx.LiveHub.Cursor : LiveHub.Global.Cursor;
+        long cur = ctx?.LiveFrom ?? LiveHub.Global.Cursor;
         var chs = tracked.Count > 0
             ? tracked.Cast<object?>().ToList()
             : new List<object?> { fallbackChannel };

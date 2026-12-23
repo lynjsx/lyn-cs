@@ -277,9 +277,17 @@ public static class Permissions
 
     private static ArgumentException NoGroup(object id) => new($"User group #{id} not found.");
 
+    private static readonly string[] AllTables = { TablePermissions, TableRoles, TableRolePermissions, TableGroups, TableGroupMembers, TableGroupRoles, TableUserRoles };
+
     public static void EnsureTables()
     {
-        if (!UseDb() || (_tablesEnsured && HasTables())) return;
+        if (!UseDb()) return;
+        // A user of the database who may change rows but not make tables: PostgreSQL refuses CREATE TABLE IF NOT EXISTS too
+        if (_tablesEnsured ? HasTables() : AllTables.All(t => LynDb.HasTable(t)))
+        {
+            _tablesEnsured = true;
+            return;
+        }
         var conn = LynDb.Connection();
         // Through the schema builder: the same tables on SQLite, PostgreSQL, MySQL and SQL Server
         LynDb.Schema.Create(conn, TablePermissions, t => t.Id().String("perm_key", 190).String("label", 190, defaultVal: "")
@@ -940,7 +948,7 @@ public static class Permissions
     private static List<int> DbUserRoleIds(object user)
     {
         var ids = new HashSet<int>();
-        string? uid = ExtractField(user, LynAuth.IdColumn)?.ToString() ?? ExtractField(user, "id")?.ToString();
+        string? uid = LynAuth.IdOf(user)?.ToString();
         if (!string.IsNullOrEmpty(uid))
         {
             foreach (var r in LynDb.Table(TableUserRoles).Where("user_id", uid).Get())
@@ -966,7 +974,7 @@ public static class Permissions
     private static HashSet<int> MemUserRoleIds(object user)
     {
         var ids = new HashSet<int>();
-        string? uid = ExtractField(user, LynAuth.IdColumn)?.ToString() ?? ExtractField(user, "id")?.ToString();
+        string? uid = LynAuth.IdOf(user)?.ToString();
         if (!string.IsNullOrEmpty(uid))
         {
             if (MemUserRoles.TryGetValue(uid, out var direct)) foreach (int r in direct) ids.Add(r);
@@ -1002,22 +1010,27 @@ public static class Permissions
     private static List<string> NormalizeList(IEnumerable<string> list) =>
         list.Select(NormalizeKey).Where(k => k.Length > 0).Distinct(StringComparer.Ordinal).OrderBy(x => x, StringComparer.Ordinal).ToList();
 
-    internal static object? ExtractField(object target, string field)
+    internal static object? ExtractField(object target, string field) => HasField(target, field, out object? value) ? value : null;
+
+    /// <summary>Whether a user has this field at all, also when nothing is in it.</summary>
+    internal static bool HasField(object target, string field, out object? value)
     {
+        value = null;
         if (target is IDictionary d)
         {
-            if (d.Contains(field)) return d[field];
-            foreach (DictionaryEntry e in d)
-                if (string.Equals(e.Key?.ToString(), field, StringComparison.OrdinalIgnoreCase)) return e.Value;
-            return null;
+            object? key = d.Contains(field) ? field : d.Keys.Cast<object>().FirstOrDefault(k => string.Equals(k.ToString(), field, StringComparison.OrdinalIgnoreCase));
+            if (key is null) return false;
+            value = d[key];
+            return true;
         }
         var prop = target.GetType().GetProperty(field, System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.IgnoreCase);
-        return prop?.GetValue(target);
+        value = prop?.GetValue(target);
+        return prop is not null;
     }
 
     private static string? UserCacheKey(object user)
     {
-        string? id = ExtractField(user, LynAuth.IdColumn)?.ToString() ?? ExtractField(user, "id")?.ToString();
+        string? id = LynAuth.IdOf(user)?.ToString();
         string? role = ExtractField(user, "role")?.ToString();
         return id is not null ? $"u:{id}:{role}" : null;
     }

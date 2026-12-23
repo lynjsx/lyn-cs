@@ -185,7 +185,7 @@ internal sealed class StudioActivity
         if (task.WithoutOverlapping && Activity.Keeping()?.Runs().GetValueOrDefault(key)?.Running == true) return null;
         try
         {
-            if (!LynSchedule.RunNow(task, starts)) return null;
+            if (!LynSchedule.RunNow(task, starts, once.Dispose)) return null;
         }
         catch (Exception e) { Console.Error.WriteLine($"[lyn] scheduled task '{task.Name}' failed: {LynResponse.LogBlock(e.Message)}"); }
         return task.Last;
@@ -194,11 +194,14 @@ internal sealed class StudioActivity
     private Dictionary<string, object?> InAnotherProcess(string id, LynSchedule.ScheduledTask task)
     {
         if (!task.Lock()) return Result("skipped", error: Activity.StillRunning); // a worker in this process runs it (serve --worker)
-        string dir = Directory.CreateTempSubdirectory("lyn-run-now-").FullName, file = Path.Combine(dir, "run.json"); // only this user can open it
+        RemoveOldFolders();
+        string dir = Directory.CreateTempSubdirectory(FolderName).FullName, file = Path.Combine(dir, "run.json"); // only this user can open it
+        FileStream? mine = null;
         Process? process = null;
         Task printed = Task.CompletedTask;
         try
         {
+            mine = Held(Path.Combine(dir, LockName));
             PrivateFiles.WriteAllText(file, LynJson.Stringify(Map(("id", id))));
             var psi = LynCli.SelfCommand();
             foreach (string a in new[] { "schedule:run", "--studio=" + file, _project.Config.Root }) psi.ArgumentList.Add(a);
@@ -231,8 +234,36 @@ internal sealed class StudioActivity
         {
             task.Unlock();
             _ = printed.ContinueWith(_ => process?.Dispose(), TaskScheduler.Default); // (it may go on, and print)
+            mine?.Dispose();
             try { Directory.Delete(dir, recursive: true); } catch (IOException) { /* a temporary folder, and its answer is known */ }
         }
+    }
+
+    private const string FolderName = "lyn-run-now-", LockName = "server.lock";
+
+    /// <summary>A file that this server has open; no other one can open it as long as this one runs. Throws an IOException then.</summary>
+    private static FileStream Held(string file) => new(file, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+
+    /// <summary>Removes the folders that servers left behind which were killed while a task ran.</summary>
+    internal static void RemoveOldFolders()
+    {
+        try
+        {
+            foreach (var dir in new DirectoryInfo(Path.GetTempPath()).EnumerateDirectories(FolderName + "*"))
+            {
+                try
+                {
+                    if (dir.LinkTarget is not null) continue;
+                    string held = Path.Combine(dir.FullName, LockName);
+                    // (without the file its server is just making it, or was killed right then)
+                    if (File.Exists(held)) Held(held).Dispose();
+                    else if (dir.CreationTimeUtc > DateTime.UtcNow.AddDays(-1)) continue;
+                    dir.Delete(recursive: true);
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { /* its server still runs, or it is another user's */ }
+            }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { /* a temporary folder that can't be read */ }
     }
 
     private static async Task Pump(StreamReader from, TextWriter to)

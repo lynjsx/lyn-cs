@@ -182,6 +182,87 @@ public static class StudioActivityTests
         AssertTrue(LynSchedule.RunNow(first), "and gives it back");
         AssertTrue(LynSchedule.RunNow(first), "each time");
 
+        // Whoever sees that a run has ended may start the next one at once: the lock is back by then, whatever the task did
+        LynSchedule.Reset();
+        string cache = MakeTempDir();
+        Activity.KeepIn(cache);
+        new Activity(cache).Renew(); // (Studio is in use)
+        try
+        {
+            var task = LynSchedule.EveryMinute("locked", () => throw new InvalidOperationException("x")).PreventOverlap();
+            var released = new List<string>();
+            AssertThrows<InvalidOperationException>(() => LynSchedule.RunNow(task, null, () =>
+            {
+                released.Add($"{task.IsRunning} {task.Last is null} {Activity.Keeping()!.Runs().Values.Single().Running} {task.Lock()}");
+                AssertFalse(task.Lock(), "somebody else has it now");
+            }));
+            Same(List("True True True True"), released, "still running, and free to lock");
+            AssertFalse(task.Lock(), "the lock of whoever took it meanwhile stays");
+            task.Unlock();
+            AssertThrows<InvalidOperationException>(() => LynSchedule.RunNow(task, () => throw new InvalidOperationException("can't start")));
+            AssertTrue(task.Lock(), "one that couldn't start gives it back too");
+        }
+        finally { Activity.KeepIn(null); }
+
+        // Times and zones that don't exist are each task's problem: the app starts, and what can run does
+        LynSchedule.Reset();
+        LynSchedule.UseTimeZone("UTC");
+        ran.Clear();
+        foreach (var (time, why) in new[]
+        {
+            ("noon", "\"noon\" isn't a time of day like 09:30"), ("12:xx", "\"12:xx\" isn't a time of day like 09:30"), ("2:30 PM", "\"2:30 PM\" isn't a time of day like 09:30"),
+            ("", "\"\" isn't a time of day like 09:30"), ("9", "\"9\" isn't a time of day like 09:30"), ("25:00", "the hour 25 isn't between 0 and 23"), ("23:60", "the minute 60 isn't between 0 and 59")
+        })
+        {
+            string said = Said(() => LynSchedule.DailyAt("daily " + time, time, () => ran.Add(time))) + Said(() => LynSchedule.Weekly("weekly " + time, 1, time, () => ran.Add(time)));
+            AssertEqual(2, said.Split("never runs: " + why).Length - 1, said);
+            AssertEqual(why, LynSchedule.Tasks()[^1].Problem);
+            if (!why.Contains("between")) AssertEqual(time, LynSchedule.Tasks()[^1].Expression, "as the app wrote it");
+        }
+        LynSchedule.DailyAt("early", " 9:5", () => ran.Add("early"));
+        LynSchedule.Weekly("monday", 1, "09:05", () => ran.Add("monday"));
+        AssertEqual("5 9 * * * 5 9 * * 1", $"{LynSchedule.Tasks()[^2].Expression} {LynSchedule.Tasks()[^1].Expression}");
+        Said(() => LynSchedule.RunDue(At("2026-01-05T09:05Z")));
+        Same(List("early", "monday"), ran, "what can be read runs");
+        AssertEqual(14, LynSchedule.LastFailures.Count, "the others are said to have failed");
+
+        LynSchedule.Reset();
+        LynSchedule.EveryMinute("t", () => ran.Add("t"));
+        AssertContains(Said(() => LynSchedule.UseTimeZone("Mars/Phobos")), "the scheduled tasks never run: unknown time zone 'Mars/Phobos'");
+        AssertEqual("unknown time zone 'Mars/Phobos'", LynSchedule.Tasks()[0].Problem);
+        AssertEqual(0, LynSchedule.DueTasks(At("2026-01-05T09:05Z")).Count);
+        AssertContains(Said(() => LynSchedule.RunDue()), "scheduled task 't' failed: unknown time zone 'Mars/Phobos'");
+        Same(List("t"), LynSchedule.LastFailures, "nothing runs at a wrong hour");
+        LynSchedule.TimeZone = TimeZoneInfo.Utc;
+        Same(List("t"), LynSchedule.RunDue(), "a zone that exists sets it right");
+        LynSchedule.Reset();
+        LynEnv.Set("LYN_SCHEDULE_TZ", "Mars/Base");
+        LynSchedule.EveryMinute("t", () => ran.Add("t"));
+        LynSchedule.EveryMinute("u", () => ran.Add("u"));
+        AssertContains(Said(() => LynSchedule.RunDue()), "scheduled task 'u' failed: LYN_SCHEDULE_TZ: unknown time zone 'Mars/Base'");
+        Same(List("t", "u"), LynSchedule.LastFailures, "each task");
+        LynEnv.Set("LYN_SCHEDULE_TZ", "UTC");
+        LynSchedule.Reset();
+
+        // A command that leaves a program running in the background, with its output open
+        if (!OperatingSystem.IsWindows())
+        {
+            string pid = Path.Combine(MakeTempDir(), "pid");
+            LynSchedule.Command("starts", "* * * * *", "sh", $"-c \"sleep 60 & echo $! > '{pid}'; echo started\"", 30);
+            var took = Stopwatch.StartNew();
+            Same(List("starts"), LynSchedule.RunDue(), "it ran");
+            AssertTrue(took.Elapsed < TimeSpan.FromSeconds(20), "without waiting for the other one: " + took.Elapsed);
+            using var left = Process.GetProcessById(int.Parse(File.ReadAllText(pid)));
+            left.Kill();
+            var r = Util.ChildProcess.Run(new ProcessStartInfo("sh", $"-c \"sleep 60 & echo $! > '{pid}'; echo started; echo why >&2\""));
+            AssertEqual("0 started\n why\n", $"{r.ExitCode} {r.Stdout} {r.Stderr}", "what it wrote is there");
+            using var second = Process.GetProcessById(int.Parse(File.ReadAllText(pid)));
+            second.Kill();
+            // One that never reads what it is given ends at its time limit too
+            var e = AssertThrows<TimeoutException>(() => Util.ChildProcess.Run(new ProcessStartInfo("sleep", "60"), new string('x', 1_000_000), TimeSpan.FromSeconds(1)));
+            AssertContains(e.Message, "did not finish within 1s");
+        }
+
         // A transaction that a task left open is rolled back, one of its caller's isn't
         LynDb.Connect(Path.Combine(MakeTempDir(), "app.sqlite"));
         var db = LynDb.Connection();
@@ -316,9 +397,10 @@ public static class StudioActivityTests
         Same(List("orders:*", "jobs", "news", "notes"), Items(Get(app, "live"), "channels").Select(c => ((Fields)c!)["name"]), "Studio lists them as they were allowed");
 
         hub.Notify("news", Map(("n", 1)));
-        Same(List(1L, List("news"), 1), List(hub.Stats()["cursor"], hub.Stats()["channels"], ((System.Collections.ICollection)hub.Stats()["events"]!).Count), "what the hub counts");
+        long first = hub.Cursor;
+        Same(List(true, List("news"), 1), List(Math.Abs(first - DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()) < 60_000 && first.Equals(hub.Stats()["cursor"]), hub.Stats()["channels"], ((System.Collections.ICollection)hub.Stats()["events"]!).Count), "what the hub counts");
         hub.UseTransport(new Elsewhere());
-        Same(List("from elsewhere"), hub.Since(1, new() { "news" }).Select(e => e["payload"]), "nothing new here: the transport is asked");
+        Same(List("from elsewhere"), hub.Since(first, new() { "news" }).Select(e => e["payload"]), "nothing new here: the transport is asked");
         Same(List(Map(("n", 1))), hub.Since(0, new() { "news" }).Select(e => e["payload"]), "what is here comes first");
         Same(List(), hub.Since(1, new() { "down" }), "one that doesn't answer has nothing");
     });
@@ -384,7 +466,7 @@ public static class StudioActivityTests
                 LynSchedule.Cron("bad", "* * * * MON", () => Note(dir, "bad"));
                 LynSchedule.Cron("never", "0 0 31 2 *", () => Note(dir, "never"));
                 LynSchedule.Hourly("clean-up", 7, () => Note(dir, "second clean-up"));
-                LynSchedule.Hourly("who", 7, () => Note(dir, "who " + (LynAuth.User() ?? "nobody") + " " + AppContext.GetData("lyn.test.option")));
+                LynSchedule.Hourly("who", 7, () => Note(dir, "who " + (LynAuth.User() ?? "nobody") + " " + AppContext.GetData("lyn.test.option") + " " + Environment.GetEnvironmentVariable("LYN_ENV")));
                 LynSchedule.Hourly("mails", 7, () => LynMail.Send("ann@x.example", "From a task", null, "x"));
                 LynSchedule.Hourly("exits alone", 7, () => { Note(dir, "exits alone"); Environment.Exit(5); }).PreventOverlap();
                 LynSchedule.Hourly("two at once", 7, () => { Note(dir, "two at once"); Thread.Sleep(1500); });
@@ -457,8 +539,36 @@ public static class StudioActivityTests
         });
     }
 
+    /// <summary>A folder of a server that was killed while a task ran goes away at the next Run now; that of one that runs stays.</summary>
+    private static void OldFolders()
+    {
+        string dead = Path.Combine(Path.GetTempPath(), "lyn-run-now-dead" + Guid.NewGuid().ToString("N")[..8]), old = dead + "old", fresh = dead + "new", used = dead + "used";
+        foreach (string d in new[] { dead, old, fresh, used })
+        {
+            Directory.CreateDirectory(d);
+            File.WriteAllText(Path.Combine(d, "run.json"), "{}");
+        }
+        try
+        {
+            File.WriteAllText(Path.Combine(dead, "server.lock"), "");
+            Directory.SetCreationTimeUtc(old, DateTime.UtcNow.AddDays(-3));
+            using (new FileStream(Path.Combine(used, "server.lock"), FileMode.Create, FileAccess.ReadWrite, FileShare.None))
+            {
+                StudioActivity.RemoveOldFolders();
+                Same(List(false, false, true, true), new[] { dead, old, fresh, used }.Select(Directory.Exists), "dead, old, just made, in use");
+            }
+            StudioActivity.RemoveOldFolders();
+            AssertFalse(Directory.Exists(used), "its server has gone");
+        }
+        finally
+        {
+            foreach (string d in new[] { dead, old, fresh, used }) if (Directory.Exists(d)) Directory.Delete(d, true);
+        }
+    }
+
     private static void RunNow()
     {
+        OldFolders();
         string dir = Scheduled();
         string? cli = Environment.GetEnvironmentVariable("LYN_CLI");
         Environment.SetEnvironmentVariable("LYN_CLI", Path.Combine(AppContext.BaseDirectory, "lyncs.dll"));
@@ -499,10 +609,16 @@ public static class StudioActivityTests
                     return 0;
                 })), stdout: true);
                 AssertTrue(log.Contains("printed by the task") && errors.Contains("to stderr"), "what it prints is in the server's log: " + log + errors);
-                AssertTrue(Ran(dir).Contains("who nobody "), "nobody is signed in there: " + string.Join(',', Ran(dir)));
+                AssertTrue(Ran(dir).Contains("who nobody  "), "nobody is signed in there: " + string.Join(',', Ran(dir)));
                 AssertEqual("The task's process ended before it finished", Value(Task_(app, "2:exits"), "lastRun", "error"), "its last run failed");
                 AssertEqual("ran", Value(Task_(app, "3:prints"), "lastRun", "status"), "a last run");
                 AssertEqual("From a task", Value(Get(app, "mail"), "messages", 0, "subject"), "mail of another process is listed");
+
+                // Started by `serve --prod`, which says so to its own process only, the task's process is in production too
+                LynConfig.MarkProduction();
+                try { AssertEqual("ran", new StudioActivity(app.Project).Run(Map(("id", "8:who")))["status"], "in production"); }
+                finally { LynConfig.ResetProduction(); }
+                AssertTrue(Ran(dir).Contains("who nobody  production"), "it knows: " + string.Join(',', Ran(dir)));
 
                 // One that ended its process gives back the lock against overlapping: the next run needs it
                 for (int i = 1; i <= 2; i++)

@@ -30,9 +30,12 @@ public sealed class JsxAttr
     /// <summary>"string", "expr", or "bool"</summary>
     public string Kind { get; }
     public string Value { get; }
+    /// <summary>The line of its value</summary>
+    public int Line { get; }
 
-    public JsxAttr(string name, string kind, string value)
+    public JsxAttr(string name, string kind, string value, int line)
     {
+        Line = line;
         Name = name;
         Kind = kind;
         Value = value;

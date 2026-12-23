@@ -80,14 +80,30 @@ public static class SqlPlaceholdersTests
         ("INSERT INTO t (a, secret) WITH u AS (SELECT ? AS x, ? AS y WHERE n = ?), v AS (SELECT 1) SELECT x, ? FROM u", "?+x ?+y n secret"),
         ("INSERT INTO t (a, secret) WITH u (x, secret) AS (VALUES (?, 1)) VALUES (?, ?)", "x+secret+? a secret"),
         ("UPDATE t SET secret = v.x FROM (SELECT ? AS x FROM w WHERE n = ?) v WHERE t.id = ?", "?+x n id"),
-        ("SELECT COUNT(*) FROM (SELECT * FROM t WHERE a = ? AND secret = ?) AS s JOIN unnest(?) AS token ON b = ?", "a secret token b"),
+        ("SELECT COUNT(*) FROM (SELECT * FROM t WHERE a = ? AND secret = ?) AS s JOIN unnest(?) AS token ON b = ?", "a secret token+? b"),
         ("WITH secrets AS (INSERT INTO t (a, secret) VALUES (?, ?) RETURNING id), d AS (UPDATE t SET a = ?, secret = ? WHERE b = ?) SELECT 1", "a secret a secret b"),
         ("MERGE INTO t USING (SELECT 1 AS b, ?) AS s ON (t.a = s.a) WHEN MATCHED THEN UPDATE SET c = ?", "? c"),
-        (")) ] END , ? (", ""),
         ("UPDATE t SET secret = COALESCE(end, ?), b = CASE a WHEN 1 THEN 2 ELSE ? END", "secret b"),
         ("INSERT INTO t (a, secret) VALUES (? END], ?)", "a secret"),
+        // The key of a secret in JSON, and a function that says what it takes
+        ("SELECT * FROM t WHERE data->>'secret' = ? AND data->>'a' = ? AND b = 'secret'", "data+'secret' data"),
+        ("UPDATE t SET data = json_set(data, '$.secret', ?), b = ? WHERE kind = 'secret' AND c = ?", "data+'$.secret' b c"),
+        ("SELECT * FROM t WHERE data->>$$secret$$ = ?", "data+$$secret$$"),
+        ("SELECT set_secret(?, ?), LOWER(?)", "set_secret set_secret "),
+        ("SELECT '" + Many("secret", 40) + "' || ?", ""),
+        // Another name for a column
+        ("WITH u AS (SELECT LOWER(secret) AS s, b AS c FROM t AS b) SELECT * FROM u WHERE s = ? AND C = ?", "s+secret C+b"),
+        ("SELECT x AS y, CAST(b AS y) FROM (SELECT secret AS X FROM t) AS u WHERE y = ? AND b = ?", "y+x+secret b"),
+        ("SELECT " + Counted(", ", 1, 60, "c# AS k") + " WHERE k = ?", "k+" + Counted("+", 1, 49, "c#") + "+?"),
+        // SQLite's numbers
+        ("INSERT INTO t (a, secret, b, c) VALUES (?3, ?1, ?, ?1)", "secret+c ? a b"),
+        ("SELECT 1 WHERE a = ?3", "? ? a"),
+        ("SELECT ?1, ?2 WHERE a = ?2", " a"),
+        // What a function makes rows of
+        ("UPDATE t SET secret = u.s FROM unnest(?, ?) AS u (id, s) WHERE t.id = u.id AND b = ?", "id+s+? id+s+? b"),
+        ("SELECT * FROM login(?, LOWER(?)) WHERE a = ?", "? ? a"),
         ("UPDATE t SET tags[LOWER(a)] = 1, secret = ARRAY[COALESCE(b, ?)]", "secret+b"),
-        ("SELECT a ! b, $x, \"open", ""),
+        ("SELECT a ! b, $x", ""),
         ("SELECT 1 /* ? ", ""),
         ("SELECT `a` -- ?", ""),
         ("SELECT 1 FROM t WHERE ((secret), LOWER(a)) IN (VALUES (?, ?))", "secret+a+? secret+a+?"),
@@ -116,14 +132,24 @@ public static class SqlPlaceholdersTests
         AssertEqual("secret", Columns("INSERT INTO t (a, b, secret) VALUES ('x\\'?', 2, ?)", 1), "a backslash that takes the quote along");
         foreach (int times in new[] { 1, 2, 3 }) AssertEqual("secret", Columns("UPDATE t SET a = '" + Many("it\\'s ?", times) + "', secret = ?", 1), times + " of them");
         // A text that doesn't end began somewhere else than it looks
-        foreach (string sql in new[] { "SELECT 1 # it's\n WHERE a = ?", "SELECT 1 WHERE $x$ = $y$ AND a = ?" }) AssertEqual("?", Columns(sql, 1), sql);
-        // A query's words straight in a CASE: no server takes that, and it says nothing of the values
-        AssertEqual("? ?", Columns("SELECT CASE a ? THEN 1 SELECT ? ; ELSE 3 END", 2), "lost");
-        AssertEqual("?", Columns("SELECT CASE a (?) THEN 1 SELECT 2 ; ELSE 3 END", 1), "and brackets");
+        foreach (string sql in new[] { "SELECT 1 # it's\n WHERE a = ?", "SELECT 1 WHERE $x$ = $y$ AND a = ?", "UPDATE t SET b = \"x, a = ?", "UPDATE t SET `b = 1, a = ?" }) AssertEqual("?", Columns(sql, 1), sql);
+        // Both can be: a value has the columns of either
+        AssertEqual("b+secret c", Columns("INSERT INTO t (a, secret, b) VALUES ('x\\',\\'', ?, 1) ON CONFLICT DO UPDATE SET c = ?", 2), "two readings");
+        // Words and brackets where they can't be: the statement is wrong, or was misread, and nothing is said
+        foreach (string sql in new[]
+        {
+            "SELECT CASE a ? THEN 1 SELECT ? ; ELSE 3 END", "CASE 0 ? ELSE UPDATE THEN USING (THEN", "SELECT CASE a WHEN 1 THEN ? SELECT ? END", "SELECT CASE a WHEN ? THEN 1 FROM t", "CASE [ ? ] THEN INSERT INSERT t (a) THEN",
+            "SELECT 1 WHERE a = ?) OR b = ?", "SELECT 1 WHERE a = (? ; b = ?", "INSERT INTO t (a, b) VALUES (?, ?", "INSERT INTO t (a, b) VALUES (? ; ?)", "SELECT (CASE WHEN a = ?) FROM t", "SELECT CASE a (?) THEN 1 SELECT 2 ; ELSE 3 END", ")) ] END , ? ("
+        })
+        {
+            int marks = sql.Count(c => c == '?');
+            AssertEqual(string.Join(' ', Enumerable.Repeat("?", marks)), Columns(sql, marks), sql);
+        }
+        foreach (string number in new[] { "300000000", "99999999999999999999", "0" }) AssertEqual("?", Columns("SELECT 1 WHERE a = ?" + number, 1), "no list of so many is made: " + number);
         // JDBC's ?? for the operator ? is two values here; a value with a name isn't one of the list
         AssertEqual("data data e", Columns("SELECT 1 WHERE data ?? 'k' AND e = ?", 3), "two");
         AssertEqual("b", Columns("SELECT 1 WHERE a = :token AND b = ?::text", 1), "by its name");
-        AssertEqual("? ?", Columns("SELECT 1 WHERE a = ?2 AND secret = ?1", 2), "by their numbers");
+        AssertEqual("secret a", Columns("SELECT 1 WHERE a = ?2 AND secret = ?1", 2), "by their numbers");
         // Another number of values than placeholders: nothing is said
         AssertEqual("? ? ?", Columns("SELECT 1 WHERE a = ?", 3), "too few");
         AssertEqual("?", Columns("SELECT 1", 1), "none");
@@ -139,11 +165,16 @@ public static class SqlPlaceholdersTests
         AssertEqual("secret", Columns("UPDATE t SET a = '" + Many("it''s ", 30_000) + "', secret = ?", 1), "a long text");
         AssertEqual("?", Columns("UPDATE t SET a = '" + new string('x', 200_000) + "', secret = ?", 1), "too long");
         AssertEqual(Counted("+", 1, 50, "c#") + "+?", Columns("SELECT 1 WHERE " + Counted(" || ", 1, 60, "c#") + " = ?", 1), "more columns than are named");
+        // Fifty names that stand for fifty others each, in thousands of brackets
+        string sum = string.Join(", ", Enumerable.Range(1, 50).Select(k => Counted("+", 1, 50, $"c{k}x#") + " AS k" + k));
+        string aliases = $"SELECT {sum} WHERE {Counted("+", 1, 50, "k#")} = {Counted("+", 1, 3000, "(b# = ?)")}";
+        Soon(aliases);
+        AssertTrue(SqlPlaceholders.Columns(aliases, 3000)[^1].Contains("?"), "more names than are kept: not all are known");
         const int length = 190_000;
         foreach (var (start, part) in new[] { ("(", "("), ("VALUES (", "("), ("CASE ", "CASE "), ("x", "[x") }) AssertEqual("?", Columns(start + Many(part, length / part.Length) + " ?", 1), "nobody closes " + part);
         foreach (var (start, part) in new[]
         {
-            ("", "("), ("", "CASE "), ("", "[x"), ("", "? "), ("", "? a "), ("", ":a"), ("", "INSERT("), ("", "INSERT(a "), ("", "REPLACE(a,"), ("", "INSERT INTO t OUTPUT a "), ("", "$a "), ("", "(?)"), ("", "\""), ("", "[x "),
+            ("", "("), ("", "CASE "), ("", "[x"), ("", "? "), ("", "? a "), ("", ":a"), ("", "INSERT("), ("", "INSERT(a "), ("", "REPLACE(a,"), ("", "INSERT INTO t OUTPUT a "), ("", "$a "), ("", "(?)"), ("", "a=?1 OR "), ("", "\""), ("", "[x "),
             ("", "VALUES (?),"), ("", "(VALUES (?)) AS s (a) "), ("", "CASE a WHEN ? END "), ("INSERT INTO t (a, b) SELECT 1, 2 ", "UNION SELECT ?, ? "), (Many("a = (", 490), "?,"), (Many("? ", 40_000), "b")
         }) Soon(start + Many(part, length / part.Length));
         Soon(Counted("", 1, 490, "a# = (") + Counted(",", 1, 20_000, "b#=?"));

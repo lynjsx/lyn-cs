@@ -18,6 +18,7 @@ using Lyn.Json;
 using Lyn.Mail;
 using Lyn.Queue;
 using Lyn.Runtime;
+using Lyn.Schedule;
 using Lyn.Service;
 using Lyn.Testing;
 using Lyn.Ui;
@@ -451,6 +452,26 @@ public static class HardeningRound2Tests
             });
             AssertTrue(t.Wait(5000), "still matching after 5 s");
             AssertTrue(refused);
+        });
+
+        Test("a value that ends with a line break isn't an address, a number or what a pattern's $ means", () =>
+        {
+            bool Ok(object? v, string rule)
+            {
+                try { Validator.Validate(Map("v", v), new() { ["v"] = rule }); return true; }
+                catch (LynErrors.ValidationError) { return false; }
+            }
+            foreach (var (value, rule) in new[] { ("ann@example.com", "email"), ("https://example.com/", "url"), ("12", "int"), ("12", "integer"), ("1.5", "numeric"), ("1.5", "float"), ("12", "int|min:3"),
+                ("ab", "regex:^[a-z]+$"), ("ab$", @"regex:^[a-z]+\$$"), ("a$", "regex:^[a-z$]+$"), ("a]", "regex:^[]a$]+$"), ("a", "regex:^[^]$]$"), ("xz", "regex:^[a-z-[aeiou$]]+$"), ("ab", "regex:(?i)^[A-C]+$") })
+            {
+                AssertTrue(Ok(value, rule), $"{rule} refuses {value}");
+                foreach (string end in new[] { "\n", "\r\n" }) AssertFalse(Ok(value + end, rule), $"{rule} takes {value} with a line break after it");
+            }
+            AssertTrue(Ok(" ann@example.com ", "email"), "spaces around it are cut, as before");
+            AssertTrue(Ok(" 12 ", "int"));
+            AssertTrue(Ok("ab\n", "regex:(?m)^[a-z]+$"), "a pattern that asks for lines gets lines");
+            AssertTrue(Ok("ab\n", @"regex:^[a-z]+\s$"), "a pattern that allows the line break");
+            AssertTrue(Ok("a\nb\n", "string|max:4"), "text may have lines");
         });
 
         Test("H-36 asking for unknown runtime assets leaves nothing in memory", () =>
@@ -1058,6 +1079,23 @@ public static class HardeningRound2Tests
             AssertFalse(q.Retry(id), "a completed job was queued again");
             q.WorkAll();
             AssertEqual(1, runs);
+
+            // What the failed attempt left is gone when the job is queued again
+            bool broken = true;
+            q.Define("send", 1, (_, _) => broken ? throw new InvalidOperationException("no route to host") : "sent");
+            string failed = q.Dispatch("send");
+            CaptureErr(() => q.WorkNext());
+            var before = (Dictionary<string, object?>)((System.Collections.IDictionary)typeof(LynQueue.Manager).GetField("_jobs", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(q)!)[failed]!;
+            AssertEqual("failed", before["status"]);
+            AssertEqual("no route to host", before["error_detail"]);
+            AssertTrue(before.ContainsKey("trace"));
+            AssertTrue(q.Retry(failed));
+            var again = (Dictionary<string, object?>)((System.Collections.IDictionary)typeof(LynQueue.Manager).GetField("_jobs", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(q)!)[failed]!;
+            AssertEqual("queued", again["status"]);
+            foreach (string key in new[] { "error_detail", "error_class", "trace", "reserved_until", "reserved_at", "reserved_by" }) AssertFalse(again.ContainsKey(key), key + " is still there");
+            broken = false;
+            q.WorkNext();
+            AssertEqual("completed", q.Progress(failed)!["status"]);
         });
 
         Test("H-47 token revocations survive parallel writers and an unreadable file refuses tokens", () =>
@@ -1119,7 +1157,10 @@ public static class HardeningRound2Tests
                 Directory.SetCurrentDirectory(dir);
                 AssertNotContains(ChildProcess.Run(new ProcessStartInfo("uname")).Stdout, "planted");
                 // (a scheduled command of the app's own folder still runs)
-                AssertEqual("planted\n", ChildProcess.Run(new ProcessStartInfo("lyn-only-here")).Stdout);
+                LynSchedule.Reset();
+                LynSchedule.Command("own", "* * * * *", "lyn-only-here");
+                AssertEqual("own", string.Join(" ", LynSchedule.RunDue()));
+                AssertContains(AssertThrows<InvalidOperationException>(() => ChildProcess.Run(new ProcessStartInfo("lyn-only-here"))).Message, "Could not start 'lyn-only-here': not found on PATH");
                 AssertEqual("planted\n", ChildProcess.Run(new ProcessStartInfo("./uname")).Stdout);
             }
             finally { Directory.SetCurrentDirectory(cwd); }

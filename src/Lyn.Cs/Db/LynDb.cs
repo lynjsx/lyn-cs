@@ -1320,6 +1320,13 @@ public static partial class LynDb
                 if (NowCalled(name) != name) _conn.Execute($"UPDATE {Table} SET {_conn.Ident("name")} = ? WHERE {_conn.Ident("name")} = ?;", new object?[] { NowCalled(name), name });
         }
 
+        /// <summary>Which migration failed is the first thing to know when several are waiting.</summary>
+        private static void Named(string name, Action work)
+        {
+            try { work(); }
+            catch (Exception e) { throw new InvalidOperationException($"{name}: {e.Message}", e); }
+        }
+
         public List<string> Applied() => RanSoFar().Select(r => r.Name).ToList();
 
         // Two runs at once (the command and Studio): the second one waits for the first at BEGIN and then finds it recorded
@@ -1345,7 +1352,7 @@ public static partial class LynDb
                 InTransaction(() =>
                 {
                     if (IsRecorded(m.Name)) return;
-                    m.Up(_conn);
+                    Named(m.Name, () => m.Up(_conn));
                     _conn.Execute($"INSERT INTO {Table} ({_conn.Ident("name")}, {_conn.Ident("ran_at")}, {_conn.Ident("batch")}) VALUES (?, ?, ?);",
                         new object?[] { m.Name, DateTime.UtcNow.ToString("O"), batch });
                     ran.Add(m.Name);
@@ -1368,7 +1375,7 @@ public static partial class LynDb
                 InTransaction(() =>
                 {
                     if (!IsRecorded(name)) return; // rolled back by another one meanwhile
-                    mig.Down?.Invoke(_conn);
+                    Named(name, () => mig.Down?.Invoke(_conn));
                     _conn.Execute($"DELETE FROM {Table} WHERE {_conn.Ident("name")} = ?;", new object?[] { name });
                     rolled.Add(name);
                 });

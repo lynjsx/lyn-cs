@@ -328,15 +328,16 @@ public static class LynAuth
             throw new LynErrors.HttpError("Forbidden", 403);
     }
 
+    /// <summary>Whether the app has a table of accounts. A database that doesn't answer is an error, not "no".</summary>
+    internal static bool HasTable() => LynDb.HasConnection() && LynDb.Connection().TableIsThere(TableName);
+
+    /// <summary>The first accounts of the app, without their passwords. Throws when its database can't be read.</summary>
     public static List<Dictionary<string, object?>> ImpersonatableAccounts(int limit = 50)
     {
         int cap = limit <= 0 ? 50 : limit;
         List<Dictionary<string, object?>>? raw = null;
         if (_accountsResolver is not null) raw = _accountsResolver();
-        else if (LynDb.HasConnection() && LynDb.HasTable(TableName))
-        {
-            try { raw = LynDb.Table(TableName).Limit(cap).Get(); } catch { /* ignore */ }
-        }
+        else if (HasTable()) raw = LynDb.Table(TableName).Limit(cap).Get();
         if ((raw is null || raw.Count == 0) && RegisteredUsers.Count > 0)
             raw = RegisteredUsersRaw();
         if (raw is null) return new List<Dictionary<string, object?>>();
@@ -368,9 +369,15 @@ public static class LynAuth
         || key.EndsWith("_hash", StringComparison.OrdinalIgnoreCase)
         || key.EndsWith("_secret", StringComparison.OrdinalIgnoreCase);
 
+    /// <summary>
+    /// The id of a user: what is in <see cref="IdColumn"/>, or "id" when the user has no such field. One that has it with nothing
+    /// in it has no id: "id" is something else in that app, and could be another account's.
+    /// </summary>
+    internal static object? IdOf(object user) => Permissions.HasField(user, IdColumn, out object? id) ? id : Permissions.ExtractField(user, "id");
+
     /// <summary>The account with its id as "id" too, whatever the app calls that column: Lyn's pages look for it there.</summary>
     internal static Dictionary<string, object?> WithId(Dictionary<string, object?> account) =>
-        account.GetValueOrDefault(IdColumn) is { } id && !id.Equals(account.GetValueOrDefault("id")) ? new(account, StringComparer.Ordinal) { ["id"] = id } : account;
+        IdOf(account) is var id && !Equals(id, account.GetValueOrDefault("id")) ? new(account, StringComparer.Ordinal) { ["id"] = id } : account;
 
     internal static bool HasAccountsResolver => _accountsResolver is not null;
 
@@ -387,7 +394,7 @@ public static class LynAuth
     }
 
     // As texts: "7x" is no account 7, which MySQL takes it for
-    private static bool SameId(Dictionary<string, object?> row, string id) =>
+    internal static bool SameId(Dictionary<string, object?> row, string id) =>
         id.Length > 0 && string.Equals(Convert.ToString(row.GetValueOrDefault(IdColumn), System.Globalization.CultureInfo.InvariantCulture), id, StringComparison.Ordinal);
 
     private static Dictionary<string, object?>? AccountRow(string id)
@@ -628,7 +635,7 @@ public static class LynAuth
 
     private static bool IsUserRevoked(Dictionary<string, object?> claims)
     {
-        string? uid = (claims.GetValueOrDefault(IdColumn) ?? claims.GetValueOrDefault("id"))?.ToString()?.Trim();
+        string? uid = IdOf(claims)?.ToString()?.Trim();
         if (string.IsNullOrEmpty(uid)) return false;
         long at = MemUserRevocations.GetValueOrDefault(uid);
         if (_tokenRevocations is IUserTokenRevocations store) at = Math.Max(at, store.UserRevokedAt(uid));
@@ -767,13 +774,22 @@ public static class LynAuth
         catch (Exception) { throw new InvalidOperationException("OAuth user profile response was not valid JSON"); }
 
         var (email, unverified) = OAuthEmails(provider, raw, access);
-        string id = Convert.ToString(raw.GetValueOrDefault("sub") ?? raw.GetValueOrDefault("id"), System.Globalization.CultureInfo.InvariantCulture) ?? "";
+        string id = OAuthId(raw.GetValueOrDefault("sub") ?? raw.GetValueOrDefault("id"));
         string? name = FirstString(raw, "name", "displayName", "global_name", "username", "login");
         string? avatar = provider.Name == "discord" && raw.GetValueOrDefault("avatar") is string av && av.Length > 0 && id.Length > 0
             ? $"https://cdn.discordapp.com/avatars/{id}/{av}.png"
             : FirstString(raw, "avatar_url", "picture", "avatar");
         return new OAuthUser(provider.Name, id, email, unverified, name, avatar, access, refresh, expiresIn, raw);
     }
+
+    /// <summary>The app knows the person by it: with anything else than a text or a whole number, two people could be one.</summary>
+    internal static string OAuthId(object? id) => id switch
+    {
+        string text when text.Trim().Length > 0 => text,
+        int or long or ulong or System.Numerics.BigInteger => Convert.ToString(id, System.Globalization.CultureInfo.InvariantCulture)!,
+        decimal n when n == decimal.Truncate(n) => n.ToString("0", System.Globalization.CultureInfo.InvariantCulture),
+        _ => throw new InvalidOperationException("OAuth user profile has no id: sign-in refused")
+    };
 
     private static void ThrowOnProviderError(Lyn.Http.LynRequest req)
     {

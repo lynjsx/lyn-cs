@@ -608,13 +608,13 @@ public sealed class AdminPanel
             ["framework"] = PortInfo.Framework(), ["features"] = PortInfo.AdminFeatures, ["text"] = PortInfo.AdminText(),
             ["rpcPath"] = _cfg.RpcPath, ["studioUrl"] = _cfg.StudioUrl?.Invoke(),
             ["mode"] = HasExplicitAuth() ? "guarded" : "dev-loopback",
-            ["loggedIn"] = activeUser is not null, ["loginAvailable"] = HasAuthBackend(),
+            ["loggedIn"] = activeUser is not null, ["loginAvailable"] = LoginAvailable(),
             ["user"] = ShownUser(activeUser),
             ["rbacSummary"] = new Dictionary<string, object?>
             {
-                ["permissions"] = Permissions.DiscoverInProject(_project).Count,
-                ["roles"] = Permissions.ListRoles().Count,
-                ["groups"] = Permissions.ListUserGroups().Count
+                ["permissions"] = CountOf(() => Permissions.DiscoverInProject(_project).Count),
+                ["roles"] = CountOf(() => Permissions.ListRoles().Count),
+                ["groups"] = CountOf(() => Permissions.ListUserGroups().Count)
             },
             ["counts"] = new Dictionary<string, object?>
             {
@@ -623,6 +623,13 @@ public sealed class AdminPanel
             },
             ["groups"] = groups, ["items"] = items
         });
+    }
+
+    // (the overview doesn't fail when only these can't be read)
+    private static int CountOf(Func<int> count)
+    {
+        try { return count(); }
+        catch (Exception) { return 0; }
     }
 
     private LynResponse ApiInvoke(LynRequest req, object? rawUser)
@@ -722,7 +729,7 @@ public sealed class AdminPanel
     /// <summary>Who is signed in, and nothing else from the row.</summary>
     private static Dictionary<string, object?>? ShownUser(Dictionary<string, object?>? user) => user is null ? null : new(StringComparer.Ordinal)
     {
-        ["id"] = user.GetValueOrDefault(LynAuth.IdColumn) ?? user.GetValueOrDefault("id"),
+        ["id"] = LynAuth.IdOf(user),
         ["name"] = user.GetValueOrDefault("name")?.ToString(), ["email"] = user.GetValueOrDefault("email")?.ToString(), ["role"] = user.GetValueOrDefault("role")?.ToString()
     };
 
@@ -827,8 +834,12 @@ public sealed class AdminPanel
         string identifier = LynStudio.Text(body, "email") is { Length: > 0 } email ? email : LynStudio.Text(body, "username");
         string password = body.GetValueOrDefault("password") as string ?? LynStudio.Text(body, "password"); // (spaces count)
         if (identifier.Length == 0 || password.Length == 0) return Error("Email/username and password are required.", 422);
-        if (!HasAuthBackend())
-            return Error("No admin sign-in is configured: set LYN_ADMIN_PASSWORD_HASH, configure Authenticate, or connect a database with a users table.", 400);
+        try
+        {
+            if (!HasAuthBackend())
+                return Error("No admin sign-in is configured: set LYN_ADMIN_PASSWORD_HASH, configure Authenticate, or connect a database with a users table.", 400);
+        }
+        catch (Exception e) { return AccountsUnreachable(e); }
 
         // Env mode has one account, whatever name was typed
         string accountKey = AccountKey(_cfg.Authenticate is null && HasEnvCredentials() ? "\0env" : identifier);
@@ -900,7 +911,10 @@ public sealed class AdminPanel
             return Error("Localhost quick sign-in is disabled outside local development, and when an admin password, guard, ability or authenticator is set" + LocalVisitor.Reason(req), 403);
         string id = LynStudio.Text(LynStudio.Body(req), "id");
         if (id.Length == 0) return Error("Specify an admin account id", 422);
-        var chosen = DevAdminAccounts().FirstOrDefault(u => Str(u["id"]) == id);
+        List<Dictionary<string, object?>> admins;
+        try { admins = DevAdminAccounts(); }
+        catch (Exception e) { return AccountsUnreachable(e); }
+        var chosen = admins.FirstOrDefault(u => Str(u["id"]) == id);
         if (chosen is null) return Error("Quick sign-in is only for the accounts of administrators", 403);
         LynAuth.RevokeToken(req.Cookie(SessionCookie));
         return SignedIn(req, WithOwnId(chosen), SessionToken(new() { ["id"] = id, [AccountClaim] = AccountMark(id) }, MadeByQuickSignIn));
@@ -1055,8 +1069,24 @@ public sealed class AdminPanel
 
     private bool HasAuthBackend() => _cfg.Authenticate is not null || HasEnvCredentials() || HasAccounts();
 
-    private static bool HasAccounts() =>
-        (LynDb.HasConnection() && LynDb.HasTable(LynAuth.TableName)) || LynAuth.ImpersonatableAccounts(1).Count > 0;
+    // (throws while the database can't be reached: "no accounts" would open the console)
+    private static bool HasAccounts() => LynAuth.HasTable() || LynAuth.ImpersonatableAccounts(1).Count > 0;
+
+    private bool LoginAvailable()
+    {
+        try { return HasAuthBackend(); }
+        catch (Exception) { return false; }
+    }
+
+    /// <summary>Whether the app has accounts can't be told, so nobody gets in until its database answers.</summary>
+    private static LynResponse AccountsUnreachable(Exception e)
+    {
+        Console.Error.WriteLine("[lyn] admin: can't tell whether the app has accounts: " + LynResponse.LogBlock(Mask.Message(e)));
+        return Error(Unreachable, 503);
+    }
+
+    private const string Unreachable =
+        "The database can't be reached, so Lyn can't check whether this console asks for a sign-in. The server's terminal or log has the details.";
 
     // (HostError has looked at the name asked for)
     private bool IsLocalDevRequest(LynRequest req) => InDevelopment && LocalVisitor.IsLocal(req);
@@ -1080,9 +1110,9 @@ public sealed class AdminPanel
     private List<Dictionary<string, object?>> RbacUsers()
     {
         var accs = LynAuth.ImpersonatableAccounts(200);
-        return accs.Where(row => Str(row.GetValueOrDefault(LynAuth.IdColumn) ?? row.GetValueOrDefault("id")).Length > 0).Select(row =>
+        return accs.Where(row => Str(LynAuth.IdOf(row)).Length > 0).Select(row =>
         {
-            string id = Str(row.GetValueOrDefault(LynAuth.IdColumn) ?? row.GetValueOrDefault("id"));
+            string id = Str(LynAuth.IdOf(row));
             string email = Str(row.GetValueOrDefault("email"));
             string name = Str(row.GetValueOrDefault("name"));
             if (name.Length == 0) name = email.Length > 0 ? email : "#" + id;
@@ -1116,7 +1146,13 @@ public sealed class AdminPanel
         {
             bool rule = byAbility || _cfg.Authenticate is not null;
             // (AllowLoopbackDev next to a rule is the app's own wish: the developer needs no sign-in)
-            bool mustLogin = _cfg.RequireLogin ?? (HasEnvCredentials() || (rule ? !_cfg.AllowLoopbackDev : HasAccounts()));
+            bool mustLogin;
+            try { mustLogin = _cfg.RequireLogin ?? (HasEnvCredentials() || (rule ? !_cfg.AllowLoopbackDev : HasAccounts())); }
+            catch (Exception e)
+            {
+                var closed = AccountsUnreachable(e);
+                return isApi ? closed : Refuse(Unreachable);
+            }
             if (!mustLogin && _cfg.AllowLoopbackDev && IsLocalDevRequest(req)) return null;
             if (isApi) return Error("Unauthenticated", 401);
             if (_cfg.BuiltInLogin) return LynResponse.Html(RenderLoginHtml(req));
@@ -1175,9 +1211,12 @@ public sealed class AdminPanel
     private string RenderLoginHtml(LynRequest req)
     {
         bool quick = QuickSignInAllowed(req);
+        var admins = new List<Dictionary<string, object?>>();
+        if (!HasExplicitAuth() && IsLocalDevRequest(req))
+            try { admins = DevAdminAccounts(); }
+            catch (Exception e) { AccountsUnreachable(e); } // (the page itself opens; signing in says why it can't)
         // For the developer at another name (myapp.test): where the quick sign-in works
-        bool elsewhere = !quick && !HasExplicitAuth() && IsLocalDevRequest(req) && DevAdminAccounts().Count > 0;
-        return SharedUi.AdminLoginPage(Title, _cfg.Prefix, _cfg.StudioUrl?.Invoke(), quick ? DevAdminAccounts() : new(), elsewhere);
+        return SharedUi.AdminLoginPage(Title, _cfg.Prefix, _cfg.StudioUrl?.Invoke(), quick ? admins : new(), !quick && admins.Count > 0);
     }
 
     // --- Utilities ---

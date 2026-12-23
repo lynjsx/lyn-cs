@@ -68,7 +68,7 @@ internal static class DemoCode
         "System.Runtime.CompilerServices.TaskAwaiter", "System.Runtime.CompilerServices.TaskAwaiter`1",
         "System.Diagnostics.CodeAnalysis.SetsRequiredMembersAttribute",
         // Lyn's own: what the code generated from .lyncs calls
-        "Lyn.Runtime.LynNode", "Lyn.Runtime.Page", "Lyn.Runtime.ZIndex", "Lyn.Runtime.ContextStore"
+        "Lyn.Runtime.LynNode", "Lyn.Runtime.Page", "Lyn.Runtime.ZIndex", "Lyn.Runtime.ContextStore", "Lyn.Runtime.MarkupPlace"
     };
 
     /// <summary>Types with only these members.</summary>
@@ -100,7 +100,7 @@ internal static class DemoCode
     /// <summary>The helpers every .lyncs file has, without the ones for settings, database, queue and events; and those the generated code calls (_...).</summary>
     private static readonly HashSet<string> Helpers = new(StringComparer.Ordinal)
     {
-        ".ctor", "SanitizeUrl", "SanitizeSrcset", "_dict", "_esc", "_attrEsc", "_decide", "_seen", "_renderChild", "_renderAttr", "_areaText", "_prop", "_contextGet", "_liveSpec",
+        ".ctor", "SanitizeUrl", "SanitizeSrcset", "_dict", "_esc", "_attrEsc", "_decide", "_seen", "_renderChild", "_renderAttr", "_areaText", "_options", "_at", "_was", "_prop", "_contextGet", "_liveSpec",
         "_liveSpecMany", "dict", "mapOf", "stringMap", "list", "listOf", "rawHtml", "renderComponent", "encodeURIComponent", "truthy", "str", "num", "toInt",
         "toDouble", "ceilDiv", "eq", "ne", "get", "size", "len", "isEmpty", "upper", "lower", "trim", "contains", "startsWith", "endsWith", "replace", "substring",
         "join", "split", "map", "filter", "find", "any", "all", "count", "sort", "sortBy", "reverse", "concat", "slice", "range", "unique", "flatten", "chunk",

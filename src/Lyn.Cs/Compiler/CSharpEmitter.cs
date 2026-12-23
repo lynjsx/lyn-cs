@@ -161,9 +161,16 @@ public sealed class CSharpEmitter
         sb.Append("\nnamespace Lyn.Compiled;\n\n");
         sb.Append($"public sealed class {_className} : LynBase\n{{\n");
 
-        foreach (string f in _analysis.Fields)
-            sb.Append("    ").Append(f).Append('\n');
-        if (_analysis.Fields.Count > 0) sb.Append('\n');
+        for (int i = 0; i < _analysis.Fields.Count; i++)
+        {
+            Mark(sb, _analysis.FieldLines[i], true);
+            sb.Append("    ").Append(_analysis.Fields[i]).Append('\n');
+        }
+        if (_analysis.Fields.Count > 0)
+        {
+            Mark(sb, 0, false);
+            sb.Append('\n');
+        }
 
         foreach (var fn in _analysis.Functions)
         {
@@ -559,7 +566,7 @@ public sealed class CSharpEmitter
             case JsxText t:
                 return $"rawHtml({LynJson.Quote(EscapeStaticText(t.Text))})";
             case JsxExpr ex:
-                return $"rawHtml(_renderChild({ReplaceStaticJsx(ex.Code)}))";
+                return $"rawHtml(_renderChild({At(ex.Line)}, {ReplaceStaticJsx(ex.Code)}))";
             case JsxFragment fr:
             {
                 if (fr.Children.Count == 0) return "rawHtml(\"\")";
@@ -569,27 +576,27 @@ public sealed class CSharpEmitter
             case JsxElement el:
             {
                 string? permExpr = null;
-                string? htmlAttr = null, areaText = null;
+                string? htmlAttr = null, chosen = null;
                 var parts = new List<string> { LynJson.Quote("<" + el.Tag) };
                 foreach (var a in el.Attrs)
                 {
                     if (EventAttrRe.IsMatch(a.Name)) continue;
                     if (a.Name == "permission")
                     {
-                        permExpr = a.Kind == "string" ? LynJson.Quote(a.Value) : ReplaceStaticJsx(a.Value);
+                        permExpr = AttrCode(a);
                         continue;
                     }
                     if (a.Name == "html")
                     {
-                        htmlAttr = a.Kind == "string" ? LynJson.Quote(a.Value) : ReplaceStaticJsx(a.Value);
+                        htmlAttr = AttrCode(a);
                         // As lyn.js applyAttr: marks the content as HTML from elsewhere, so that the browser never
                         // takes data-pe-* attributes or comments in it (sanitizers keep them) for Lyn's own
                         parts.Add(LynJson.Quote(" data-pe-html=\"\""));
                         continue;
                     }
-                    if (a.Name == "value" && IsTextarea(el))
+                    if (a.Name == "value" && (IsTextarea(el) || IsSelect(el)))
                     {
-                        areaText = a.Kind == "expr" ? ReplaceStaticJsx(a.Value) : LynJson.Quote(a.Kind == "string" ? a.Value : "");
+                        chosen = a.Kind == "bool" ? "\"\"" : AttrCode(a);
                         continue;
                     }
                     if (a.Kind == "bool")
@@ -597,17 +604,12 @@ public sealed class CSharpEmitter
                     else if (a.Kind == "string")
                         parts.Add(LynJson.Quote(" " + MapAttrName(a.Name) + "=\"" + EscapeAttrStatic(a.Value) + "\""));
                     else
-                        parts.Add($"_renderAttr({LynJson.Quote(a.Name)}, {ReplaceStaticJsx(a.Value)})");
+                        parts.Add($"_renderAttr({LynJson.Quote(a.Name)}, {AttrCode(a)})");
                 }
                 parts.Add(LynJson.Quote(">"));
                 if (!VoidTags.Contains(el.Tag))
                 {
-                    if (htmlAttr is not null)
-                        parts.Add($"str({htmlAttr})");
-                    else if (areaText is not null)
-                        parts.Add($"_areaText({areaText})");
-                    else
-                        foreach (var c in el.Children) parts.Add($"_renderChild({EmitStaticJsx(c)})");
+                    parts.AddRange(Content(el, htmlAttr, chosen, c => EmitStaticJsx(c)));
                     parts.Add(LynJson.Quote($"</{el.Tag}>"));
                 }
                 string rendered = $"rawHtml(string.Concat({string.Join(", ", parts)}))";
@@ -640,7 +642,7 @@ public sealed class CSharpEmitter
                 foreach (var a in el.Attrs)
                 {
                     if (a.Name == "permission")
-                        permExpr = a.Kind == "string" ? LynJson.Quote(a.Value) : ReplaceStaticJsx(a.Value);
+                        permExpr = AttrCode(a);
                 }
 
                 var parts = new List<string> { LynJson.Quote("<" + el.Tag) };
@@ -673,21 +675,21 @@ public sealed class CSharpEmitter
                     }
                 }
 
-                string? htmlAttr = null, areaText = null;
+                string? htmlAttr = null, chosen = null;
                 foreach (var a in el.Attrs)
                 {
                     if (a.Name == "permission" || EventAttrRe.IsMatch(a.Name)) continue;
                     if (a.Name == "html")
                     {
-                        htmlAttr = a.Kind == "string" ? LynJson.Quote(a.Value) : ReplaceStaticJsx(a.Value);
+                        htmlAttr = AttrCode(a);
                         // As lyn.js applyAttr: marks the content as HTML from elsewhere, so that the browser never
                         // takes data-pe-* attributes or comments in it (sanitizers keep them) for Lyn's own
                         parts.Add(LynJson.Quote(" data-pe-html=\"\""));
                         continue;
                     }
-                    if (a.Name == "value" && IsTextarea(el))
+                    if (a.Name == "value" && (IsTextarea(el) || IsSelect(el)))
                     {
-                        areaText = a.Kind == "expr" ? ReplaceStaticJsx(a.Value) : LynJson.Quote(a.Kind == "string" ? a.Value : "");
+                        chosen = a.Kind == "bool" ? "\"\"" : AttrCode(a);
                         continue;
                     }
                     if (a.Kind == "bool")
@@ -695,17 +697,12 @@ public sealed class CSharpEmitter
                     else if (a.Kind == "string")
                         parts.Add(LynJson.Quote(" " + MapAttrName(a.Name) + "=\"" + EscapeAttrStatic(a.Value) + "\""));
                     else
-                        parts.Add($"_renderAttr({LynJson.Quote(a.Name)}, {ReplaceStaticJsx(a.Value)})");
+                        parts.Add($"_renderAttr({LynJson.Quote(a.Name)}, {AttrCode(a)})");
                 }
                 parts.Add(LynJson.Quote(">"));
                 if (!VoidTags.Contains(el.Tag))
                 {
-                    if (htmlAttr is not null)
-                        parts.Add($"str({htmlAttr})");
-                    else if (areaText is not null)
-                        parts.Add($"_areaText({areaText})");
-                    else
-                        foreach (var c in el.Children) parts.Add($"_renderChild({EmitInteractiveJsx(c, plan, exit, false)})");
+                    parts.AddRange(Content(el, htmlAttr, chosen, c => EmitInteractiveJsx(c, plan, exit, false)));
                     parts.Add(LynJson.Quote($"</{el.Tag}>"));
                 }
                 string rendered = $"rawHtml(string.Concat({string.Join(", ", parts)}))";
@@ -726,13 +723,11 @@ public sealed class CSharpEmitter
         {
             if (a.Name == "permission")
             {
-                permExpr = a.Kind == "string" ? LynJson.Quote(a.Value) : ReplaceStaticJsx(a.Value);
+                permExpr = AttrCode(a);
                 continue;
             }
             string k = LynJson.Quote(a.Name);
-            string v = a.Kind == "bool" ? "true"
-                : a.Kind == "string" ? LynJson.Quote(a.Value)
-                : ReplaceStaticJsx(a.Value);
+            string v = a.Kind == "bool" ? "true" : AttrCode(a);
             kv.Add($"{k}, {v}");
         }
         if (cp.Children.Count > 0)
@@ -741,7 +736,7 @@ public sealed class CSharpEmitter
                 $"_renderChild({(plan is not null && exit is not null ? EmitInteractiveJsx(c, plan, exit, false) : EmitStaticJsx(c))})");
             kv.Add($"\"children\", rawHtml(string.Concat({string.Join(", ", kids)}))");
         }
-        string rendered = $"renderComponent({LynJson.Quote(cp.Name)}, _dict({string.Join(", ", kv)}))";
+        string rendered = $"renderComponent({At(cp.Line)}, {LynJson.Quote(cp.Name)}, _dict({string.Join(", ", kv)}))";
         return permExpr is not null ? $"(isAllowed(str({permExpr})) ? {rendered} : rawHtml(\"\"))" : rendered;
     }
 
@@ -752,21 +747,22 @@ public sealed class CSharpEmitter
         var env = exit.Code.Env;
         var level = flow.LevelOf(code, env);
         var bind = exit.Binds! with { Text = code, Line = line > 0 ? line : exit.Code.Line };
+        string at = At(bind.Line);
         if (!BodyFlow.IsMarkup(code, env))
         {
-            if (level < Level.Permission) return $"rawHtml(_renderChild({code}))";
+            if (level < Level.Permission) return $"rawHtml(_renderChild({at}, {code}))";
             int tid = ++plan.TextSeq;
             plan.Texts.Add(new TextBind(tid, bind, exit));
-            return $"rawHtml(string.Concat({Seen($"t{tid}", $"<!--pe:t:{tid}-->")}, _renderChild({code}), {LynJson.Quote($"<!--/pe:t:{tid}-->")}))";
+            return $"rawHtml(string.Concat({Seen($"t{tid}", $"<!--pe:t:{tid}-->")}, _renderChild({at}, {code}), {LynJson.Quote($"<!--/pe:t:{tid}-->")}))";
         }
         bool events = flow.HasEvents(code, env);
         if (level < Level.Permission && (!events || !flow.HasEventsElsewhere(code, env)))
-            return $"rawHtml(_renderChild({ReplaceJsx(code, plan, exit)}))"; // its elements are there to stay: each keeps its handlers
+            return $"rawHtml(_renderChild({at}, {ReplaceJsx(code, plan, exit)}))"; // its elements are there to stay: each keeps its handlers
         if (level == Level.Permission && !events && flow.HasComponent(code, env))
-            return $"rawHtml(_renderChild({ReplaceStaticJsx(code)}))"; // the server's decision, and only it renders components
+            return $"rawHtml(_renderChild({at}, {ReplaceStaticJsx(code)}))"; // the server's decision, and only it renders components
         int bid = ++plan.BlockSeq;
         plan.Blocks.Add(new BlockBind(bid, bind, exit));
-        return $"rawHtml(string.Concat({Seen($"b{bid}", $"<!--pe:b:{bid}-->")}, _renderChild({ReplaceStaticJsx(code)}), {LynJson.Quote($"<!--/pe:b:{bid}-->")}))";
+        return $"rawHtml(string.Concat({Seen($"b{bid}", $"<!--pe:b:{bid}-->")}, _renderChild({at}, {ReplaceStaticJsx(code)}), {LynJson.Quote($"<!--/pe:b:{bid}-->")}))";
     }
 
     /// <summary>html, which marks something the browser updates: what that reads is only sent when the server rendered it.</summary>
@@ -779,8 +775,23 @@ public sealed class CSharpEmitter
         return m.Success ? (m.Groups[1].Value, m.Groups[2].Value.Trim()) : (null, null);
     }
 
-    /// <summary>The value of a textarea is the text in it: HTML has no such attribute.</summary>
+    // HTML has no value attribute for these: a textarea's is the text in it, a select's the option that is marked
     private static bool IsTextarea(JsxElement el) => el.Tag.Equals("textarea", StringComparison.OrdinalIgnoreCase);
+    private static bool IsSelect(JsxElement el) => el.Tag.Equals("select", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>What says, at run time, which line of the file is rendered next (a stack trace names only the line of <c>return (</c>).</summary>
+    private string At(int line) => $"_at({line}, {LynJson.Quote(_className)})";
+
+    private string AttrCode(JsxAttr a) =>
+        a.Kind == "string" ? LynJson.Quote(a.Value) : $"_was({At(a.Line)}, {ReplaceStaticJsx(a.Value)})";
+
+    /// <summary>What stands between an element's tags.</summary>
+    private static IEnumerable<string> Content(JsxElement el, string? html, string? value, Func<JsxNode, string> child)
+    {
+        if (html is null && value is not null && IsTextarea(el)) return new[] { $"_areaText({value})" };
+        var parts = html is not null ? new[] { $"str({html})" } : el.Children.Select(c => $"_renderChild({child(c)})");
+        return value is not null && IsSelect(el) ? new[] { $"_options({value}, string.Concat({string.Join(", ", parts)}))" } : parts;
+    }
 
     private static string MapAttrName(string name) => name switch
     {

@@ -57,6 +57,19 @@ public static class BatteriesTests
                     AssertEqual(0, migrator.Up().Count, "Second Up() must be idempotent");
                     AssertTrue(LynDb.HasTable("users"));
 
+                    // Of several that wait, the message names the one that failed, on the way up and down
+                    var three = new LynDb.Migrator()
+                        .Add("003_ok", _ => { }, _ => throw new InvalidOperationException("can't undo"))
+                        .Add("004_broken", c => c.Execute("CREATE TABLE nope (;"))
+                        .Add("005_never", _ => throw new InvalidOperationException("ran"));
+                    string? why = null;
+                    try { three.Up(); } catch (InvalidOperationException e) { why = e.Message; AssertTrue(e.InnerException is not null, "the database's own error is kept"); }
+                    AssertTrue(why?.StartsWith("004_broken: ", StringComparison.Ordinal) == true, why);
+                    AssertTrue(three.Applied().Contains("003_ok") && !three.Applied().Contains("004_broken"));
+                    try { three.Down(); why = null; } catch (InvalidOperationException e) { why = e.Message; }
+                    AssertEqual("003_ok: can't undo", why);
+                    LynDb.Connection().Execute("DELETE FROM lyn_migrations WHERE name = '003_ok';");
+
                     // SQL injection identifier guard
                     AssertThrows<ArgumentException>(() => LynDb.Table("users; DROP TABLE users;--"));
                     AssertThrows<ArgumentException>(() => LynDb.Table("users").Where("id; --", 1));

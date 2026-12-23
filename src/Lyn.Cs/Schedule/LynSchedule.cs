@@ -29,12 +29,14 @@ public static class LynSchedule
         private int _going, _locked;
         private volatile Activity.LastRun? _last;
 
-        public ScheduledTask(string name, string expression, Action action)
+        public ScheduledTask(string name, string expression, Action action) : this(name, expression, action, null) { }
+
+        internal ScheduledTask(string name, string expression, Action action, string? problem)
         {
             Name = name;
             Expression = expression;
             Action = action;
-            Time = new CronTime(expression);
+            Time = new CronTime(expression, problem);
         }
 
         /// <summary>Skips a run while the one before it still goes on in this process.</summary>
@@ -56,30 +58,47 @@ public static class LynSchedule
 
         internal void Unlock() => Volatile.Write(ref _locked, 0);
 
-        /// <summary>Runs it, and notes for Studio that it runs and how it ended. A transaction it left open is rolled back.</summary>
-        internal void Run()
+        /// <summary>
+        /// Runs it, and notes for Studio that it runs and how it ended. A transaction it left open is rolled back. The caller has
+        /// its <see cref="Lock"/>, which is given back here (then <paramref name="released"/> is called), before it shows as
+        /// ended: who sees that may run it again.
+        /// </summary>
+        internal void Run(Action? released = null)
         {
-            var tasks = Tasks();
-            int at = tasks.IndexOf(this);
-            var run = at < 0 ? null : Activity.Keeping()?.RunStarted(Keys(tasks)[at]);
-            long started = Activity.Now();
-            var clock = Stopwatch.StartNew();
-            Exception? failed = null;
-            Interlocked.Increment(ref _going);
-            var open = LynDb.OpenTransactions();
-            try { Action(); }
-            catch (Exception e)
+            bool held = true;
+            void Release()
             {
-                failed = e;
-                throw;
+                if (!held) return;
+                held = false; // (once: somebody else may have it by then)
+                Unlock();
+                released?.Invoke();
             }
-            finally
+            try
             {
-                LynDb.RollBackAllBut(open);
-                Last = Activity.LastRun.Ended(started, clock.Elapsed, failed);
-                Interlocked.Decrement(ref _going);
-                run?.Ended(Last, Keys(Tasks()));
+                var tasks = Tasks();
+                int at = tasks.IndexOf(this);
+                var run = at < 0 ? null : Activity.Keeping()?.RunStarted(Keys(tasks)[at]);
+                long started = Activity.Now();
+                var clock = Stopwatch.StartNew();
+                Exception? failed = null;
+                Interlocked.Increment(ref _going);
+                var open = LynDb.OpenTransactions();
+                try { Action(); }
+                catch (Exception e)
+                {
+                    failed = e;
+                    throw;
+                }
+                finally
+                {
+                    LynDb.RollBackAllBut(open);
+                    Release();
+                    Last = Activity.LastRun.Ended(started, clock.Elapsed, failed);
+                    Interlocked.Decrement(ref _going);
+                    run?.Ended(Last, Keys(Tasks()));
+                }
             }
+            finally { Release(); }
         }
     }
 
@@ -89,27 +108,27 @@ public static class LynSchedule
     private static readonly List<ScheduledTask> TaskList = new();
     private static readonly object LockObj = new();
     private static TimeZoneInfo? _timeZone;
+    private static string? _zoneProblem;
 
     /// <summary>
     /// The zone cron entries are read in: UseTimeZone / TimeZone if set, else LYN_SCHEDULE_TZ (an IANA or Windows
-    /// zone id), else the machine's local zone.
+    /// zone id), else the machine's local zone. Reading it throws when the one that was asked for doesn't exist: then no task runs,
+    /// and each says so.
     /// </summary>
     public static TimeZoneInfo TimeZone
     {
-        get => _timeZone ?? EnvZone() ?? TimeZoneInfo.Local;
-        set => _timeZone = value;
+        get => _zoneProblem is { } problem ? throw new InvalidOperationException(problem) : _timeZone ?? EnvZone() ?? TimeZoneInfo.Local;
+        set => (_timeZone, _zoneProblem) = (value, null);
     }
 
     private static TimeZoneInfo? EnvZone()
     {
         string? id = LynEnv.Get("LYN_SCHEDULE_TZ");
         if (string.IsNullOrWhiteSpace(id)) return null;
-        try { return TimeZoneInfo.FindSystemTimeZoneById(id.Trim()); }
-        catch (Exception e) when (e is TimeZoneNotFoundException or InvalidTimeZoneException)
-        {
-            throw new InvalidOperationException($"LYN_SCHEDULE_TZ: unknown time zone '{id.Trim()}'");
-        }
+        return Zone(id) ?? throw new InvalidOperationException($"LYN_SCHEDULE_TZ: unknown time zone '{id.Trim()}'");
     }
+
+    private static TimeZoneInfo? Zone(string? id) => TimeZoneInfo.TryFindSystemTimeZoneById((id ?? "").Trim(), out var zone) ? zone : null;
 
     private static string? ZoneProblem()
     {
@@ -121,8 +140,14 @@ public static class LynSchedule
         catch (InvalidOperationException e) { return e.Message; }
     }
 
-    /// <summary>Reads entries in an IANA or Windows zone id, e.g. "America/New_York".</summary>
-    public static void UseTimeZone(string id) => _timeZone = TimeZoneInfo.FindSystemTimeZoneById(id);
+    /// <summary>Reads entries in an IANA or Windows zone id, e.g. "America/New_York". One that doesn't exist is named on stderr, and
+    /// no task runs (they would at another time than the app wants).</summary>
+    public static void UseTimeZone(string id)
+    {
+        _timeZone = Zone(id);
+        _zoneProblem = _timeZone is null ? $"unknown time zone '{id}'" : null;
+        if (_zoneProblem is not null) Console.Error.WriteLine($"[lyn] the scheduled tasks never run: {Lyn.Http.LynResponse.LogBlock(_zoneProblem)}");
+    }
 
     public static List<ScheduledTask> Tasks() { lock (LockObj) return new List<ScheduledTask>(TaskList); }
 
@@ -131,11 +156,12 @@ public static class LynSchedule
     /// Sunday), each <c>*</c>, a number, a range (<c>1-5</c>), a step (<c>*/10</c>, <c>8-18/2</c>), or several of them with commas.
     /// One that can't be read is named on stderr, and its task never runs.
     /// </summary>
-    public static ScheduledTask Cron(string name, string expression, Action action)
+    public static ScheduledTask Cron(string name, string expression, Action action) => Add(new ScheduledTask(name, expression, action));
+
+    private static ScheduledTask Add(ScheduledTask t)
     {
-        var t = new ScheduledTask(name, expression, action);
         lock (LockObj) TaskList.Add(t);
-        if (t.Time.Problem is { } problem) Console.Error.WriteLine($"[lyn] the scheduled task '{Lyn.Http.LynResponse.LogBlock(name)}' never runs: {Lyn.Http.LynResponse.LogBlock(problem)}");
+        if (t.Time.Problem is { } problem) Console.Error.WriteLine($"[lyn] the scheduled task '{Lyn.Http.LynResponse.LogBlock(t.Name)}' never runs: {Lyn.Http.LynResponse.LogBlock(problem)}");
         return t;
     }
 
@@ -154,7 +180,7 @@ public static class LynSchedule
             ChildProcess.Result r;
             try
             {
-                r = ChildProcess.Run(new ProcessStartInfo(fileName, arguments), null, TimeSpan.FromSeconds(Math.Max(1, timeoutSeconds)));
+                r = ChildProcess.Run(new ProcessStartInfo(ChildProcess.InstalledOrHere(fileName), arguments), null, TimeSpan.FromSeconds(Math.Max(1, timeoutSeconds)));
             }
             catch (Exception ex) when (ex is InvalidOperationException or TimeoutException)
             {
@@ -172,16 +198,18 @@ public static class LynSchedule
     public static ScheduledTask EveryFiveMinutes(string name, Action action) => Cron(name, "*/5 * * * *", action);
     public static ScheduledTask Hourly(string name, int minute, Action action) => Cron(name, $"{minute} * * * *", action);
 
-    public static ScheduledTask DailyAt(string name, string hhmm, Action action)
-    {
-        string[] p = hhmm.Split(':', 2);
-        return Cron(name, $"{int.Parse(p[1])} {int.Parse(p[0])} * * *", action);
-    }
+    public static ScheduledTask DailyAt(string name, string hhmm, Action action) => At(name, hhmm, "*", action);
 
-    public static ScheduledTask Weekly(string name, int dayOfWeek, string hhmm, Action action)
+    public static ScheduledTask Weekly(string name, int dayOfWeek, string hhmm, Action action) => At(name, hhmm, dayOfWeek.ToString(CultureInfo.InvariantCulture), action);
+
+    private static readonly Regex TimeOfDay = new(@"\A\s*([0-9]{1,2})\s*:\s*([0-9]{1,2})\s*\z", RegexOptions.CultureInvariant);
+
+    /// <summary>As with <see cref="Cron"/>, a time that can't be read is the task's problem, not the app's.</summary>
+    private static ScheduledTask At(string name, string hhmm, string dayOfWeek, Action action)
     {
-        string[] p = hhmm.Split(':', 2);
-        return Cron(name, $"{int.Parse(p[1])} {int.Parse(p[0])} * * {dayOfWeek}", action);
+        var m = TimeOfDay.Match(hhmm ?? "");
+        return m.Success ? Cron(name, $"{int.Parse(m.Groups[2].Value)} {int.Parse(m.Groups[1].Value)} * * {dayOfWeek}", action)
+            : Add(new ScheduledTask(name, hhmm ?? "", action, $"\"{hhmm}\" isn't a time of day like 09:30"));
     }
 
     /// <summary>Plain wall-clock match of the fields of <paramref name="time"/> as given (no DST rules).</summary>
@@ -196,6 +224,7 @@ public static class LynSchedule
     public static List<ScheduledTask> DueTasks(DateTimeOffset? time = null)
     {
         var now = time ?? DateTimeOffset.UtcNow;
+        if (ZoneProblem() is not null) return new(); // (each task's Problem)
         var zone = TimeZone;
         return Tasks().Where(t => t.Time.IsDue(now, zone)).ToList();
     }
@@ -212,10 +241,11 @@ public static class LynSchedule
         var ran = new List<string>();
         var failed = new List<string>();
         // One whose time can't be told is this task's problem: it is said, and the others run
-        foreach (var t in Tasks().Where(t => t.Time.Problem is not null))
+        foreach (var t in Tasks())
         {
+            if (t.Problem is not { } problem) continue;
             failed.Add(t.Name);
-            Console.Error.WriteLine($"[lyn] scheduled task '{Lyn.Http.LynResponse.LogBlock(t.Name)}' failed: {Lyn.Http.LynResponse.LogBlock(t.Time.Problem!)}");
+            Console.Error.WriteLine($"[lyn] scheduled task '{Lyn.Http.LynResponse.LogBlock(t.Name)}' failed: {Lyn.Http.LynResponse.LogBlock(problem)}");
         }
         foreach (var t in DueTasks(time))
         {
@@ -230,10 +260,6 @@ public static class LynSchedule
                 failed.Add(t.Name);
                 Console.Error.WriteLine($"[lyn] scheduled task '{t.Name}' failed: {Lyn.Http.LynResponse.LogBlock(e.Message)}");
             }
-            finally
-            {
-                t.Unlock();
-            }
         }
         LastFailures = failed;
         return ran;
@@ -243,15 +269,17 @@ public static class LynSchedule
     /// Runs one task once, now, whatever its expression says: for Studio's Run now. A <see cref="ScheduledTask.PreventOverlap"/>
     /// task isn't run while it still is: false. <paramref name="starts"/> is called when it may run. What the task throws comes out.
     /// </summary>
-    internal static bool RunNow(ScheduledTask t, Action? starts = null)
+    /// <param name="released">Called when it may be run again, just before it shows as ended</param>
+    internal static bool RunNow(ScheduledTask t, Action? starts = null, Action? released = null)
     {
         if (!t.Lock()) return false;
-        try
+        try { starts?.Invoke(); }
+        catch
         {
-            starts?.Invoke();
-            t.Run();
+            t.Unlock();
+            throw;
         }
-        finally { t.Unlock(); }
+        t.Run(released);
         return true;
     }
 
@@ -259,6 +287,7 @@ public static class LynSchedule
     {
         lock (LockObj) TaskList.Clear();
         _timeZone = null;
+        _zoneProblem = null;
         LastFailures = Array.Empty<string>();
     }
 
@@ -277,8 +306,11 @@ public static class LynSchedule
         /// <summary>Why it can't be read; such an expression matches nothing.</summary>
         public string? Problem { get; }
 
-        public CronTime(string expression)
+        /// <param name="problem">Why it can't be read, when that is known already</param>
+        public CronTime(string expression, string? problem = null)
         {
+            Problem = problem;
+            if (problem is not null) return;
             string[] fields = expression.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
             Problem = fields.Length != 5 ? $"\"{expression}\" isn't five fields (minute, hour, day of the month, month, day of the week)"
                 : fields.Select(Read).FirstOrDefault(p => p is not null);

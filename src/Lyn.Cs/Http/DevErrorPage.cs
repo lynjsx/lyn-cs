@@ -1,20 +1,37 @@
 using System.Text;
 using Lyn.Runtime;
+using Lyn.Studio;
 
 namespace Lyn.Http;
 
 /// <summary>
-/// Rich development error page with .lyncs source-mapped stack frames and highlighted code snippets.
+/// Rich development error page with .lyncs source-mapped stack frames and highlighted code snippets, for the developer at
+/// this computer. It never shows a password that is in the error's message.
 /// </summary>
 public static class DevErrorPage
 {
+    /// <summary>What everybody else gets for an error in development. It says nothing about it, only where the developer finds it.</summary>
+    internal static string Plain(string refId) => $"""
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8" /><title>Lyn error</title></head>
+<body>
+<h1>Something went wrong</h1>
+<p>The details are in the terminal of the development server, and in a browser on the developer's own computer.</p>
+<p>Reference: <code>{Esc(refId)}</code></p>
+</body>
+</html>
+""";
+
     public static string Render(Exception ex, LynRequest req, string refId, string? at = null)
     {
+        ex = LynSourceMap.Cause(ex);
+        string what = $"{ex.GetType().Name}: {Mask.Secrets(ex.Message)}";
         // Hot reload shows the title over the page: what is wrong, and where
-        string title = (at is null ? "" : at + ": ") + $"{ex.GetType().Name}: {ex.Message}".ReplaceLineEndings(" ");
+        string title = (at is null ? "" : at + ": ") + what.ReplaceLineEndings(" ");
 
         var frames = LynSourceMap.MappedFrames(ex);
-        var primary = frames.FirstOrDefault(f => f.IsLynSource) ?? frames.FirstOrDefault();
+        var primary = LynSourceMap.Primary(frames);
 
         string snippetHtml = "";
         if (ex is LynErrors.CompileError ce && File.Exists(ce.File))
@@ -60,12 +77,12 @@ public static class DevErrorPage
 </head>
 <body>
 <header>
-  <h1>{{Esc(ex.GetType().Name)}}: {{Esc(ex.Message)}}</h1>
+  <h1>{{Esc(what)}}</h1>
   <div class="meta">{{Esc(req.Method)}} {{Esc(req.Path)}} &middot; ref {{Esc(refId)}}</div>
 </header>
 <main>
   {{(snippetHtml.Length > 0 ? $"<div class=\"card\"><div class=\"card-h\">Source Context</div>{snippetHtml}</div>" : "")}}
-  <div class="card"><div class="card-h">Stack Trace (.lyncs Source-Mapped)</div>{{(framesHtml.Length > 0 ? framesHtml.ToString() : $"<pre>{Esc(ex.ToString())}</pre>")}}</div>
+  <div class="card"><div class="card-h">Stack Trace (.lyncs Source-Mapped)</div>{{(framesHtml.Length > 0 ? framesHtml.ToString() : $"<pre>{Esc(Mask.Secrets(ex.ToString()))}</pre>")}}</div>
 </main>
 </body>
 </html>

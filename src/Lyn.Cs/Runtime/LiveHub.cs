@@ -162,7 +162,10 @@ public sealed class LiveHub
     {
         lock (_lock)
         {
-            var ev = new LiveEvent(++_cursor, channel, payload, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+            // The number goes on from the clock: a browser that stayed open over a restart has seen higher ones than a count from 1
+            long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            _cursor = Math.Max(_cursor + 1, now);
+            var ev = new LiveEvent(_cursor, channel, payload, now);
             _events.AddLast(ev);
             while (_events.Count > _maxEvents) _events.RemoveFirst();
             return ev;
@@ -205,6 +208,14 @@ public sealed class LiveHub
         get { lock (_lock) return _cursor; }
     }
 
+    /// <summary>The events after a number, and the number to ask with next. It is taken first: an event that comes meanwhile is sent
+    /// twice, not lost.</summary>
+    internal (long Cursor, List<Dictionary<string, object?>> Events) Read(long afterCursor, List<string>? channels)
+    {
+        long upTo = Cursor;
+        return (upTo, Since(afterCursor, channels));
+    }
+
     public List<Dictionary<string, object?>> Since(long afterCursor, List<string>? channels)
     {
         var outList = new List<Dictionary<string, object?>>();
@@ -212,6 +223,8 @@ public sealed class LiveHub
         var want = new HashSet<string>(channels, StringComparer.Ordinal);
         lock (_lock)
         {
+            // Ahead of the newest event: from before a restart, and the clock was put back since. It gets everything there is
+            if (afterCursor > _cursor) afterCursor = 0;
             foreach (var ev in _events)
             {
                 if (ev.Id <= afterCursor) continue;

@@ -298,7 +298,7 @@ public sealed class ServerRegistry
 
         // The function's own exception comes through as it is, with its stack trace (the .lyncs frames the error
         // page and the log map); a TargetInvocationException caught and rethrown would start the trace here
-        object? res = method.Invoke(target, BindingFlags.DoNotWrapExceptions, null, bound, null);
+        object? res = LynSourceMap.Invoke(method, target, bound);
         if (res is Task task)
         {
             task.GetAwaiter().GetResult();

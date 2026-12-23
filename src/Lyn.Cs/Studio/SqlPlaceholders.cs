@@ -18,6 +18,8 @@ internal sealed class SqlPlaceholders
     private const int Longest = 200_000, Deepest = 500;
     /// <summary>The longest [name] that is taken for one, and how many columns an expression may have: Unknown stands for the rest.</summary>
     private const int LongestName = 512, Most = 50;
+    /// <summary>A longer text isn't looked at for the name of a secret.</summary>
+    private const int LongestKey = 200;
 
     /// <summary>
     /// The columns of each of <paramref name="count"/> values. A statement that has another number of placeholders than values was
@@ -25,13 +27,16 @@ internal sealed class SqlPlaceholders
     /// </summary>
     public static List<List<string>> Columns(string sql, int count)
     {
-        // Whether \' ends a text depends on the server (it doesn't in MySQL)
-        foreach (bool backslash in new[] { false, true })
-            if (Read(sql, backslash) is { } found && found.Count == count) return found;
-        return Enumerable.Range(0, count).Select(_ => new List<string> { Unknown }).ToList();
+        // Whether \' ends a text depends on the server (it doesn't in MySQL): where both can be, a value has the columns of either
+        var one = Read(sql, false);
+        if (one?.Count != count) one = null;
+        var other = sql.Contains("\\'", StringComparison.Ordinal) ? Read(sql, true) : null;
+        if (other?.Count != count) other = null;
+        if (one is not null && other is not null) return one.Zip(other, (a, b) => ReferenceEquals(a, b) || a.SequenceEqual(b) ? a : a.Union(b).ToList()).ToList();
+        return one ?? other ?? Enumerable.Range(0, count).Select(_ => new List<string> { Unknown }).ToList();
     }
 
-    /// <summary>The columns of each placeholder; null for a statement that is too long, too deep, or has a text without an end.</summary>
+    /// <summary>The columns of each placeholder; null for a statement that is too long, too deep or wrong, or has a text without an end.</summary>
     internal static List<List<string>>? Read(string sql, bool backslash)
     {
         if (sql.Length > Longest || Tokens(sql, backslash) is not { } tokens) return null;
@@ -45,7 +50,7 @@ internal sealed class SqlPlaceholders
 
     private enum Kind { Text, Quoted, Word, Placeholder, Rest }
 
-    /// <summary>A word or a sign; Text of a name in quotes is without them.</summary>
+    /// <summary>A word or a sign; Text of a name in quotes is without them, that of a text is "" for a long one.</summary>
     private readonly record struct Token(Kind Kind, string Text);
 
     private static bool StartsWord(char c) => c == '_' || char.IsAsciiLetter(c) || c >= 0x80;
@@ -70,10 +75,11 @@ internal sealed class SqlPlaceholders
             {
                 if (Closing(sql, at, c, backslash) is not (>= 0 and var last)) return null;
                 end = last + 1;
-                all.Add(new(Kind.Text, ""));
+                all.Add(new(Kind.Text, end - at <= LongestKey ? sql[at..end] : ""));
             }
-            else if (c is '"' or '`' && Closing(sql, at, c, false) is >= 0 and var quote)
+            else if (c is '"' or '`')
             {
+                if (Closing(sql, at, c, false) is not (>= 0 and var quote)) return null;
                 end = quote + 1;
                 all.Add(new(Kind.Quoted, sql[(at + 1)..quote].Replace($"{c}{c}", c.ToString(), StringComparison.Ordinal)));
             }
@@ -88,7 +94,7 @@ internal sealed class SqlPlaceholders
                 int last = sql.IndexOf(sql[at..tag], tag, StringComparison.Ordinal);
                 if (last < 0) return null;
                 end = last + tag - at;
-                all.Add(new(Kind.Text, ""));
+                all.Add(new(Kind.Text, end - at <= LongestKey ? sql[at..end] : ""));
             }
             else if (StartsWord(c))
             {
@@ -97,8 +103,8 @@ internal sealed class SqlPlaceholders
             }
             else if (c == '?')
             {
-                if (char.IsAsciiDigit(next)) return null; // ?2, whose value goes by its number
-                all.Add(new(Kind.Placeholder, "?"));
+                while (end < n && char.IsAsciiDigit(sql[end])) end++; // SQLite's ?2, whose value goes by its number
+                all.Add(new(Kind.Placeholder, sql[at..end]));
             }
             else
             {
@@ -224,6 +230,14 @@ internal sealed class SqlPlaceholders
     private readonly Dictionary<string, int> _alike = new(StringComparer.Ordinal);
     private readonly List<Bracket> _open = new();
     private int _brackets;
+    /// <summary>The number of each placeholder's value (from 1), the highest of them, and whether the statement says any itself.</summary>
+    private readonly List<int> _numbers = new();
+    private int _highest;
+    private bool _numbered;
+    /// <summary>Whether something is where it can't be: a bracket or a CASE without its beginning or its end, or a query's word in a CASE.</summary>
+    private bool _broken;
+    /// <summary>The columns that another name stands for: SELECT token AS t.</summary>
+    private readonly Dictionary<string, OrderedDictionary<string, int>> _aliases = new(StringComparer.Ordinal);
     /// <summary>The columns that are told after the rows: (VALUES (?, ?)) AS source (id, token).</summary>
     private readonly List<Dictionary<int, string>> _later = new();
 
@@ -231,14 +245,14 @@ internal sealed class SqlPlaceholders
 
     private Bracket Top => _open[^1];
 
-    /// <summary>Null when it isn't the statement it looked like: words of a query straight in a CASE lose track of what was put aside.</summary>
+    /// <summary>Null when it isn't the statement it looked like.</summary>
     private List<List<string>>? Read()
     {
         Push("");
         for (int i = 0; i < _tokens.Count; i++) i = Next(i);
-        while (_open.Count > 1) Pop();
+        if (_broken || _open.Count > 1 || _highest > Longest) return null;
         EndOfExpression();
-        return _places.Contains(-1) || _expressions.Contains(null) ? null : Result();
+        return Result();
     }
 
     /// <summary>Whether token <paramref name="i"/> is this word or sign (not in quotes).</summary>
@@ -255,20 +269,31 @@ internal sealed class SqlPlaceholders
             case Kind.Placeholder:
                 top.Places.Add(_places.Count);
                 _places.Add(-1);
+                int number = t.Text.Length == 1 ? _highest + 1 : int.TryParse(t.Text.AsSpan(1), out int said) && said is > 0 and <= Longest ? said : Longest + 1;
+                _numbers.Add(number);
+                _numbered |= t.Text.Length > 1;
+                _highest = Math.Max(_highest, number);
                 return i;
             case Kind.Quoted or Kind.Word: return Word(i, t.Text.ToUpperInvariant(), t.Kind == Kind.Quoted);
-            case Kind.Text: return i;
+            case Kind.Text:
+                // The key of a secret in JSON: data->>'token' = ?, json_set(data, '$.token', ?)
+                if (Profiler.IsSensitiveKey(t.Text)) Add(top.Names, t.Text, 0);
+                return i;
         }
         switch (t.Text)
         {
             case "(" or "[": Push(t.Text); break;
-            case ")": Pop(); break;
+            case ")":
+                _broken |= _open.Count == 1;
+                Pop();
+                break;
             case "]" when top.Is == "[": Pop(); break;
             case "," when top.Query:
                 EndOfExpression();
                 top.Item++;
                 break;
             case ";":
+                _broken |= _open.Count > 1;
                 Clause("");
                 top.Into = null;
                 break;
@@ -298,10 +323,16 @@ internal sealed class SqlPlaceholders
             // (a name before a bracket is a function's, one before a dot a table's, one after :: a type's)
             if (does is null && !Is(i + 1, "(") && !Is(i + 1, ".") && !Is(i - 1, "::"))
             {
+                if (top.Query && top.Tables is null && top.Names.Count > 0 && Is(i - 1, "AS"))
+                {
+                    if (!_aliases.TryGetValue(word, out var stands)) _aliases[word] = stands = new();
+                    foreach (string name in top.Names.Keys) Add(stands, name, 0);
+                }
                 // (TABLE t) = ? compares with columns that aren't said, as (SELECT * FROM t) does
                 Add(top.Names, !quoted && word == "TABLE" && top.Fresh && _open.Count > 1 ? Unknown : _tokens[i].Text, 0);
                 top.Fresh = false;
             }
+            else if (does is null && Is(i + 1, "(") && Profiler.IsSensitiveKey(_tokens[i].Text)) Add(top.Names, _tokens[i].Text, 0); // set_password(?, ?)
         }
         else if (word == "AND" && top.Between) top.Between = false; // BETWEEN ? AND ?
         else if (top.Is == "CASE" && word is "WHEN" or "THEN" or "ELSE") When(word);
@@ -316,6 +347,7 @@ internal sealed class SqlPlaceholders
     {
         EndOfExpression();
         var top = Top;
+        _broken |= top.Is == "CASE";
         top.Query |= word is "SELECT" or "WITH" or "UPDATE" or "DELETE" or "VALUES";
         top.Gives = word is "SELECT" or "VALUES" || !top.Query;
         top.List = word == "SELECT" ? top.Into : null;
@@ -387,6 +419,7 @@ internal sealed class SqlPlaceholders
         if (top.Places.Count > 0 || top.At >= 0)
         {
             var names = top.Names;
+            if (top.Tables is not null && top.At >= 0) names[Unknown] = 0; // FROM unnest(?, ?) AS new (id, t)
             // A value of a query that is one of the tables of another: where that puts it isn't followed. MERGE's USING calls its
             // values what the table does
             bool table = top.Source is not null && top.Query, value = table && (top.List is not null || top.Gives);
@@ -431,9 +464,32 @@ internal sealed class SqlPlaceholders
                 if (!alike.TryGetValue(key, out outside)) alike[key] = outside = Around(around[e.In], outer, key.Item2, e.SeesAll);
             }
             around.Add(outside);
-            columns.Add(outside.Keys.Concat(e.Names.Keys).Select(Told).Distinct(StringComparer.Ordinal).ToList());
+            columns.Add(AlsoCalled(outside.Keys.Concat(e.Names.Keys).Select(Told)));
         }
-        return _places.Select(place => columns[place]).ToList();
+        if (!_numbered) return _places.Select(place => columns[place]).ToList();
+        // One for each number, which can stand in several places, or in none
+        var numbered = new OrderedDictionary<string, int>?[_highest];
+        for (int i = 0; i < _places.Count; i++)
+            foreach (string name in columns[_places[i]]) (numbered[_numbers[i] - 1] ??= new())[name] = 0;
+        var used = _numbers.ToHashSet();
+        return numbered.Select((names, i) => names?.Keys.ToList() ?? (used.Contains(i + 1) ? new() : new List<string> { Unknown })).ToList();
+    }
+
+    /// <summary>The names, and those of the columns they stand for: SELECT token AS t ... WHERE t = ?</summary>
+    private List<string> AlsoCalled(IEnumerable<string> names)
+    {
+        var all = new OrderedDictionary<string, int>();
+        foreach (string name in names) all[name] = 0;
+        if (_aliases.Count > 0)
+            for (int i = 0; i < all.Count; i++)
+                if (_aliases.TryGetValue(all.GetAt(i).Key.ToUpperInvariant(), out var stands))
+                    foreach (string name in stands.Keys)
+                    {
+                        if (all.ContainsKey(name)) continue;
+                        Add(all, name, 0);
+                        if (all.Count >= Most && all.ContainsKey(Unknown)) return all.Keys.ToList(); // (any more would say the same)
+                    }
+        return all.Keys.ToList();
     }
 
     /// <summary>The columns that an expression has from those around it: without what they have from its own bracket. In
@@ -487,6 +543,7 @@ internal sealed class SqlPlaceholders
             if (!Is(i, "(")) return i - 1;
             Push("VALUES", columns);
             for (i++; i < _tokens.Count && !(Is(i, ")") && _open.Count == depth + 1); i++) i = Next(i);
+            _broken |= i >= _tokens.Count;
             Pop();
             if (!Is(i + 1, ",")) return i;
             i += 2;

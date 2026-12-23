@@ -257,7 +257,11 @@ public sealed partial class LynProject : IDisposable
         var browserCalls = BrowserCalls(_compiledFiles.Values);
         CheckNames(browserCalls);
 
-        foreach (string cs in code) sources.Add((cs, File.ReadAllText(cs, Encoding.UTF8)));
+        foreach (string cs in code)
+        {
+            sources.Add((cs, File.ReadAllText(cs, Encoding.UTF8)));
+            LynSourceMap.Register(cs, DisplayPath(cs));
+        }
 
         var compiled = RoslynCompiler.Compile($"LynCompiled_{buildId}", sources, byClass, InspectAssembly);
         UnloadContext();
@@ -480,7 +484,7 @@ public sealed partial class LynProject : IDisposable
             catch (LynErrors.CompileError ce) { diagnostics.Add(Diagnostic(ce)); }
         }
         // Then what takes the whole project: component names, guards and the C# compiler
-        if (diagnostics.Count == others && WholeBuildProblem(null) is { } problem) diagnostics.Add(problem);
+        if (diagnostics.Count == others) diagnostics.AddRange(WholeBuildProblems(null));
         return new CheckResult(paths.Count, diagnostics, diagnostics.Count == 0) { Paths = paths.Select(DisplayPath).ToList() };
     }
 
@@ -489,13 +493,13 @@ public sealed partial class LynProject : IDisposable
 
     private Dictionary<string, object?> Diagnostic(LynErrors.CompileError ce) => Diagnostic(DisplayPath(ce.File), ce.Line, ce.Column, ce.Message);
 
-    /// <summary>The first mistake a build of this project stops at, with <paramref name="planned"/> in place of that file.</summary>
-    private Dictionary<string, object?>? WholeBuildProblem((string Path, string Source)? planned)
+    /// <summary>The mistakes a build of this project stops at, with <paramref name="planned"/> in place of that file.</summary>
+    private List<Dictionary<string, object?>> WholeBuildProblems((string Path, string Source)? planned)
     {
         using var other = new LynProject(Config) { _planned = planned };
         try { other.Rebuild(); }
-        catch (LynErrors.CompileError ce) { return Diagnostic(ce); }
-        return null;
+        catch (LynErrors.CompileError ce) { return ce.All.Select(Diagnostic).ToList(); }
+        return new();
     }
 
     /// <summary>
@@ -507,8 +511,10 @@ public sealed partial class LynProject : IDisposable
     {
         string at = Path.GetFullPath(file);
         if (!Config.SourceDirs().Any(d => LynConfig.Within(at, d))) return null;
-        var found = WholeBuildProblem((at, source));
-        if (found is null || (!DisplayPath(at).Equals(found["file"]) && WholeBuildProblem(null) is not null)) return null;
+        var problems = WholeBuildProblems((at, source));
+        string name = DisplayPath(at);
+        var found = problems.Find(d => name.Equals(d["file"])) ?? problems.FirstOrDefault();
+        if (found is null || (!name.Equals(found["file"]) && WholeBuildProblems(null).Count > 0)) return null;
         return $"{found["file"]}:{found["line"]}: {found["message"]!.ToString()!.ReplaceLineEndings(" ")}";
     }
 
@@ -557,8 +563,8 @@ public sealed partial class LynProject : IDisposable
         // The component's own exception comes through as it is, with its stack trace (the .lyncs frames the error page
         // and the log map). Caught and rethrown at each level instead, it would lose them, and each rethrow would
         // start on top of the stack of the one before: deep trees overflowed the stack while unwinding.
-        return (LynNode)entry.Method.Invoke(entry.Instance, BindingFlags.DoNotWrapExceptions, null,
-            new object?[] { props ?? new Dictionary<string, object?>(StringComparer.Ordinal) }, null)!;
+        return (LynNode)LynSourceMap.Invoke(entry.Method, entry.Instance,
+            new object?[] { props ?? new Dictionary<string, object?>(StringComparer.Ordinal) })!;
     }
 
     public FragmentResult RenderFragment(string componentName, Dictionary<string, object?>? props = null, ComponentContext? ctx = null)

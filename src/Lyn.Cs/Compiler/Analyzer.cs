@@ -133,7 +133,11 @@ public sealed class Analyzer
         List<string> Usings,
         List<string> Fields,
         List<CompDef> Components,
-        List<FnDef> Functions);
+        List<FnDef> Functions)
+    {
+        /// <summary>The line each of <see cref="Fields"/> begins on.</summary>
+        public List<int> FieldLines { get; init; } = new();
+    }
 
     private static readonly Regex MethodHeadRe = new(
         @"\A(?:(?:public|private|protected|internal)\s+)?(?:static\s+)?(?:(async)\s+)?([A-Za-z_][A-Za-z0-9_.<>?,\[\]\s]*?)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(",
@@ -170,6 +174,7 @@ public sealed class Analyzer
 
         var usings = new List<string>();
         var fields = new List<string>();
+        var fieldLines = new List<int>();
         var components = new List<CompDef>();
         var functions = new List<FnDef>();
 
@@ -392,7 +397,11 @@ public sealed class Analyzer
             pendingDoc = "";
 
             string fieldStmt = ReadStatement(src, pos, out int fEnd).Trim();
-            if (fieldStmt.Length > 0) fields.Add(fieldStmt);
+            if (fieldStmt.Length > 0)
+            {
+                fields.Add(fieldStmt);
+                fieldLines.Add(LineAt(src, src.IndexOf(fieldStmt, pos, StringComparison.Ordinal)));
+            }
             pos = fEnd > pos ? fEnd : pos + 1;
         }
 
@@ -402,7 +411,7 @@ public sealed class Analyzer
         foreach (var fn in functions) fnByName[fn.Name] = fn;
         foreach (var comp in components) MarkServerCalls(comp, fnByName, jsx);
 
-        return new Analysis(_file, _raw, src, jsx, usings, fields, components, functions);
+        return new Analysis(_file, _raw, src, jsx, usings, fields, components, functions) { FieldLines = fieldLines };
     }
 
     private void CheckGuardsHaveTarget(AuthAnn? auth, RateLimitAnn? rate, List<PermissionAnn> perms, List<MiddlewareAnn> mws, int line)

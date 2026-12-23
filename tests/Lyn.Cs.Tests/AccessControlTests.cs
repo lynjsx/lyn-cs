@@ -26,6 +26,9 @@ public static class AccessControlTests
         ATest("without a database: the same in memory; a permission that is defined anew", InMemory);
         ATest("ids that no role can have", OddIds);
         ATest("a database that can't be read isn't one without roles; looking makes no tables", Unreadable);
+        ATest("the console stays closed while the accounts can't be read", ClosedWhileDown);
+        ATest("an account without an id has nobody's roles", NoId);
+        ATest("a database user who may not make tables can change roles", NoCreateRight);
         ATest("the console's errors have no password in them", Errors);
         ATest("what the page may call by itself, addresses with parts that vary, the prefix", Items_);
     });
@@ -117,6 +120,8 @@ public static class AccessControlTests
         AssertEqual(viewer + 1, IdOf(Permissions.CreateRole("Owner", permissions: new[] { "*" })), "the next role has that id");
         AssertFalse(Permissions.Allowed("billing.refund", Map(("id", 7))), "the one who had it stored");
         AssertFalse(Permissions.Allowed("billing.refund", Map(("id", 9))), "a member of the group that had");
+        Permissions.ClearCache();
+        AssertFalse(Permissions.Allowed("notes.read", Map(("id", 8))), "a member of a group that is gone");
         AssertEqual(desk + 1, IdOf(Permissions.CreateUserGroup("Office")), "and the next group");
         AssertFalse(Permissions.Allowed("notes.read", Map(("id", 8))), "has no members and no roles yet");
         var office = Permissions.ListUserGroups().Single(g => IdOf(g) == desk + 1);
@@ -249,7 +254,7 @@ public static class AccessControlTests
 
     private static void Unreadable() => InApp(app =>
     {
-        app.Admin(new AdminPanel.Config());
+        app.Admin(new AdminPanel.Config { RequireLogin = false });
         var db = LynDb.Connect(Path.Combine(app.Config.Root, "app.sqlite"));
         Same(List(), Answer(app, "GET", "rbac")["roles"], "none yet");
         AssertEqual(404, Api(app, "GET", "rbac/inspect?userId=7").Status);
@@ -267,6 +272,132 @@ public static class AccessControlTests
         LynDb.ConnectAdo(new StudioConnectionsTests.ClosedConnection("password=S3cret refused", byDriver: true), "default", LynDb.SqlDialect.Postgres);
         Refused(app, 500, $"password={Dots} refused", "GET", "rbac/inspect?userId=7");
     });
+
+    /// <summary>Whether the app has accounts decides whether anybody has to sign in. A database that is down doesn't say no.</summary>
+    private static void ClosedWhileDown() => InApp(app =>
+    {
+        const string reason = "The database can't be reached, so Lyn can't check whether this console asks for a sign-in. The server's terminal or log has the details.";
+        int wiped = 0;
+        AdminRegistry.Register("wipe", "Tools", "action", "Wipe", (_, _) => ++wiped);
+        void With(AdminPanel.Config config) => app.Admin(config);
+        var accounts = Map(("id", 1), ("email", "maya@x.example"), ("role", "admin"), ("password", LynAuth.HashPassword("s3cret-pass")));
+        string file = Path.Combine(app.Config.Root, "app.sqlite"), signIn = "{\"email\":\"maya@x.example\",\"password\":\"s3cret-pass\"}";
+        var up = LynDb.Connect(file);
+        up.Execute("CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT, role TEXT, password TEXT)");
+        Insert("users", accounts.Select(e => (e.Key, e.Value)).ToArray());
+        With(new AdminPanel.Config());
+        var session = CookieOf(Api(app, "POST", "login", signIn), "lyn_admin_session");
+        AssertEqual(200, Call(app, "GET", "/_lyn/admin/api/schema", Contract.With(Console, "Cookie", session)).Status, "signed in");
+        AssertEqual(401, Api(app, "GET", "schema").Status, "not signed in");
+
+        LynReset.All();
+        string folder = Path.Combine(app.Config.Root, "gone.sqlite");
+        Directory.CreateDirectory(folder); // (where the database was: it can't be opened)
+        var wasUnder = new (string Name, Action Connect)[]
+        {
+            ("sqlite", () => LynDb.Connect(folder)), ("a driver", () => LynDb.ConnectAdo(new StudioConnectionsTests.ClosedConnection("password=S3cret refused", byDriver: true), "default", LynDb.SqlDialect.Postgres)),
+            ("a factory", () => LynDb.Register(() => throw new InvalidOperationException("no answer from postgres://app:S3cr/et@1@db.internal/x"))), ("the app's own list", () => LynAuth.SetAccountsResolver(() => throw new InvalidOperationException("no list today")))
+        };
+        foreach (var (name, connect) in wasUnder)
+        {
+            LynReset.All(); // (the number of sign-ins too)
+            AdminRegistry.Register("wipe", "Tools", "action", "Wipe", (_, _) => ++wiped);
+            LynAuth.SetAccountsResolver(null);
+            connect();
+            With(new AdminPanel.Config());
+            string log = StudioActivityTests.Said(() =>
+            {
+                foreach (var headers in new[] { Console, Contract.With(Console, "Cookie", session) })
+                    foreach (var (method, action, body) in new (string, string, object?)[]
+                    {
+                        ("GET", "schema", null), ("GET", "me", null), ("GET", "rbac", null), ("GET", "docs", null), ("POST", "invoke", Map(("id", "registered:wipe"), ("args", Map()))),
+                        ("POST", "rbac/roles", Map(("name", "X"))), ("POST", "login", signIn), ("POST", "dev-login", Map(("id", "1")))
+                    })
+                    {
+                        var res = Call(app, method, "/_lyn/admin/api/" + action, headers, body);
+                        AssertEqual($"503 {reason}", $"{res.Status} {LynJson.ParseObject(res.Body())["error"]}", $"{name}: {action}: {res.Body()}");
+                    }
+                var page = Call(app, "GET", "/_lyn/admin", Console);
+                AssertEqual(403, page.Status, name);
+                AssertContains(page.Body(), "The database can&#39;t be reached", name);
+                AssertNotContains(page.Body(), "S3cr");
+                AssertEqual(200, Call(app, "GET", "/_lyn/admin/login", Console).Status, "the sign-in page itself");
+            });
+            AssertContains(log, "[lyn] admin: can't tell whether the app has accounts: ", name);
+            AssertNotContains(log, "S3cr", "no password in the log: " + name);
+            AssertEqual(0, wiped, "nothing ran");
+
+            // What doesn't need the accounts goes on: the app's wish to ask for none, its guard or authenticator, a password of the console's own
+            With(new AdminPanel.Config { RequireLogin = false });
+            var open = Answer(app, "GET", "schema");
+            Same(Map(("permissions", 0), ("roles", 0), ("groups", 0)), open["rbacSummary"], name + ": the overview opens, without what can't be read");
+            Same(false, open["loginAvailable"], "signing in wouldn't work now");
+            With(new AdminPanel.Config { Guard = r => r.Header("x-let-me") == "in" });
+            AssertEqual("200 403", $"{Call(app, "GET", "/_lyn/admin/api/schema", Contract.With(Console, "X-Let-Me", "in")).Status} {Api(app, "GET", "schema").Status}", "its guard");
+            With(new AdminPanel.Config { Authenticate = (who, _, _) => who == "ann" });
+            AssertEqual(200, Api(app, "POST", "login", Map(("email", "ann"), ("password", "x"))).Status, "its authenticator");
+            Environment.SetEnvironmentVariable("LYN_ADMIN_PASSWORD", "long-enough-password");
+            try
+            {
+                With(new AdminPanel.Config());
+                AssertEqual(401, Api(app, "GET", "schema").Status, "a password from the environment is asked for");
+                var signedIn = Api(app, "POST", "login", Map(("email", "admin"), ("password", "long-enough-password")));
+                AssertEqual(200, signedIn.Status, signedIn.Body());
+                AssertEqual(200, Call(app, "GET", "/_lyn/admin/api/schema", Contract.With(Console, "Cookie", CookieOf(signedIn, "lyn_admin_session"))).Status, "and opens it");
+            }
+            finally { Environment.SetEnvironmentVariable("LYN_ADMIN_PASSWORD", null); }
+        }
+    });
+
+    private static void NoId()
+    {
+        string column = LynAuth.IdColumn;
+        foreach (bool stored in new[] { false, true })
+            try
+            {
+                if (stored) Database();
+                LynAuth.IdColumn = "uid";
+                int viewer = IdOf(Permissions.CreateRole("Viewer", permissions: new[] { "notes.read" }));
+                Permissions.AssignRoleToUser(5, viewer);
+                AssertTrue(Permissions.Allowed("notes.read", Map(("uid", 5), ("id", 1))), "the account");
+                AssertFalse(Permissions.Allowed("notes.read", Map(("uid", null), ("id", 5))), "one with nothing in that column");
+                AssertFalse(Permissions.Allowed("notes.read", new { Uid = (int?)null, Id = 5 }), "an object too");
+                AssertTrue(Permissions.Allowed("notes.read", Map(("id", 5))), "one that has no such column");
+                AssertEqual(null, LynAuth.WithId(Map(("uid", null), ("id", 5)))["id"], "what Lyn's pages see");
+                AssertEqual(5, LynAuth.WithId(Map(("uid", 5), ("id", 1)))["id"]);
+                Permissions.ClearCache();
+            }
+            finally { LynAuth.IdColumn = column; }
+
+        AssertTrue(LynAuth.SameId(Map(("id", 5L)), "5"));
+        foreach (string id in new[] { "5abc", "05", "5.0", " 5", "" }) AssertFalse(LynAuth.SameId(Map(("id", 5L)), id), "MySQL takes it for 5: " + id);
+        AssertFalse(LynAuth.SameId(Map(("name", "x")), ""), "no id is nobody's");
+
+        // Who signs in with OAuth is known by the provider's id
+        foreach (var (id, text) in new (object, string)[] { ("abc", "abc"), (7, "7"), (12345678901234567L, "12345678901234567"), (12345678901234567890m, "12345678901234567890") }) AssertEqual(text, LynAuth.OAuthId(id));
+        foreach (object? id in new object?[] { null, "", "  ", true, false, 1.5, 1.5m, List(1), Map(("id", 1)) })
+            Throws("OAuth user profile has no id", () => LynAuth.OAuthId(id), Canonical(id));
+    }
+
+    private static void NoCreateRight()
+    {
+        foreach (bool all in new[] { true, false })
+        {
+            LynReset.All();
+            // PostgreSQL refuses CREATE TABLE IF NOT EXISTS to who may not make tables, also when the table is there
+            using var fake = new FakeAdoConnection
+            {
+                Answer = sql => sql.StartsWith("CREATE", StringComparison.Ordinal) ? throw new InvalidOperationException("permission denied for schema public")
+                    : sql.Contains("table_name = ") && (all || !fakeMissing) ? FakeAdoConnection.Rows("table_name", "x") : null
+            };
+            fakeMissing = !all;
+            LynDb.ConnectAdo(fake, "default", LynDb.SqlDialect.Postgres);
+            Permissions.EnsureTables();
+            AssertEqual(all, !fake.Log.Any(l => l.Sql.StartsWith("CREATE", StringComparison.Ordinal)), "makes tables only when one is missing: " + string.Join(" / ", fake.Log.Select(l => l.Sql)));
+        }
+    }
+
+    private static bool fakeMissing;
 
     private static void Errors() => InApp(app =>
     {

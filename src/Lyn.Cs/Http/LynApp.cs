@@ -816,7 +816,7 @@ public sealed class LynApp
             return new Dictionary<string, object?>(StringComparer.Ordinal)
             {
                 ["ok"] = false,
-                ["error"] = PublicErrorMessage(ex),
+                ["error"] = PublicErrorMessage(ex, req),
                 ["ref"] = refId,
                 ["_status"] = 500
             };
@@ -899,9 +899,7 @@ public sealed class LynApp
         // Native SSE streaming (`/_lyn/live?stream=1&channels=...`)
         if (req.Query("stream") == "1" || (req.Header("accept") ?? "").Contains("text/event-stream", StringComparison.OrdinalIgnoreCase))
         {
-            // The cursor first, here and below: an event that comes between the two reads is sent twice, not lost
-            long cur = Project.LiveHub.Cursor;
-            var initialEvents = Project.LiveHub.Since(afterCursor, channels);
+            var (cur, initialEvents) = Project.LiveHub.Read(afterCursor, channels);
             var ssePayload = new StringBuilder();
             ssePayload.Append($"id: {cur}\nevent: init\ndata: {LynJson.Stringify(new Dictionary<string, object?> { ["cursor"] = cur, ["events"] = initialEvents })}\n\n");
 
@@ -940,8 +938,7 @@ public sealed class LynApp
                     while (!ct.IsCancellationRequested && DateTime.UtcNow < deadline)
                     {
                         await Task.Delay(250, ct);
-                        long newest = Project.LiveHub.Cursor;
-                        var evs = Project.LiveHub.Since(lastCur, channels);
+                        var (newest, evs) = Project.LiveHub.Read(lastCur, channels);
                         if (evs.Count > 0)
                         {
                             lastCur = newest;
@@ -972,9 +969,7 @@ public sealed class LynApp
             }, Array.Empty<byte>());
         }
 
-        // The cursor first: an event that comes between the two reads is in the next answer too, not lost
-        long upTo = Project.LiveHub.Cursor;
-        var events = Project.LiveHub.Since(afterCursor, channels);
+        var (upTo, events) = Project.LiveHub.Read(afterCursor, channels);
         return LynResponse.Json(
             new Dictionary<string, object?> { ["cursor"] = upTo, ["events"] = events },
             200,
@@ -1032,13 +1027,17 @@ public sealed class LynApp
             return LynResponse.Json(new Dictionary<string, object?>
             {
                 ["ok"] = false,
-                ["error"] = PublicErrorMessage(err),
+                ["error"] = PublicErrorMessage(err, req),
                 ["ref"] = refId
             }, 500);
         }
 
         if (Config.Dev)
-            return LynResponse.Html(DevErrorPage.Render(err, req, refId, err is LynErrors.CompileError ce ? $"{Project.DisplayPath(ce.File)}:{ce.Line}:{ce.Column}" : LynSourceMap.Location(err)), 500, new Dictionary<string, string> { ["Cache-Control"] = "no-store" });
+        {
+            string page = !MaySeeErrors(req) ? DevErrorPage.Plain(refId)
+                : DevErrorPage.Render(err, req, refId, err is LynErrors.CompileError ce ? $"{Project.DisplayPath(ce.File)}:{ce.Line}:{ce.Column}" : LynSourceMap.Location(err));
+            return LynResponse.Html(page, 500, new Dictionary<string, string> { ["Cache-Control"] = "no-store" });
+        }
 
         return LynResponse.Html($"<h1>500 Internal Server Error</h1><p>Reference: <code>{refId}</code></p>", 500);
     }
@@ -1051,9 +1050,15 @@ public sealed class LynApp
             || req.Path.StartsWith("/_lyn/", StringComparison.Ordinal);
     }
 
-    private string PublicErrorMessage(Exception err) =>
+    /// <summary>
+    /// Whether an answer may tell what went wrong: in development, to a visitor at this computer. <c>--host 0.0.0.0</c> and
+    /// tunnels let others in too; for them the details are in the terminal only.
+    /// </summary>
+    private bool MaySeeErrors(LynRequest req) => Config.Dev && LocalVisitor.IsLocal(req);
+
+    private string PublicErrorMessage(Exception err, LynRequest req) =>
         err is LynErrors.HttpError or LynErrors.ValidationError ? err.Message
-            : (Config.Dev ? err.Message : "Internal server error");
+            : (MaySeeErrors(req) ? Mask.Secrets(err.Message) : "Internal server error");
 
     public static string LogUnexpected(Exception err, LynRequest req)
     {

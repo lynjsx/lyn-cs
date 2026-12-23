@@ -391,7 +391,7 @@ public static class LynCli
         else if (format == "github")
         {
             foreach (var d in res.Diagnostics)
-                stdout.WriteLine($"::error file={d["file"]},line={d["line"]},col={d["col"]}::{d["message"]}");
+                stdout.WriteLine($"::error file={d["file"]},line={d["line"]},col={d["col"]}::{OneLine(d["message"])}");
         }
         else
         {
@@ -406,6 +406,10 @@ public static class LynCli
         }
         return res.Ok ? 0 : 1;
     }
+
+    // (as GitHub's workflow commands want it)
+    private static string OneLine(object? message) =>
+        Convert.ToString(message)!.Replace("%", "%25").Replace("\r", "%0D").Replace("\n", "%0A");
 
     private static int CmdList(string[] args, TextWriter stdout, TextWriter stderr)
     {
