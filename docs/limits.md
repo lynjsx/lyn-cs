@@ -332,7 +332,7 @@ Studio, the Admin Console, the project layout and `lyn.json` are now the same as
 - **`APP_KEY`** signs sessions when `LYN_APP_SECRET` isn't set.
 - **`Page.redirect`** and `Page.SanitizeLocalPath` refuse an address with a space or control character in front (`" /home"`); they used to trim it. Trim what comes from a form yourself.
 - **A scheduled task with a cron expression that can't be read** stops no other task any more. It never runs, and `lyncs schedule:run` names it as failed and exits with `1`.
-- **Roles and groups**: `Permissions` refuses the id of a role or group that doesn't exist, and changes everything of one call or nothing. A deleted role's id is never passed on: rows that still name it are removed when a new role gets that id.
+- **Roles and groups**: `Permissions` refuses the id of a role or group that doesn't exist, and changes everything of one call or nothing. Stored rows that name a role or group that isn't there give nobody anything, and are removed when a new one gets that id.
 - **`lyn.json`**: a key that is almost a setting (`"compnents"`) is named, with the one it may stand for.
 
 ---
