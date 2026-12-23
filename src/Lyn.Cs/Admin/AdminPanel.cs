@@ -196,13 +196,19 @@ public sealed class AdminPanel
             return Guarded(() => sub switch { "/api/login" => ApiLogin(req), "/api/dev-login" => ApiDevLogin(req), _ => ApiLogout(req) });
         }
 
+        // (who somebody is, and whether anybody has to sign in, can be a question for a database that is down)
+        return isApi ? Guarded(() => Inside(req, sub, true)) : Inside(req, sub, false);
+    }
+
+    private LynResponse Inside(LynRequest req, string sub, bool isApi)
+    {
         var adminSession = ResolveAdminSessionUser(req);
         object? rawUser = adminSession ?? req.User ?? LynAuth.User();
         if (AccessError(req, isApi, adminSession is not null, rawUser) is { } refused) return refused;
 
         if (sub == "/") return req.Method is "GET" or "HEAD" ? LynResponse.Html(SharedUi.AdminPage(Title, _cfg.Prefix)) : NotAllowed("GET, HEAD");
         if (!isApi) return LynResponse.Text("Not Found", 404);
-        return AdminCallError(req) ?? Guarded(() => HandleApi(sub[5..], req, NormalizeUser(rawUser), rawUser, adminSession is not null));
+        return AdminCallError(req) ?? HandleApi(sub[5..], req, NormalizeUser(rawUser), rawUser, adminSession is not null);
     }
 
     private static LynResponse Error(string message, int status, Dictionary<string, string>? headers = null) =>
@@ -777,6 +783,7 @@ public sealed class AdminPanel
         if (req.Method != "GET") return NotAllowed("GET");
         string userId = (req.Query("userId") ?? "").Trim();
         if (userId.Length == 0) return Error("Specify userId", 400);
+        Permissions.DatabaseAnswers();
         var info = Permissions.InspectUser(userId);
         if (info["user"] is not Dictionary<string, object?> account) return Error($"No account has the id {userId}", 404);
         string check = (req.Query("check") ?? "").Trim();
@@ -786,17 +793,18 @@ public sealed class AdminPanel
         return LynResponse.Json(info);
     }
 
-    // The id of the role or group an answer is about, in the body or the address; 0 without one
+    // The id of the role or group an answer is about, in the body or the address; 0 without one. (To delete one that can't
+    // be there deletes nothing, as with any other that isn't)
     private static int TargetId(LynRequest req, Dictionary<string, object?> body, string what) =>
-        RowId(body.TryGetValue("id", out object? id) ? id : req.Method == "DELETE" ? req.Query("id") : null, "id", what);
+        RowId(body.TryGetValue("id", out object? id) ? id : req.Method == "DELETE" ? req.Query("id") : null, "id", req.Method == "DELETE" ? null : what);
 
     // Anything else than a whole number is refused: it must not name another row, or make a new one
-    private static int RowId(object? value, string key, string what)
+    private static int RowId(object? value, string key, string? what)
     {
         string text = value switch { null => "", string s => s.Trim(), int or long => value.ToString()!, _ => "?" };
         if (text is "" or "0") return 0;
         if (Regex.IsMatch(text, @"\A[1-9][0-9]*\z")) // more than 32 bits: no role of Lyn C#'s has it
-            return int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out int id) ? id : throw new ArgumentException($"{what} #{Mask.Cut(text, 40)} not found.");
+            return int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out int id) ? id : what is null ? -1 : throw new ArgumentException($"{what} #{Mask.Cut(text, 40)} not found.");
         throw new ArgumentException($"\"{key}\" must be a whole number, 1 or more");
     }
 

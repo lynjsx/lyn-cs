@@ -98,7 +98,7 @@ public sealed class PsqlConnection(string socketDir, string user) : DbConnection
             if (line == end)
             {
                 string text = all.ToString();
-                return Regex.Match(text, @"^(?:psql: )?(?:ERROR|FATAL):  (.*)$", RegexOptions.Multiline) is { Success: true } m ? throw new InvalidOperationException(m.Groups[1].Value) : text;
+                return Regex.Match(text, @"^(?:psql: )?(?:ERROR|FATAL):  (.*)$", RegexOptions.Multiline) is { Success: true } m ? throw new Refused(m.Groups[1].Value) : text;
             }
             all.Append(line).Append('\n');
         }
@@ -117,6 +117,9 @@ public sealed class PsqlConnection(string socketDir, string user) : DbConnection
         }
         return t;
     }
+
+    /// <summary>An error of the server, as a driver throws it.</summary>
+    private sealed class Refused(string message) : DbException(message);
 
     private sealed class Tx(PsqlConnection conn) : DbTransaction
     {

@@ -385,10 +385,16 @@ public sealed class LynStudio
     private Dictionary<string, object?> Accounts(LynRequest req)
     {
         var shown = Who(req);
+        AccountsCanBeRead();
         // The page sends an account back by its "id", whatever the table calls that column
-        if (!LynAuth.HasAccountsResolver) Open(null); // a database that doesn't answer isn't one without accounts
         shown["accounts"] = LynAuth.ImpersonatableAccounts(50).Select(LynAuth.WithId).Where(a => a.GetValueOrDefault("id") is not (null or "" or DBNull)).ToList();
         return shown;
+    }
+
+    /// <summary>A database that doesn't answer isn't one without accounts.</summary>
+    private static void AccountsCanBeRead()
+    {
+        if (!LynAuth.HasAccountsResolver) Open(null);
     }
 
     private Dictionary<string, object?> Who(LynRequest req)
@@ -411,6 +417,7 @@ public sealed class LynStudio
     {
         string id = Text(Body(req), "id"), email = Text(Body(req), "email");
         if (id.Length == 0 && email.Length == 0) return Error("Specify an account id or email to impersonate", 400);
+        AccountsCanBeRead();
         // Ids are compared as texts; an account past the listed ones is looked up by its id
         var account = id.Length > 0 ? LynAuth.FindAccount(id)
             : LynAuth.ImpersonatableAccounts(1000).FirstOrDefault(a => string.Equals(a.GetValueOrDefault("email")?.ToString(), email, StringComparison.OrdinalIgnoreCase));

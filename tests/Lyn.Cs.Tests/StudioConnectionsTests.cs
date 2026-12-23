@@ -179,7 +179,7 @@ public static class StudioConnectionsTests
             var overview = Get(app, "overview");
             Same(Map(("dbConnected", false), ("dbDriver", "sqlite"), ("tablesCount", 0), ("pagesCount", 1)), Pick(overview, "dbConnected", "dbDriver", "tablesCount", "pagesCount"), "the overview still answers");
             foreach (string action in new[] { "db/tables", "db/rows?table=users", "migrations", "impersonation" }) StudioError(app, action, null);
-            foreach (var (action, body) in new[] { ("db/query", Map(("sql", "SELECT 1"))), ("migrations/run", Map()), ("migrations/rollback", Map()) }) StudioError(app, action, body);
+            foreach (var (action, body) in new[] { ("db/query", Map(("sql", "SELECT 1"))), ("migrations/run", Map()), ("migrations/rollback", Map()), ("impersonation/start", Map(("id", 7))), ("impersonation/start", Map(("email", "a@b.example"))) }) StudioError(app, action, body);
             foreach (string action in new[] { "routes", "graph", "services", "middlewares", "cache", "profiler", "diagnostics", "db/connections", "queue", "schedules", "live", "mail", "ui/catalog" }) Get(app, action);
 
             // It is asked again: a database that is back is used
@@ -189,23 +189,29 @@ public static class StudioConnectionsTests
             Same(List(Map(("one", 1))), Post(app, "db/query", ("sql", "SELECT 1 AS one"))["rows"], "and answers");
             Same(List(Map(("id", 2))), Post(app, "db/query", ("sql", "SELECT 1 AS id, 2 AS id"))["rows"], "of two columns of one name the last is there");
 
-            // A view whose table is gone, and a mistake
+            // A table that is there and can't be read, and a mistake
             var db = LynDb.Connection();
-            db.Execute("CREATE TABLE gone (id INTEGER PRIMARY KEY); CREATE VIEW broken AS SELECT * FROM gone; CREATE TABLE good (id INTEGER PRIMARY KEY); DROP TABLE gone;");
+            db.Execute("CREATE TABLE good (id INTEGER PRIMARY KEY); PRAGMA writable_schema=ON; INSERT INTO sqlite_master VALUES ('table', 'broken', 'broken', 0, 'CREATE VIRTUAL TABLE broken USING nosuchmodule(a)');");
             var tables = Get(app, "db/tables");
             Same(0, By(tables, "tables", "name", "good")["rows"], "the others are listed");
-            if (Items(tables, "tables").Any(t => "broken".Equals(Value(t, "name"))))
-            {
-                Same(Map(("rows", null), ("columns", List())), Pick(By(tables, "tables", "name", "broken"), "rows", "columns"), "one that can't be read");
-                AssertContains((string)By(tables, "tables", "name", "broken")["error"]!, "gone");
-                AssertContains(StudioError(app, "db/rows?table=broken", null), "gone", "it is there, so it isn't a 404");
-            }
+            Same(Map(("rows", null), ("columns", List())), Pick(By(tables, "tables", "name", "broken"), "rows", "columns"), "one that can't be read");
+            AssertContains((string)By(tables, "tables", "name", "broken")["error"]!, "nosuchmodule");
+            AssertContains(StudioError(app, "db/rows?table=broken", null), "nosuchmodule", "it is there, so it isn't a 404");
             AssertContains(StudioError(app, "db/query", Map(("sql", "SELECT nope FROM good"))), "nope", "the database's own words");
+
+            // Somebody who is signed in as an account of a database that then goes away
+            db.Execute("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, password TEXT); INSERT INTO users (name, password) VALUES ('Maya', 'x');");
+            var started = StudioContractTests.Ask(app, "POST", "impersonation/start", FromStudio, body: Map(("id", 1)));
+            AssertEqual(200, started.Status, started.Body());
+            string cookie = started.SetCookies[0].Split(';')[0];
+            Same("Maya", Value(StudioContractTests.Get(app, "impersonation", cookie), "currentUser", "name"), "signed in as");
 
             // A driver's connection that doesn't open
             LynDb.ConnectAdo(new ClosedConnection("password=S3cret refused"), "default", LynDb.SqlDialect.Postgres);
             foreach (string action in new[] { "db/tables", "db/rows?table=orders", "migrations" }) Refused(app, 500, $"password={Dots} refused", action, null);
             Same(Map(("dbConnected", false), ("dbDriver", "postgres")), Pick(Get(app, "overview"), "dbConnected", "dbDriver"), "as before");
+            Same(false, StudioContractTests.Get(app, "overview", cookie)["dbConnected"], "also for them");
+            foreach (string action in new[] { "routes", "diagnostics", "queue", "live" }) StudioContractTests.Get(app, action, cookie);
         });
     }
 

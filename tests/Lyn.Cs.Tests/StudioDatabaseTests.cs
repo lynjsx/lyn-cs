@@ -186,6 +186,42 @@ public static class StudioDatabaseTests
         db.Execute("INSERT INTO users VALUES (?, ?, ?, ?, ?);", new object?[] { id, "ada@example.com", "ada", "Ada", LynAuth.HashPassword("correct horse") });
         AssertEqual("ada@example.com", LynAuth.AttemptByEmailOrUsername("ADA", "correct horse")?["email"], "by name");
         AssertTrue(LynAuth.AttemptByEmailOrUsername("nobody", "correct horse") is null);
+
+        LynAuth.Logout();
+        // Studio and the console with them: an id that no uuid can be is nobody, not an error of the database
+        Dictionary<string, string> tools = With(Local, "X-Lyn-Admin", "1", "Content-Type", "application/json");
+        Dictionary<string, object?> Tool(int status, string method, string path, object? body = null)
+        {
+            var res = Call(app, method, "/_lyn/" + path, tools, body);
+            AssertEqual(status, res.Status, $"{method} {path}: {res.Status} {res.Body()}");
+            return Lyn.Json.LynJson.ParseObject(res.Body());
+        }
+        Same(id, Value(Tool(200, "GET", "studio/api/impersonation"), "accounts", 0, "id"), "the account");
+        Same("Ada", Value(Tool(200, "POST", "studio/api/impersonation/start", Map(("id", id))), "currentUser", "name"), "signed in as");
+        foreach (object nobody in new object[] { "7", 7, "not a uuid" }) Tool(404, "POST", "studio/api/impersonation/start", Map(("id", nobody)));
+        app.Admin(new Lyn.Admin.AdminPanel.Config { Guard = _ => true });
+        AssertEqual(0, Items(Tool(200, "GET", "admin/api/rbac"), "roles").Count, "none yet");
+        AssertFalse(db.HasTable("lyn_roles"), "and looking makes no tables");
+        object? role = Value(Tool(200, "POST", "admin/api/rbac/roles", Map(("name", "Editor"), ("permissions", List("notes.*")))), "role", "id");
+        Tool(200, "POST", "admin/api/rbac/groups", Map(("name", "Desk"), ("roleIds", List(role)), ("memberIds", List(id))));
+        Same(List("notes.*"), Tool(200, "GET", "admin/api/rbac/inspect?userId=" + id)["permissions"], "through the group");
+        foreach (string nobody in new[] { "7", "not%20a%20uuid", "00000000-0000-0000-0000-000000000000" }) Tool(404, "GET", "admin/api/rbac/inspect?userId=" + nobody);
+        AssertContains((string)Tool(422, "POST", "admin/api/rbac/roles", Map(("name", "Editor")))["error"]!, "already exists");
+        Tool(422, "POST", "admin/api/rbac/groups", Map(("name", "Ghosts"), ("roleIds", List(99999))));
+        AssertEqual(1, Items(Tool(200, "GET", "admin/api/rbac"), "groups").Count, "nothing was made, and the connection can go on");
+        Same(true, Tool(200, "DELETE", "admin/api/rbac/roles", Map(("id", role)))["deleted"], "deleted");
+        Same(List(), Tool(200, "GET", "admin/api/rbac/inspect?userId=" + id)["permissions"], "and gone from the group");
+
+        // Tables of the search path, not only of "public"; one this user may not read is listed, and says so
+        db.Execute("CREATE SCHEMA shop; CREATE TABLE shop.stock (sku TEXT PRIMARY KEY, n INT); INSERT INTO shop.stock VALUES ('a', 1); CREATE SCHEMA other; CREATE TABLE other.hidden (id INT); GRANT USAGE ON SCHEMA shop TO reader; SET search_path TO shop, public;");
+        var listed = Items(Tool(200, "GET", "studio/api/db/tables"), "tables").Select(x => (string)Value(x, "name")!).ToList();
+        AssertTrue(listed.Contains("stock") && listed.Contains("notes") && !listed.Contains("hidden"), string.Join(", ", listed));
+        Same(List(Map(("sku", "a"), ("n", 1))), Tool(200, "GET", "studio/api/db/rows?table=stock")["items"], "and its rows");
+        LynDb.Connection("reader").Execute("SET search_path TO shop, public;");
+        Tool(200, "GET", "studio/api/db/rows?table=notes&connection=reader");
+        AssertContains((string)Tool(500, "GET", "studio/api/db/rows?table=stock&connection=reader")["error"]!, "permission denied");
+        AssertContains((string)Tool(500, "POST", "studio/api/db/query", Map(("sql", "SELECT nope FROM notes")))["error"]!, "nope");
+        Same(List(Map(("one", 1))), Tool(200, "POST", "studio/api/db/query", Map(("sql", "SELECT 1 AS one")))["rows"], "after a mistake the next one works");
         app.Project.Dispose();
     }
 

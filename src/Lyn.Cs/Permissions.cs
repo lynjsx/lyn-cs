@@ -243,6 +243,12 @@ public static class Permissions
     /// <summary>As <see cref="HasTables"/>, but a database that doesn't answer is an error, not one without roles.</summary>
     private static bool TablesAreThere() => LynDb.Connection() is var db && db.TableIsThere(TableRoles) && db.TableIsThere(TableRolePermissions);
 
+    /// <summary>Throws when there is a database that doesn't answer: somebody it doesn't know isn't somebody without roles.</summary>
+    internal static void DatabaseAnswers()
+    {
+        if (UseDb()) TablesAreThere();
+    }
+
     /// <summary>
     /// Checks and changes roles or groups in one transaction: nobody sees half of a change, and one that fails halfway leaves
     /// nothing. Grants that were read before are forgotten when it is there for everyone.
@@ -389,6 +395,9 @@ public static class Permissions
                     ["slug"] = cleanSlug, ["name"] = cleanName, ["description"] = description ?? "",
                     ["is_system"] = isSystem ? 1 : 0, ["created_at"] = now, ["updated_at"] = now
                 });
+                // What an earlier version, or somebody by hand, stored for this id when nothing had it
+                LynDb.Table(TableUserRoles).Where("role_id", id).Delete();
+                LynDb.Table(TableGroupRoles).Where("role_id", id).Delete();
                 WritePermissions(id, normPerms);
                 return GetRole(id)!;
             });
@@ -571,6 +580,8 @@ public static class Permissions
                     ["slug"] = cleanSlug, ["name"] = cleanName, ["description"] = description ?? "",
                     ["created_at"] = now, ["updated_at"] = now
                 });
+                LynDb.Table(TableGroupRoles).Where("group_id", id).Delete(); // (as for a role: of a group that nothing was)
+                LynDb.Table(TableGroupMembers).Where("group_id", id).Delete();
                 foreach (int rid in roles) Link(TableGroupRoles, "group_id", id, "role_id", rid);
                 foreach (string uid in members) Link(TableGroupMembers, "group_id", id, "user_id", uid);
                 return ListUserGroups().First(g => (int)g["id"]! == id);
