@@ -23,8 +23,8 @@ internal static class Mask
     private static readonly Regex Password = new("""\b(password|passwd|pwd)(\s*=\s*)(?>"[^"]*"?|'[^']*'?|[^\s;,&)]+)""",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
 
-    /// <summary>Whether a setting of this name holds a secret.</summary>
-    public static bool IsSecretName(string name) => SecretName.IsMatch(name);
+    /// <summary>Whether a setting of this name holds a secret. (The shell's PWD, OLDPWD and SSH_AUTH_SOCK are paths.)</summary>
+    public static bool IsSecretName(string name) => name is not ("PWD" or "OLDPWD" or "SSH_AUTH_SOCK") && SecretName.IsMatch(name);
 
     /// <summary>An error's message for a developer, without its secrets, at most 1,000 characters; its type when it has none.</summary>
     public static string Message(Exception e) => Message(Said(e));

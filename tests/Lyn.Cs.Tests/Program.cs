@@ -4,6 +4,9 @@ using Lyn.Cs.Tests;
 using Lyn.Http;
 using static Lyn.Cs.Tests.TestRunner;
 
+// The other process of ActivityStoreTests
+if (args is ["--hold", var cache, var key]) return ActivityStoreTests.Hold(cache, key);
+
 // Each file starts from a fresh process state (B4): no connection, grant cache or rate bucket carries over.
 // With arguments, only the test classes named run (dotnet run -- DocChallengeTests); "LiveE2E" names the last suite.
 bool Only(string name) => args.Length == 0 || args.Contains(name);
@@ -27,6 +30,8 @@ foreach (var (name, run) in new (string, Action)[]
     ("OnlineComponentTests", OnlineComponentTests.Run),
     ("StudioDatabaseTests", StudioDatabaseTests.Run),
     ("EdgeCaseTests", EdgeCaseTests.Run),
+    ("ActivityStoreTests", ActivityStoreTests.Run),
+    ("SqlPlaceholdersTests", SqlPlaceholdersTests.Run),
     ("StudioActivityTests", StudioActivityTests.Run),
     ("StudioContractTests", StudioContractTests.Run),
     ("AdminContractTests", AdminContractTests.Run),
