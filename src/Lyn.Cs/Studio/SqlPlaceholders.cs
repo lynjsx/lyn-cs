@@ -95,7 +95,11 @@ internal sealed class SqlPlaceholders
                 while (end < n && InWord(sql[end])) end++;
                 all.Add(new(Kind.Word, sql[at..end]));
             }
-            else if (c == '?') all.Add(new(Kind.Placeholder, "?"));
+            else if (c == '?')
+            {
+                if (char.IsAsciiDigit(next)) return null; // ?2, whose value goes by its number
+                all.Add(new(Kind.Placeholder, "?"));
+            }
             else
             {
                 if (char.IsAsciiDigit(c)) while (end < n && (InTag(sql[end]) || sql[end] == '.')) end++;
@@ -268,8 +272,9 @@ internal sealed class SqlPlaceholders
                 Clause("");
                 top.Into = null;
                 break;
-            case "*" when top.List is not null && new[] { ".", ",", "SELECT", "DISTINCT", "ALL" }.Any(before => Is(i - 1, before)):
-                top.List = Row.Unknown; // SELECT u.*, ?: how many columns come before it isn't known
+            case "*" when new[] { ".", ",", "SELECT", "DISTINCT", "ALL" }.Any(before => Is(i - 1, before)):
+                if (top.List is not null) top.List = Row.Unknown; // SELECT u.*, ?: how many columns come before it isn't known
+                else if (_open.Count > 1) Add(top.Names, Unknown, 0); // (SELECT * FROM t) = ?
                 break;
         }
         return i;

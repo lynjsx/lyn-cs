@@ -94,7 +94,11 @@ public static class SqlPlaceholdersTests
         ("UPDATE t SET (secret, a) = (SELECT ?, ?), b = ?", "secret+a secret+a b"),
         ("SELECT 1 FROM t WHERE (SELECT secret, b FROM x) = ? AND c = ?", "secret+b c"),
         ("SELECT 1 FROM t WHERE (?, ?) = (secret, a)", "secret+a secret+a"),
-        ("INSERT INTO t (a, secret) SELECT CAST(? AS TEXT), ?::text", "a+TEXT secret")
+        ("INSERT INTO t (a, secret) SELECT CAST(? AS TEXT), ?::text", "a+TEXT secret"),
+        // Not in lyn-php's tests
+        ("SELECT 1 FROM t WHERE (SELECT * FROM u WHERE id = ?) = ? AND b IN (SELECT u.* FROM u) AND c = ?", "id ? c"),
+        ("SELECT * FROM t WHERE a = b * ? AND EXISTS (SELECT * FROM u WHERE c = ?) AND d = (SELECT COUNT(*) FROM u WHERE e = ?)", "a+b c d+e"),
+        ("SELECT CASE secret WHEN ? THEN ? END FROM t WHERE secret || a = ?", "secret  secret+a")
     };
 
     private static void Statements()
@@ -117,6 +121,7 @@ public static class SqlPlaceholdersTests
         // JDBC's ?? for the operator ? is two values here; a value with a name isn't one of the list
         AssertEqual("data data e", Columns("SELECT 1 WHERE data ?? 'k' AND e = ?", 3), "two");
         AssertEqual("b", Columns("SELECT 1 WHERE a = :token AND b = ?::text", 1), "by its name");
+        AssertEqual("? ?", Columns("SELECT 1 WHERE a = ?2 AND secret = ?1", 2), "by their numbers");
         // Another number of values than placeholders: nothing is said
         AssertEqual("? ? ?", Columns("SELECT 1 WHERE a = ?", 3), "too few");
         AssertEqual("?", Columns("SELECT 1", 1), "none");

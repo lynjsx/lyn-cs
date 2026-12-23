@@ -382,5 +382,10 @@ public static class StudioConnectionsTests
         Same(List(List("u-1", "Maya"), List("u-2", "Zoë")), Items(Get(app, "impersonation"), "accounts").Select(a => List(Value(a, "id"), Value(a, "name"))), "the one that says who somebody is");
         Same(List("u-2", "Zoë"), new[] { "id", "name" }.Select(k => Value(Post(app, "impersonation/start", ("id", "u-2")), "currentUser", k)), "and is found by it");
         StudioContractTests.Refused(404, app, "impersonation/start", ("id", 2));
+        // What is given to one counts for no other whose other id it is
+        LynDb.Connection().Execute("INSERT INTO users (id, uid, name, password) VALUES (9, '1', 'Ann', 'x')");
+        int role = Convert.ToInt32(Permissions.CreateRole("Reader", permissions: new[] { "notes.read" })["id"]);
+        Permissions.AssignRoleToUser("1", role);
+        Same(List(true, false), new[] { "1", "u-1" }.Select(id => Permissions.Allowed("notes.read", LynAuth.FindAccount(id))), "Ann's uid is Maya's id");
     });
 }
