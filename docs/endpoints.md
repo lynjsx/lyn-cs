@@ -175,7 +175,7 @@ public Dict search(List<string> tag, LynRequest req, string q = "") =>
   ```json
   { "ok": false, "error": "Already taken", "errors": { "email": "Already taken" } }
   ```
-- **Unexpected exception**: logs a unique 12-character hex reference ID (`ref`) to stderr with `.lyncs` line mapping, returning the message only in dev mode and generic `"Internal server error"` in production.
+- **Unexpected exception**: logs a unique 12-character hex reference ID (`ref`) to stderr with `.lyncs` line mapping, returning the message only to you [at this computer](studio-lsp-testing.md#who-counts-as-this-computer) in development, with passwords masked, and generic `"Internal server error"` to everybody else.
 
 ---
 

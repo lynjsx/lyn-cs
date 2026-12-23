@@ -42,7 +42,7 @@ is written in small letters, as here.
 `"extension"` in lyn.json says which one the generators write (`lyncs make:component`, `make:page`, `make:crud`,
 `ui:add`, `ui:install`, Studio's UI kit). `lyncs new my-app --ext=lcs` starts an app with it. A component can't be in
 two files, so having both `Card.lyncs` and `Card.lcs` is an error that names both files, and so are two layouts or two
-404 pages in one folder. The generators replace or refuse the file that is there, whichever extension it has.
+404 pages in one folder and two page files for one address. The generators replace or refuse the file that is there, whichever extension it has.
 
 Every Lyn port has two extensions: its own `.lyn…` one, and `l` with the language's (`.lphp`, `.lpy`, `.lrs`, `.lgo`).
 These guides write `.lyncs`; all they say holds for `.lcs`.

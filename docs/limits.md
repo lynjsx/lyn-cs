@@ -159,7 +159,7 @@ To keep `Lyn.Cs.dll` at **zero external NuGet dependencies**, `RoslynCompiler` l
 | **Database** | `LynDb.Connect("storage/app.sqlite", wal: true)` | `LynDb.ConnectAdo(...)` with PostgreSQL / SQL Server / MySQL |
 | **Cache** | `LynCache.MemoryStore` | `LynCache.RedisStore` (pure-C# TCP RESP2) |
 | **File Storage** | `LynStorage.LocalDisk` | `LynStorage.S3Disk` (pure-C# AWS SigV4 for S3 / R2 / MinIO) |
-| **Realtime `live()`** | Single-node `LiveHub` (ETag `304` + SSE) | `LiveHub.UseRedis(...)` or `LiveHub.UseMercure(...)` |
+| **Realtime `live()`** | Single-node `LiveHub` (ETag `304` + SSE) | [Events stay in their server process](live.md#multi-node-scale-out-transports-zero-nuget-packages): sticky sessions, or a transport of your own that receives |
 | **Job Queue** | In-memory `LynQueue` | `LynQueue.Configure("storage/queue")` + dedicated worker process |
 | **Token Revocations** | In-memory map | `LynAuth.SetTokenRevocations(new FileTokenRevocations(...))` or custom `ITokenRevocations` backed by DB/Redis |
 | **Sessions & Secrets** | Ephemeral dev secret | Set 32+ byte `LYN_APP_SECRET` (and `LYN_SERVICE_SECRET` for `--split`) |
@@ -175,7 +175,7 @@ Before deploying any Lyn C# app to public users, verify each item below:
 3. **Admin guard**: Configure `Ability`, `Guard`, `Authenticate`, or `LYN_ADMIN_PASSWORD_HASH` on `app.Admin(...)` (or call `app.DisableAdmin()` if you do not use `/_lyn/admin`).
 4. **CI verification**: Run `./bin/lyncs check --format github` and `dotnet test` in CI before building container images.
 5. **Runtime base image**: Ensure the .NET SDK is available in your container if `.lyncs` files compile dynamically at startup.
-6. **External state**: Move cache, live events, and uploads to `RedisStore`, `UseRedis`/`UseMercure`, and `S3Disk` if running more than one server instance.
+6. **External state**: Move the cache and uploads to `RedisStore` and `S3Disk` if running more than one server instance. [Live events](live.md#multi-node-scale-out-transports-zero-nuget-packages) stay in the process that sent them.
 7. **Proxy & HTTPS**: Behind a reverse proxy, set `"trusted_proxies"` so rate limits see real client IPs and Lyn knows the request came over HTTPS. Turn on `"hsts": true` once the site is HTTPS-only.
 
 ---
@@ -334,7 +334,25 @@ Studio, the Admin Console, the project layout and `lyn.json` are now the same as
 - **A scheduled task with a cron expression that can't be read** stops no other task any more. It never runs, and `lyncs schedule:run` names it as failed and exits with `1`.
 - **Roles and groups**: `Permissions` refuses the id of a role or group that doesn't exist, and changes everything of one call or nothing. Stored rows that name a role or group that isn't there give nobody anything, and are removed when a new one gets that id.
 - **`<textarea value={...}>`**: the server writes the value as the text of the field, so it shows without JavaScript too (it was an attribute, which browsers ignore). The browser keeps that text, and what a visitor typed before the scripts ran.
-- **Programs lyn-cs starts** (`sqlite3`, `dotnet`, `node`, scheduled commands) are looked for on `PATH` first. A file with such a name in the project's own folder used to be started instead; write `./name` to start that one.
+- **Programs lyn-cs starts** (`sqlite3`, `dotnet`, `node`, scheduled commands) are looked for on `PATH` first. A file with such a name in the project's own folder used to be started instead; write `./name` to start that one. `sqlite3` is never taken from the project's folder.
+- **Error details** (message, source code, paths, stack) go only to a visitor [at this computer](studio-lsp-testing.md#who-counts-as-this-computer) in development, on pages and in the JSON of server functions. Someone who opens your development server from elsewhere gets a plain error. Passwords and keys in a message are masked for you too.
+- **Errors name the line of the statement or element** in the `.lyncs` file, also inside markup and in the terminal (`ui/pages/index.lyncs:12: ...`), and several broken files are reported together.
+- **The Admin Console stays closed while its accounts can't be read**: pages answer `403` with the reason, the API `503`. `LYN_ADMIN_PASSWORD`, a `Guard` or `Authenticate` of your own and `RequireLogin = false` go on working.
+- **`custom`, `form`, `action` and `import` panels** never load by themselves in the console, `AutoLoad = "true"` included: they have a button.
+- **OAuth sign-in** refuses a profile without an id (missing, empty, or not a string or number).
+- **An account whose `id` is empty** has no roles or permissions of its own; it could get those of another account.
+- **Validation**: a line break at the end of a value no longer passes `email`, `url`, `int`, `numeric` or a `regex` that ends in `$`. Trim what comes from a form, or allow it in the expression.
+- **`Execute`, `Update` and `Delete`** on the `sqlite3` driver return how many rows the statement changed, `0` included.
+- **A failing migration's message** begins with the migration's name.
+- **Scheduled tasks**: a time (`DailyAt("noon")`) or time zone that can't be read stops that task, not the app. The task shows its problem in Studio, `schedule:list` and the log.
+- **Live events are numbered by the clock**, so a browser that was connected before a restart gets the ones after it. Don't expect the first event to be number 1.
+- **`<select value={...}>`**: the server marks the option of that value, so the right one shows before the scripts run. `true` as the value of a `<select>` or `<textarea>` is `1`, as in the browser.
+- **What a visitor types before the scripts have run** stays in inputs inside a block that the browser updates, as it did elsewhere.
+- **Headers and cookies**: a character outside ASCII is sent percent-encoded (`/č` as `/%C4%8D`), in redirects and everywhere else. On Kestrel it used to become `?`.
+- **Studio's profiler and error pages hide more**: passwords bound in more forms of SQL, numbers sent under a secret's name, and tokens in an address that is part of another address.
+- **Source files may also end in `.lcs`** ([File extensions](project-structure.md#file-extensions)). A `.lcs` file under a source folder that was ignored before is compiled now.
+- **Two layouts or two 404 pages in one folder, and two page files for one address** (`about.lyncs` and `about/index.lyncs`, or `[id].lyncs` and `[slug].lyncs` side by side) are an error that names both files. Until now one of them was never shown.
+- **`ui:add` and `make:*`** work in an app that has an error in another file.
 - **`lyn.json`**: a key that is almost a setting (`"compnents"`) is named, with the one it may stand for.
 
 ---
@@ -348,7 +366,7 @@ That is expected once: tokens from older builds have no purpose and are refused.
 Both `LynAuth.Secret()` and `app.Admin()` intentionally **fail closed** when `LYN_ENV=production` / `--prod` is active. Set a `LYN_APP_SECRET` of at least 32 bytes (for example the output of `openssl rand -hex 32`) and configure `AdminPanel.Config` (`Ability`, `Guard`, `Authenticate`, or `LYN_ADMIN_PASSWORD_HASH`) in your deployment environment variables.
 
 **Keeping `MemoryStore` when scaling to 2+ web servers**
-Each server has its own RAM, so `MemoryStore` and in-memory `LynQueue` are not shared between replicas. Switch to `RedisStore`, `UseRedis`/`UseMercure`, and `S3Disk` before running multiple web nodes behind a load balancer.
+Each server has its own RAM, so `MemoryStore` and in-memory `LynQueue` are not shared between replicas. Switch to `RedisStore` and `S3Disk`, and keep each browser on one server if pages use `live()`, before running multiple web nodes behind a load balancer.
 
 ---
 

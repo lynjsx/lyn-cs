@@ -112,11 +112,13 @@ Apache sends the address by itself, and needs `ProxyPreserveHost On`. Add a name
 
 Because Lyn compiles `.lyncs` files into C# with embedded PDB debug symbols and registers exact line maps in `LynSourceMap`, both Roslyn compile errors and runtime exceptions automatically map back to the original `.lyncs` filename, line number, column, and highlighted source code snippet — never leaving you guessing inside generated C#. Inside JSX, an error names the line of the element or `{expression}` it is in; its column counts from the start of that element's generated code, so trust the line first. An exception's stack shows the `.lyncs` line of each of your frames (a page, a component, a server function), and the `ref` line in the log names the first of them.
 
+The page is for you alone: only a visitor [at this computer](#who-counts-as-this-computer) gets the message, the source code, the paths and the stack, and passwords and keys in them are masked. Everybody else gets a plain error page with the `ref`, and so does everybody in production.
+
 ---
 
 ## 2. Hot Reloading (HMR) Walkthrough
 
-Saving a `.lyncs` file during `./bin/lyncs serve` updates your running server and open pages without restarting `dotnet` or losing your place in the browser.
+Saving a `.lyncs` or `.lcs` file during `./bin/lyncs serve` updates your running server and open pages without restarting `dotnet` or losing your place in the browser.
 
 ### What Happens Step-by-Step When You Save a `.lyncs` File
 

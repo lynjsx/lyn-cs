@@ -27,7 +27,13 @@ jobs:
         dotnet: ['11.0.x']
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    services:
+      redis:
+        image: redis:7-alpine
+        ports: ['6379:6379']
+        options: --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 3s --health-retries 10
     env:
+      LYN_TEST_REDIS_PORT: '6379' # the cache's Redis store and the live events that go out through Redis
       DOTNET_NOLOGO: 'true'
       DOTNET_CLI_TELEMETRY_OPTOUT: 'true'
       # A fresh install dir holding only this SDK, so RoslynCompiler can't pick one of the image's other SDKs

@@ -400,6 +400,8 @@ public sealed partial class LynProject : IDisposable
         return 1;
     }
 
+    private static readonly Regex PartNameRe = new("(?<=/)([:*])[^/]*", RegexOptions.CultureInvariant);
+
     /// <summary>
     /// Components and server functions are known by their name in the whole app: of two with one name, the one loaded
     /// last would replace the other, with its guards (a [Permission] on one, none on the other). A compile error.
@@ -419,7 +421,9 @@ public sealed partial class LynProject : IDisposable
         {
             if (Config.PagesDir() is not { } pagesDir || !LynConfig.Within(cf.File, pagesDir) || cf.Analysis.Components.Count == 0) continue;
             string stem = SourceFile.Name(cf.File), kind = IsLayout(stem) ? "layout" : IsNotFound(stem) ? "not_found" : "";
-            string place = kind.Length > 0 ? Path.Combine(Path.GetDirectoryName(cf.File)!, kind) : SourceFile.Without(cf.File);
+            if (kind.Length == 0 && cf.Analysis.Components[^1].Route is not null) continue; // its address is its own
+            // (the names of an address's parts don't matter: [id] and [slug] take the same addresses)
+            string place = kind.Length > 0 ? Path.Combine(Path.GetDirectoryName(cf.File)!, kind) : PartNameRe.Replace(FilePathToRoute(pagesDir, cf.File), "$1");
             if (!places.TryAdd(place, cf.File))
                 throw new LynErrors.CompileError($"{DisplayPath(cf.File)} and {DisplayPath(places[place])} are both the {(kind == "layout" ? "layout of this folder" : kind.Length > 0 ? "404 page of this folder" : "page of the same address")}: keep one of them", cf.File, 1, 1);
         }

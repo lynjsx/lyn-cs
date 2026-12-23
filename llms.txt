@@ -8,7 +8,7 @@
 ```bash
 dotnet build src/Lyn.Cs.Cli/Lyn.Cs.Cli.csproj -c Release
 ./bin/lyncs new my-app           # presets: default, --minimal, --api, --saas
-./bin/lyncs check my-app         # compile all .lyncs files via Roslyn; reports file:line:col
+./bin/lyncs check my-app         # compile all .lyncs and .lcs files via Roslyn; reports file:line:col
 ./bin/lyncs serve --dir my-app   # DevServer + hot reload + Lyn Studio at /_lyn/studio
 ```
 
@@ -107,7 +107,7 @@ public LynNode Home() {
   - `LynAuth` — PBKDF2-HMAC-SHA256 (600k), HMAC sessions with expiry, revocable Bearer tokens + `FileTokenRevocations`, purpose-bound tokens (`EncodeSession` = `session`, `IssueToken` = `api`, Admin cookie = `admin`, custom `SignToken(purpose, claims, ttl)` / `VerifyToken(purpose, token)`; a token is refused for any other purpose), `LynResponse.WithSessionCookie(name, token, maxAge, req)`, CSRF, Gates delegating to `Permissions`, OAuth 2.0 PKCE `S256` (GitHub/Google/Discord/Microsoft).
   - `LynQueue` — disk-durable queue, priority, delay, `uniqueKey` dedupe, exponential retries, dead-letter recovery, live `job.Progress()` -> `jobProgress(id)`.
   - `LynSchedule` — 5-field cron parser + overlap locks; due tasks use `LynSchedule.TimeZone` (`UseTimeZone(id)` / `LYN_SCHEDULE_TZ`, default local) with DST rules (`IsDue(expr, instant, zone)`); `Command(..., timeoutSeconds)` fails on non-zero exit; `lyncs schedule:run` exits 1 on failure; an expression that can't be read never runs and is reported as failed.
-  - `LiveHub` — auto-tracked DB tables/rows, allowlists & authorizers, ETag `304`, SSE, `RedisLiveTransport`, `MercureLiveTransport`.
+  - `LiveHub` — auto-tracked DB tables/rows, allowlists & authorizers, ETag `304`, SSE. Browsers get the events of their own server process only; `RedisLiveTransport` and `MercureLiveTransport` send events on to other programs and receive none (`ILiveTransport.Poll` can).
   - `LynService` & `LynEvents` — `X-Lyn-Service-Sig-V3` signed cross-service RPCs (HMAC over `ts.METHOD.path.body`) with replay protection + round-robin failover. Service-only nodes accept V3 only; app nodes also accept V2 from older callers.
   - `UiKit` (`lyncs ui:add DataTable|VirtualList|Pagination|CrudPanel`) — pre-built zero-JS components + `ui:export` / `ui:install` bundles.
   - `AspNetCoreAdapter` — zero-NuGet reflection bridge for Minimal APIs / MVC / Razor Pages (`ViewHelper.Render`, `TryHandleHttpContextAsync`).

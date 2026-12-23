@@ -709,12 +709,12 @@ public static class DocChallengeTests
                 """, "ui/pages/still.lyncs", """
                 public LynNode Still() {
                     string t = "\n<b>";
-                    return (<form><textarea name="a" value={t}></textarea><textarea name="b" value="fixed" rows={3}></textarea><textarea name="c" value={null}>child</textarea><textarea name="d" value></textarea><input value={"x"} /></form>);
+                    return (<form><textarea name="a" value={t}></textarea><textarea name="b" value="fixed" rows={3}></textarea><textarea name="c" value={null}>child</textarea><textarea name="d" value></textarea><textarea name="e" value={3 > 2}></textarea><textarea name="f" value={3 > 4}></textarea><input value={"x"} /></form>);
                 }
                 """));
             // A page without any script: the text is all that shows the value
             AssertContains((string)PageOf(app, "/still")["body"]!, "<form><textarea name=\"a\">\n\n&lt;b&gt;</textarea><textarea name=\"b\" rows=\"3\">fixed</textarea>"
-                + "<textarea name=\"c\"></textarea><textarea name=\"d\"></textarea><input value=\"x\"></form>");
+                + "<textarea name=\"c\"></textarea><textarea name=\"d\"></textarea><textarea name=\"e\">1</textarea><textarea name=\"f\"></textarea><input value=\"x\"></form>");
 
             if (!HasNode()) return;
             const string names = """

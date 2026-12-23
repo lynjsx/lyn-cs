@@ -291,6 +291,8 @@ public static class RemoteRegistry
         try
         {
             string hash = Hash(System.IO.File.ReadAllBytes(written));
+            // Renamed to the other extension since: it is still this component
+            foreach (string other in SourceFile.Extensions.Select(e => $"{SourceFile.Without(written)}.{e}").Where(o => !System.IO.File.Exists(o))) components.Remove(LockKey(lockFile, other));
             components[LockKey(lockFile, written)] = new Dictionary<string, object?>
             {
                 ["repo"] = p.Repo, ["branch"] = branch, ["commit"] = p.Commit, ["file"] = path, ["url"] = p.Url, ["sourceSha256"] = p.Sha256, ["sha256"] = hash,

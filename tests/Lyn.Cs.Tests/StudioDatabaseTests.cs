@@ -8,6 +8,7 @@ using Lyn.Cache;
 using Lyn.Db;
 using Lyn.Http;
 using Lyn.Json;
+using Lyn.Runtime;
 using Lyn.Testing;
 using Lyn.Ui;
 using static Lyn.Cs.Tests.Contract;
@@ -31,6 +32,8 @@ public static class StudioDatabaseTests
         ATest("what each database would read as more than one statement or a write", ReadOnly);
         ATest("uuid and text ids: the generated page, accounts", TextIds);
         ATest("the Redis store lists and empties only its own keys", Redis);
+        // A server that is there for it alone: CI has one
+        if (int.TryParse(Environment.GetEnvironmentVariable("LYN_TEST_REDIS_PORT"), out int redis)) ATest("the store and the live events with a real Redis", () => RealRedis(redis));
     });
 
     private static void ATest(string name, Action body) => Test(name, () =>
@@ -388,6 +391,44 @@ public static class StudioDatabaseTests
         }
 
         public void Dispose() => _listener.Stop();
+    }
+
+    private static void RealRedis(int port)
+    {
+        string prefix = "lyn-test-" + Guid.NewGuid().ToString("N") + ":";
+        var store = new LynCache.RedisStore("127.0.0.1", port, null, prefix);
+        var others = new LynCache.RedisStore("127.0.0.1", port, null, "other-" + prefix);
+        LynCache.Use(others);
+        LynCache.Put("key", "theirs", 60);
+        LynCache.Use(store);
+        LynCache.Put("ünï ☕", Map(("a", 1)));
+        LynCache.Put("soon", "x", 60);
+        LynCache.Put("gone", "x", 1);
+        AssertEqual(5L, LynCache.Increment("n", 5, 30));
+        AssertEqual(6L, LynCache.Increment("n", 1, 30));
+        Same(Map(("a", 1)), LynCache.Get("ünï ☕"), "a value");
+        Thread.Sleep(1200);
+        AssertTrue(LynCache.Get("gone") is null && LynCache.Get("none") is null, "after its time, and never there");
+        var entries = store.Entries(100);
+        long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        Same(List("n", "soon", "ünï ☕"), entries.Select(e => e.Key), "its own keys, without the prefix");
+        AssertTrue(entries[0].ExpiresAt - now is > 20 and <= 31 && entries[1].ExpiresAt - now is > 50 and <= 61 && entries[2].ExpiresAt is null, "when they expire");
+        store.Flush();
+        AssertEqual(0, store.Entries(100).Count);
+        LynCache.Use(others);
+        AssertEqual("theirs", LynCache.Get("key"), "another app's keys stay");
+        others.Flush();
+
+        // Another program that listens gets each event
+        using var listener = new System.Net.Sockets.TcpClient("127.0.0.1", port) { ReceiveTimeout = 10000 };
+        var stream = listener.GetStream();
+        stream.Write(Encoding.UTF8.GetBytes($"SUBSCRIBE {prefix}tasks\r\n"));
+        var reader = new StreamReader(stream, Encoding.UTF8);
+        for (int i = 0; i < 6; i++) reader.ReadLine(); // the subscription's own answer
+        new LiveHub().UseRedis("127.0.0.1", port, null, prefix).Notify("tasks", Map(("title", "ünï ☕")));
+        for (int i = 0; i < 6; i++) reader.ReadLine();
+        var sent = LynJson.ParseObject(reader.ReadLine()!);
+        Same(Map(("channel", "tasks"), ("payload", Map(("title", "ünï ☕")))), Pick(sent, "channel", "payload"), "the event");
     }
 
     private static void Redis()

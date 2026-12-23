@@ -81,13 +81,18 @@ public static class SourceExtensionTests
         foreach (var (first, second, a, b, says) in new[]
         {
             ("components/Card.lyncs", "components/Card.lcs", "Card", "Card", "is also defined at"), ("pages/about.lyncs", "pages/about.lcs", "About", "Other", "are both the page of the same address"),
-            ("pages/layout.lyncs", "pages/layout.lcs", "A", "B", "are both the layout of this folder"), ("pages/not_found.lcs", "pages/NotFound.lyncs", "A", "B", "are both the 404 page of this folder")
+            ("pages/layout.lyncs", "pages/layout.lcs", "A", "B", "are both the layout of this folder"), ("pages/not_found.lcs", "pages/NotFound.lyncs", "A", "B", "are both the 404 page of this folder"),
+            ("pages/about.lyncs", "pages/About/index.lcs", "A", "B", "are both the page of the same address"), ("pages/x/[id].lyncs", "pages/x/[slug].lyncs", "A", "B", "are both the page of the same address"),
+            ("pages/[...a].lyncs", "pages/[...b].lcs", "A", "B", "are both the page of the same address")
         })
         {
             string said = Fails(says, "check", App("ui/" + first, string.Format(one, a), "ui/" + second, string.Format(one, b))) is var r ? r.Err + r.Out : "";
             AssertContains(said, "ui/" + first);
             AssertContains(said, "ui/" + second);
         }
+        // Other addresses, though one file's would take the other's too; and one that says its own
+        AssertContains(Done("check", App("ui/pages/x/[id].lyncs", string.Format(one, "A"), "ui/pages/x/index.lyncs", string.Format(one, "B"), "ui/pages/x/[...rest].lcs", string.Format(one, "C"),
+            "ui/pages/x/new.lcs", string.Format(one, "D"), "ui/pages/x/[slug].lyncs", "[Route(\"/by/:slug\")]\n" + string.Format(one, "E"), "ui/pages/index.lcs", string.Format(one, "F"))).Out, "OK: 6");
         // The same names in two folders are two pages
         AssertContains(Done("check", App("ui/pages/a/index.lyncs", string.Format(one, "A"), "ui/pages/b/index.lcs", string.Format(one, "B"), "ui/pages/a/layout.lcs", string.Format(one, "L"), "ui/pages/layout.lcs", string.Format(one, "M"))).Out, "OK: 4");
     }

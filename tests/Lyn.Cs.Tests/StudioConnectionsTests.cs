@@ -361,7 +361,7 @@ public static class StudioConnectionsTests
     {
         foreach (var (column, ann, id) in new (string, Fields, object?)[]
         {
-            ("uid", Map(("uid", "u-7"), ("name", "Ann")), "u-7"), ("uid", Map(("id", 3), ("uid", "u-7")), "u-7"), ("uid", Map(("id", 3), ("uid", null)), 3), ("id", Map(("id", 7)), 7), ("uid", Map(("name", "Ann")), null)
+            ("uid", Map(("uid", "u-7"), ("name", "Ann")), "u-7"), ("uid", Map(("id", 3), ("uid", "u-7")), "u-7"), ("uid", Map(("id", 3), ("uid", null)), null), ("id", Map(("id", 7)), 7), ("uid", Map(("name", "Ann")), null)
         })
         {
             LynAuth.Reset();

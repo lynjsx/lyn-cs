@@ -146,7 +146,7 @@ hub.Authorize((channel, user) => {
 
 ### Multi-Node Scale-Out Transports (Zero NuGet Packages)
 
-When you run multiple servers behind a load balancer, plug in Redis or Mercure so a `liveNotify(...)` on Server A reaches browsers connected to Server B:
+An event reaches the browsers that are connected to the server process that sent it. Browsers on another process don't get it, not even with Redis or Mercure: these two transports only **send** every event on, for other programs to read, and Lyn receives nothing from them. With more than one server process, keep a browser on one server (sticky sessions), run the pages that use `live()` in a single process, or write a transport that also receives (below). A page that is loaded again always shows what the database has.
 
 ```csharp
 using Lyn.Env;
@@ -168,7 +168,7 @@ app.Project.LiveHub.UseMercure(
 
 In development, Lyn Studio (`/_lyn/studio` → **Activity** → **Live Hub**) shows the channels and the latest events of this server process, and sends one.
 
-You can also implement `ILiveTransport` (`Publish` and `Poll`) to plug in PostgreSQL `LISTEN/NOTIFY`, NATS, or Azure Service Bus.
+To receive the events of other servers too, implement `ILiveTransport` and give it to `UseTransport(...)`. `Publish` sends an event on. `Poll(afterCursor, channels)` returns the events of the other servers as dictionaries with `id`, `channel`, `payload` and `ts`; the hub asks for them whenever it has nothing newer itself.
 
 ---
 
@@ -181,7 +181,7 @@ You can also implement `ILiveTransport` (`Publish` and `Poll`) to plug in Postgr
 | `hub.Allow(params string[] channels)` | Enables deny-by-default mode and allows the named channels or `prefix:*` |
 | `hub.Channel(pattern, guard)` | Allows `pattern` (`"orders"` or `"orders:*"`) and attaches a `(channel, user) => bool` guard |
 | `hub.Authorize(check)` | Sets fallback global `(channel, user) => bool` authorizer |
-| `hub.UseRedis(...)` / `hub.UseMercure(...)` / `hub.UseTransport(...)` | Attaches a multi-node scale-out transport |
+| `hub.UseRedis(...)` / `hub.UseMercure(...)` / `hub.UseTransport(...)` | Sends every event on to other programs; only a transport of your own can also receive |
 | `hub.Stats()` | Returns `{ cursor, channels, events }` |
 
 ---

@@ -233,7 +233,7 @@ public static class OnlineComponentTests
         AssertThrows<Exception>(() => Install("x/Broken.lyncs"));
         AssertFalse(File.Exists(Path.Combine(to, "Broken.lyncs")), "one that doesn't compile isn't written");
         Throws("defines no component", () => Install("x/None.lyncs"));
-        Throws("Only .lyncs or .lyn-ui.json", () => Install("README.md"));
+        Throws("Only .lyncs, .lcs or .lyn-ui.json", () => Install("README.md"));
         Throws("Not a commit", () => Install("x/Card.lyncs", "main", true));
 
         // One the project wouldn't build with: neither the file nor an entry in the lock file
@@ -252,6 +252,12 @@ public static class OnlineComponentTests
         Install("x/Card.lyncs", OtherSha, true);
         AssertContains(File.ReadAllText(Path.Combine(to, "Card.lyncs")), "<i>");
         AssertContains(File.ReadAllText(lockFile), OtherSha);
+        // Renamed to the other extension, and installed again: that file is written, and stays one entry
+        File.Move(Path.Combine(to, "Card.lyncs"), Path.Combine(to, "Card.lcs"));
+        Install("x/Card.lyncs", OtherSha, true);
+        AssertFalse(File.Exists(Path.Combine(to, "Card.lyncs")), "no second file");
+        Same(Contract.List("ui/components/Card.lcs", "ui/components/Fits.lyncs", "ui/components/Tag.lyncs"), At(LynJson.Parse(File.ReadAllText(lockFile)), "components").Keys, "the lock file");
+        File.Move(Path.Combine(to, "Card.lcs"), Path.Combine(to, "Card.lyncs"));
 
         foreach (string broken in new[] { "{", "[]", "{\"components\":[]}", "" })
         {

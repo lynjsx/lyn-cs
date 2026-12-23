@@ -136,6 +136,7 @@ public LynNode Counter(int start = 0) {
 - **Reassign to trigger updates**: Update state with assignment (`count = count + 1`, `items = concat(items, newItem)`, `item = withKey(item, "done", true)`). Never mutate a list in-place (`items.Add(...)`) inside a browser handler.
 - **Derived locals update automatically**: a local that reads state (`doubled`, `label`), or that an `if`, `else` or `switch` on state assigns, is computed again in the browser whenever that state changes (see [Conditions: `if`](#conditions-if)). A value the browser can't follow, such as one a loop on state builds up, is a compile error where browser code reads it.
 - **Keyed rows keep their elements**: give list rows a `key={...}` (`<li key={get(item, "id")}>`) and a row that moves keeps its element, and the focus and caret of an input inside it, when the list is reordered.
+- **What a visitor types early stays**: text typed, or a box checked, before the page's scripts have run is kept when they start. The input's handler hasn't seen it: state has it after the next change.
 - **Automatic server-local forwarding**: If a non-reactive server local (e.g. `int taxRate = LoadTaxRate();`) is referenced by browser code, Lyn automatically copies only that referenced variable into the island's props (`__pMap`). Unused server locals and parameters never leave the server, nor do values that only a branch the server ruled out reads.
 
 ### Conditions: `if`

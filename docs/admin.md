@@ -163,7 +163,7 @@ When omitted on convention-discovered items, `AdminPanel` infers defaults cleanl
 | `Danger` & `Confirm` | Auto-enabled on HTTP `DELETE` or names containing `delete`, `remove`, `purge`, `prune`, `flush`, `revoke`, `reset`, `drop`, `destroy`, `ban`, or `suspend` |
 | `Title` | Humanized method name (e.g. `listAdminUsers` becomes **List Admin Users**) |
 | `Description` | Extracted from leading `/// <summary>` or `//` comment above the method |
-| `AutoLoad` | `true` for `table`, `stats`, `chart`, `log`, `detail`, `custom` when no required parameter lacks a default; `false` for `form`, `action`, `import` |
+| `AutoLoad` | `true` for `table`, `stats`, `chart`, `log`, `detail` when no required parameter lacks a default; `false` for `custom`, `form`, `action`, `import` |
 | `Ability` | Falls back to `[Auth("...")]` ability or the first enforced `[Permission("...")]` key |
 
 ---
@@ -185,7 +185,7 @@ When omitted on convention-discovered items, `AdminPanel` infers defaults cleanl
 | `Columns` | `string[]` | empty | Preferred column order for `Table`, or CSV template header row for `Import` |
 | `Confirm` | `string?` | `null` | Inline amber confirmation prompt before executing |
 | `Danger` | `bool` | `false` | Destructive red submit/action button styling |
-| `AutoLoad` | `string?` | `null` | Set `"true"` or `"false"` to override default tab auto-loading |
+| `AutoLoad` | `string?` | `null` | `"false"`: the panel waits for its button. `"true"` changes nothing for `custom`, `form`, `action` and `import`, which never load by themselves |
 | `SubmitLabel` | `string?` | `null` | Custom button label |
 | `Hidden` | `bool` | `false` | Exclude from `/_lyn/admin` even if conventions match |
 
@@ -237,7 +237,7 @@ AdminRegistry.Register(
 | `AdminType.Form` | `"form"` | No | Auto-generated labeled typed form + inline HTTP `422` field errors | Any JSON value (auto-refreshes sibling auto-load panels in same group) |
 | `AdminType.Import` | `"import"` | No | `.csv` dropzone, Paste CSV toggle, live preview table, Download Template CSV | Summary `Dict` (e.g. `dryRun`, `totalRows`, `imported`, `errors`) |
 | `AdminType.Action` | `"action"` | No | Operational trigger card with optional `Danger` and inline `Confirm` | Any JSON summary (auto-refreshes sibling auto-load panels) |
-| `AdminType.Custom` | `"custom"` | Yes | Smart fallback (table if rows, detail if map, else JSON) + Raw JSON toggle | Any JSON value |
+| `AdminType.Custom` | `"custom"` | No | Smart fallback (table if rows, detail if map, else JSON) + Raw JSON toggle | Any JSON value |
 
 ### Semantic Status Badge Auto-Coloring
 
