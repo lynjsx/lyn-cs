@@ -31,13 +31,13 @@ public sealed class LynResponse
 
     public LynResponse WithHeader(string name, string value)
     {
-        Headers[name] = SanitizeHeaderValue(value);
+        Headers[name] = Written(name, value);
         return this;
     }
 
     public LynResponse HeaderIfAbsent(string name, string value)
     {
-        if (!Headers.ContainsKey(name)) Headers[name] = SanitizeHeaderValue(value);
+        if (!Headers.ContainsKey(name)) Headers[name] = Written(name, value);
         return this;
     }
 
@@ -72,14 +72,21 @@ public sealed class LynResponse
         var keys = Headers.Keys.ToList();
         foreach (var k in keys)
         {
-            if (IsToken(k)) { Headers[k] = SanitizeHeaderValue(Headers[k]); continue; }
+            if (IsToken(k)) { Headers[k] = Written(k, Headers[k]); continue; }
             // "X-A: 1\r\nSet-Cookie" as a name would write a header of its own
             Headers.Remove(k);
             Console.Error.WriteLine($"[lyn] response header dropped, invalid name: {LogSafe(k)}");
         }
-        for (int i = 0; i < SetCookies.Count; i++) SetCookies[i] = SanitizeHeaderValue(SetCookies[i]);
+        for (int i = 0; i < SetCookies.Count; i++) SetCookies[i] = Ascii(SanitizeHeaderValue(SetCookies[i]));
         return this;
     }
+
+    /// <summary>
+    /// A header's value as it is sent, in ASCII: any other character is percent-encoded as UTF-8, never cut to one byte (of
+    /// "\u010a" that would be a line break, of "\u012f" a slash). An address keeps its control characters too, encoded.
+    /// </summary>
+    private static string Written(string name, string? value) =>
+        Ascii(name.Equals("Location", StringComparison.OrdinalIgnoreCase) ? PlainUrl(value ?? "") : SanitizeHeaderValue(value));
 
     public static string SanitizeHeaderValue(string? value) =>
         (value ?? "").AsSpan().IndexOfAnyInRange('\0', '\x1f') < 0 && !(value ?? "").Contains('\x7f')
@@ -174,7 +181,7 @@ public sealed class LynResponse
     {
         return new LynResponse(status, new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
-            ["Location"] = AsciiUrl(PlainUrl(location ?? ""))
+            ["Location"] = Written("Location", location)
         }, Array.Empty<byte>());
     }
 
@@ -183,9 +190,8 @@ public sealed class LynResponse
     private static string PlainUrl(string url) =>
         string.Concat(url.Trim().Select(c => c < 0x20 || c == 0x7f || (c == '\\' && url.TrimStart().StartsWith('/')) ? "%" + ((int)c).ToString("X2") : c.ToString()));
 
-    // Header bytes are ASCII: "/caf\u00e9" goes out percent-encoded instead of as "/caf?"
-    private static string AsciiUrl(string url) =>
-        url.All(char.IsAscii) ? url : string.Concat(url.EnumerateRunes().Select(r => r.IsAscii ? r.ToString() : Uri.EscapeDataString(r.ToString())));
+    private static string Ascii(string text) =>
+        text.All(char.IsAscii) ? text : string.Concat(text.EnumerateRunes().Select(r => r.IsAscii ? r.ToString() : Uri.EscapeDataString(r.ToString())));
 
     public static LynResponse Bytes(byte[] content, string contentType, int status = 200, Dictionary<string, string>? extraHeaders = null)
     {

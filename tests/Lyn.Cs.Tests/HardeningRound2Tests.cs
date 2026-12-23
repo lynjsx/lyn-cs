@@ -169,7 +169,7 @@ public static class HardeningRound2Tests
                 AssertEqual("text/html; charset=utf-8", page.Content.Headers.ContentType?.ToString());
                 AssertEqual("nosniff", string.Join(",", page.Headers.TryGetValues("X-Content-Type-Options", out var ns) ? ns : Array.Empty<string>()));
                 AssertEqual(2, page.Headers.TryGetValues("Set-Cookie", out var sc) ? sc.Count() : 0);
-                AssertEqual("caf?", string.Join(",", page.Headers.TryGetValues("X-Name", out var xn) ? xn : Array.Empty<string>()));
+                AssertEqual("caf%C3%A9", string.Join(",", page.Headers.TryGetValues("X-Name", out var xn) ? xn : Array.Empty<string>()));
                 using var svg = http.GetAsync("/x.svg").GetAwaiter().GetResult();
                 AssertEqual("sandbox", string.Join(",", svg.Headers.TryGetValues("Content-Security-Policy", out var csp) ? csp : Array.Empty<string>()));
                 using var go = http.GetAsync("/api/go").GetAwaiter().GetResult();
@@ -269,6 +269,37 @@ public static class HardeningRound2Tests
             AssertEqual("431", Status("GET / HTTP/1.1\r\nHost: a\r\n" + string.Concat(Enumerable.Range(0, 200).Select(i => $"X-{i}: 1\r\n")) + "\r\n"));
             AssertEqual(0, handled, "a refused request reached the app");
             AssertEqual("200", Status("GET / HTTP/1.1\r\nHost: a\r\nCookie: a=1\r\nCookie: b=2\r\n\r\n"));
+        });
+
+        Test("a header is written in bytes that can't change its meaning: one Location, on this site, whatever its characters", () =>
+        {
+            var app = LynApp.FromDir(NewApp("""
+                public LynNode Home() {
+                    string to = Page.query("next", "");
+                    if (to != "") Page.redirect(to);
+                    return <p>home</p>;
+                }
+                [Route("/api/go")]
+                public LynResponse go(string next) => LynResponse.Redirect(Page.SanitizeLocalPath(next));
+                [Route("/api/byhand")]
+                public LynResponse byHand(string next) => new LynResponse(302, new Dictionary<string, string> { ["location"] = next }, new byte[0]);
+                [Route("/api/with")]
+                public LynResponse with(string next) => LynResponse.Text("x", 302).WithHeader("Location", next).WithHeader("X-Name", next).WithCookie("a", next);
+                """));
+            using var server = new DevServer(app, "127.0.0.1", 0);
+            server.Start();
+            foreach (string path in new[] { "/", "/api/go", "/api/byhand", "/api/with" })
+                foreach (var (next, sent) in new[] { ("/%C4%AF/other.example", "/%C4%AF/other.example"), ("/%C4%8D%C4%8ASet-Cookie:x=1", "/%C4%8D%C4%8ASet-Cookie:x=1"), ("/%F0%9F%98%80", "/%F0%9F%98%80"), ("/caf%C3%A9?q=%2Fa", "/caf%C3%A9?q=/a") })
+                {
+                    string got = RawRequest(server.Port, $"GET {path}?next={next} HTTP/1.1\r\nHost: a\r\n\r\n");
+                    var lines = got.Split("\r\n\r\n")[0].Split("\r\n");
+                    AssertEqual("Location: " + sent, string.Join(" | ", lines.Where(l => l.StartsWith("location:", StringComparison.OrdinalIgnoreCase)).Select(l => "L" + l[1..])), $"{path} {next}: {got}");
+                    AssertFalse(lines.Any(l => l.StartsWith("Set-Cookie:x", StringComparison.OrdinalIgnoreCase)), got);
+                    if (path == "/api/with") AssertTrue(lines.Contains("X-Name: " + sent) && lines.Any(l => l.StartsWith("Set-Cookie: a=" + sent + ";", StringComparison.Ordinal)), "and the others: " + got);
+                }
+            foreach (string next in new[] { "/%09/other.example", "/%0A/other.example", "/%5Cother.example" })
+                foreach (string path in new[] { "/api/byhand", "/api/with" })
+                    AssertContains(RawRequest(server.Port, $"GET {path}?next={next} HTTP/1.1\r\nHost: a\r\n\r\n").Replace("location:", "Location:"), $"Location: {next}\r\n", "what a browser would drop or turn round stays part of the path");
         });
 
         Test("H-37 DevServer doesn't run a request whose body stopped half way", () =>
