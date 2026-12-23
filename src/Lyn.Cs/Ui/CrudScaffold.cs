@@ -267,8 +267,8 @@ public static class CrudScaffold
                 _ => "long.TryParse(id, out long number) ? number : 0"
             })
             .Replace("@NEW_ID@", key == "number" ? "" : $"    clean[\"id\"] = {(key == "uuid" ? "Guid.NewGuid()" : "Guid.NewGuid().ToString()")};\n")
-            .Replace("@CREATED@", key == "number" ? "long id = LynDb.Table(\"@TABLE@\").Insert(clean);\n    return LynDb.Table(\"@TABLE@\")@OWN@.Find(id);"
-                : "LynDb.Table(\"@TABLE@\").Insert(clean);\n    return LynDb.Table(\"@TABLE@\")@OWN@.Find(clean[\"id\"]!);")
+            .Replace("@CREATED@", key == "number" ? "long id = LynDb.Table(\"@TABLE@\").Insert(clean);\n    if (id == 0) throw new LynErrors.HttpError(\"The database didn't take this row\", 422);\n    return LynJson.Exact(LynDb.Table(\"@TABLE@\")@OWN@.Find(id));"
+                : "LynDb.Table(\"@TABLE@\").Insert(clean);\n    return LynJson.Exact(LynDb.Table(\"@TABLE@\")@OWN@.Find(clean[\"id\"]!)) ?? throw new LynErrors.HttpError(\"The database didn't take this row\", 422);")
             .Replace("@OWN@", own).Replace("@LEFT_OUT@", note)
             .Replace("@AUTH@", auth ? "[Auth]\n" : "").Replace("@ROUTE@", route is null ? "" : $"[Route(\"/{route}\")]\n")
             .Replace("@CLEAN@", numbers + bools)
@@ -305,7 +305,8 @@ public static class CrudScaffold
             return @KEY@;
         }
 
-        // One page of @TABLE@: the rows that contain the search text, sorted by a column of the table.
+        // One page of @TABLE@: the rows that contain the search text, sorted by a column of the table. LynJson.Exact: whole
+        // numbers that a browser would round are texts there, an id too, and come back as they were.
         @AUTH@public Dict list@PLURAL@(string search = "", string sortBy = "id", string sortDir = "desc", int page = 1, int perPage = @PER_PAGE@) {
             string by = listOf(@SORTABLE@).Contains(sortBy) ? sortBy : "id";
             int size = Math.Max(1, Math.Min(@MAX_PER_PAGE@, perPage));
@@ -314,7 +315,7 @@ public static class CrudScaffold
         @SEARCH@    int total = (int)found.Count();
             int lastPage = Math.Max(1, ceilDiv(total, size));
             int at = Math.Max(1, Math.Min(lastPage, page));
-            return dict("items", rows.OrderBy(by, eq(lower(sortDir), "asc") ? "ASC" : "DESC").Limit(size).Offset((at - 1) * size).Get(),
+            return dict("items", LynJson.Exact(rows.OrderBy(by, eq(lower(sortDir), "asc") ? "ASC" : "DESC").Limit(size).Offset((at - 1) * size).Get()),
                 "total", total, "page", at, "lastPage", lastPage);
         }
 
@@ -326,13 +327,16 @@ public static class CrudScaffold
 
         @AUTH@[RateLimit(60, 60)]
         public Dict? update@SINGULAR@(string id, Dict input) {
-            LynDb.Table("@TABLE@").Where("id", @LOWER@Key(id)).Update(@LOWER@Input(input));
-            return LynDb.Table("@TABLE@")@OWN@.Where("id", @LOWER@Key(id)).First();
+            int changed = LynDb.Table("@TABLE@").Where("id", @LOWER@Key(id)).Update(@LOWER@Input(input));
+            var row = LynDb.Table("@TABLE@")@OWN@.Where("id", @LOWER@Key(id)).First() ?? throw new LynErrors.HttpError("This row is gone", 404);
+            if (changed == 0) throw new LynErrors.HttpError("The database didn't take this change", 422);
+            return LynJson.Exact(row);
         }
 
         @AUTH@[RateLimit(60, 60)]
         public bool delete@SINGULAR@(string id) {
-            return LynDb.Table("@TABLE@").Where("id", @LOWER@Key(id)).Delete() > 0;
+            if (LynDb.Table("@TABLE@").Where("id", @LOWER@Key(id)).Delete() == 0) throw new LynErrors.HttpError("This row is gone, or the database keeps it", 404);
+            return true;
         }
 
         @ROUTE@@AUTH@public LynNode @PAGE@() {
@@ -377,7 +381,7 @@ public static class CrudScaffold
                             <div style="padding:14px 16px;border-bottom:1px solid #e2e8f0;background:#f5f3ff">
                                 <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
                                     <strong>{editingId != "" ? "Edit @SINGULAR@ #" + editingId : "New @SINGULAR@"}</strong>
-                                    <button aria-label="Close" onClick={() => { showForm = false; }} style="background:none;border:none;cursor:pointer;color:#64748b">✕</button>
+                                    <button aria-label="Close" onClick={() => { showForm = false; error = ""; }} style="background:none;border:none;cursor:pointer;color:#64748b">✕</button>
                                 </div>
                                 {error != "" ? <p role="alert" style="color:#b91c1c;margin:0 0 8px;font-size:13px">{error}</p> : null}
                                 <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px;margin-bottom:12px">
@@ -408,17 +412,17 @@ public static class CrudScaffold
                                         }}
                                         style="padding:7px 14px;border:none;border-radius:6px;background:#512bd4;color:#fff;font-weight:600;cursor:pointer"
                                     >Save</button>
-                                    <button onClick={() => { showForm = false; }} style="padding:7px 12px;border:1px solid #cbd5e1;border-radius:6px;background:#fff;cursor:pointer">Cancel</button>
+                                    <button onClick={() => { showForm = false; error = ""; }} style="padding:7px 12px;border:1px solid #cbd5e1;border-radius:6px;background:#fff;cursor:pointer">Cancel</button>
                                 </div>
                             </div>
                         ) : null}
-
+                        {!showForm && error != "" ? <p role="alert" style="color:#b91c1c;margin:10px 16px;font-size:13px">{error}</p> : null}
 
         """;
 
     private const string EditAndDelete = """
         <button onClick={() => { editingId = str(get(row, "id")); draft = row; error = ""; showForm = true; }} style="padding:4px 9px;border:1px solid #cbd5e1;border-radius:5px;background:#fff;cursor:pointer;margin-right:6px">Edit</button>
-                                                <button onClick={() => { delete@SINGULAR@(str(get(row, "id"))); @RELOAD@ }} style="padding:4px 9px;border:1px solid #fecdd3;border-radius:5px;background:#fff1f2;color:#be123c;cursor:pointer">Delete</button>
+                                                <button onClick={() => { error = ""; try { delete@SINGULAR@(str(get(row, "id"))); } catch (Exception ex) { error = ex.Message; } @RELOAD@ }} style="padding:4px 9px;border:1px solid #fecdd3;border-radius:5px;background:#fff1f2;color:#be123c;cursor:pointer">Delete</button>
         """;
 
     private const string TableBody = """

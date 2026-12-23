@@ -114,6 +114,7 @@ public static class ProjectLayoutTests
         ATest(".env: quotes, escapes, a BOM, \\r\\n; production in it turns development off", EnvFile);
         ATest("The generators follow lyn.json's folders and overwrite nothing", Generators);
         ATest("make:crud and make:model: the table's own columns, names, and what is refused", MakeCrud);
+        ATest("make:crud: every whole number is kept, and only what the database did is said", CrudKeepsNumbers);
         ATest("migrate, migrate:rollback (a batch, or --step) and migrate:status", Migrate);
         ATest("ui:add from a repository, ui:export and ui:install", UiCommands);
         ATest("lyncs serve: lyn.json's port, a port that is taken, one that can't be", Serve);
@@ -543,6 +544,73 @@ public static class ProjectLayoutTests
             AssertTrue(t.Get("/books").Status is 302 or 303 or 401 or 403, "--auth: only for people who signed in");
         });
         Failed("No Lyn app in", "make:crud", "X", Temp());
+    }
+
+    private static void CrudKeepsNumbers()
+    {
+        const long low = 9007199254740992, high = low + 1; // (a browser takes both for the first)
+        string dir = App("lyn.json", "{\"database\":\"app.sqlite\"}");
+        LynDb.Connect(Path.Combine(dir, "app.sqlite"));
+        var db = LynDb.Connection();
+        db.Execute("CREATE TABLE \"order\" (id INTEGER PRIMARY KEY, name TEXT NOT NULL, stamp BIGINT, n INTEGER);");
+        db.Execute($"INSERT INTO \"order\" VALUES ({low}, 'low', {high}, 7), ({high}, 'high', {high}, 7), (3, 'small', {long.MinValue}, 7);");
+        db.Execute("CREATE TABLE tag (id TEXT PRIMARY KEY, name TEXT NOT NULL);");
+        foreach (string t in new[] { "order", "tag" })
+        {
+            db.Execute($"CREATE TRIGGER {t}_ghosts BEFORE INSERT ON \"{t}\" WHEN NEW.name = 'ghost' BEGIN SELECT RAISE(IGNORE); END;");
+            db.Execute($"CREATE TRIGGER {t}_stays BEFORE UPDATE ON \"{t}\" WHEN NEW.name = 'ghost' BEGIN SELECT RAISE(IGNORE); END;");
+            db.Execute($"CREATE TRIGGER {t}_kept BEFORE DELETE ON \"{t}\" WHEN OLD.name = 'kept' BEGIN SELECT RAISE(IGNORE); END;");
+        }
+        LynReset.All();
+        Done("make:crud", "order", dir);
+        LynReset.All();
+        Done("make:crud", "tag", dir, "--virtual");
+        LynReset.All();
+        InApp(dir, t =>
+        {
+            List<Dictionary<string, object?>> Rows() => ((List<object?>)Value(t.Rpc("listOrder").AssertOk().Json(), "result", "items")!).Cast<Dictionary<string, object?>>().ToList();
+            string Names() => string.Join(",", Rows().Select(r => r["name"]));
+            Dictionary<string, object?> Shown(string name) => Map(("id", high.ToString()), ("name", name), ("stamp", high.ToString()), ("n", 7));
+            AssertEqual(LynJson.Stringify(Shown("high")), LynJson.Stringify(Rows()[0]), "texts where a browser would round");
+            AssertTrue(Rows()[2] is var small && small["id"] is long or int && (string?)small["stamp"] == long.MinValue.ToString(), "a small id stays a number");
+            string page = t.Get("/order").AssertOk().Body;
+            AssertContains(page, $"\"id\":\"{high}\"");
+            AssertFalse(Regex.IsMatch(page, $@"[:\[]{high}\b"), "no number in the page that a browser rounds");
+
+            // Saved as it was shown it is as it was; and it is that row
+            AssertEqual(LynJson.Stringify(Shown("high")), LynJson.Stringify(Value(t.Rpc("updateOrderRow", high.ToString(), Shown("high")).AssertOk().Json(), "result")));
+            AssertEqual((long?)high, LynDb.Table("order").Find(high)!["stamp"] as long?);
+            t.Rpc("updateOrderRow", high.ToString(), Shown("changed")).AssertOk();
+            AssertEqual("changed,low,small", Names());
+            t.Rpc("deleteOrderRow", high.ToString()).AssertOk();
+            AssertEqual("low,small", Names(), "the row next to it stays");
+            t.Rpc("updateOrderRow", 3, Shown("three")).AssertOk(); // by number, too
+
+            // Said only when it happened
+            void Refused(int status, string why, string fn, params object?[] args) => AssertEqual(why, Value(t.Rpc(fn, args).AssertStatus(status).Json(), "error"));
+            Refused(404, "This row is gone, or the database keeps it", "deleteOrderRow", high.ToString());
+            Refused(404, "This row is gone", "updateOrderRow", high.ToString(), Shown("x"));
+            Refused(422, "The database didn't take this row", "createOrderRow", Shown("ghost"));
+            Refused(422, "The database didn't take this change", "updateOrderRow", "3", Shown("ghost"));
+            t.Rpc("updateOrderRow", "3", Shown("kept")).AssertOk();
+            Refused(404, "This row is gone, or the database keeps it", "deleteOrderRow", "3");
+            AssertEqual("low,kept", Names());
+            AssertEqual((low + 1).ToString(), Value(t.Rpc("createOrderRow", Shown("new")).AssertOk().Json(), "result", "id"));
+            // An id that is a text
+            string id = (string)Value(t.Rpc("createTagRow", Map(("name", "a"))).AssertOk().Json(), "result", "id")!;
+            Refused(422, "The database didn't take this row", "createTagRow", Map(("name", "ghost")));
+            t.Rpc("deleteTagRow", id).AssertOk();
+        });
+        // Written again while the app has the page
+        LynReset.All();
+        Done("make:crud", "order", dir, "--fields=name:string", "--force");
+        LynReset.All();
+        InApp(dir, t => AssertContains(t.Rpc("listOrder").AssertOk().Body, $"{{\"id\":\"{high}\",\"name\":\"new\"}}"));
+
+        AssertEqual("""{"a":"18446744073709551615","b":"-9007199254740992","c":9007199254740991,"d":"9007199254740993","e":0.5,"f":null}""", LynJson.Stringify(LynJson.Exact(new[]
+        {
+            Map(("a", ulong.MaxValue), ("b", -low), ("c", low - 1), ("d", (decimal)high), ("e", 0.5m), ("f", null))
+        })[0]));
     }
 
     private static void Migrate()

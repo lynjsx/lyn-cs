@@ -122,6 +122,8 @@ The generators write into the folders `lyn.json` names and never over a file tha
 
 A page made from an existing table leaves out the columns that hold secrets by their names (`password_hash`, `api_key`, `remember_token`, `salt` ...) and those that decide who may do what (`role`, `is_admin`, `permissions` ...). A comment in the page names them, and says which ones a new row needs. Its functions ask the database only for the columns the page shows. To show such a column all the same, name the columns yourself with `--fields`.
 
+Whole numbers past 9007199254740991, which a browser would round, are texts in the page: an id like that is still the row's own, and a form saves them as they were. When the database keeps a row or leaves one out, the page says so.
+
 ---
 
 ## Development Server, Compilation & Inspection

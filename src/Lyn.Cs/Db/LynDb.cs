@@ -460,7 +460,7 @@ public static partial class LynDb
             if (_ado is not null)
             {
                 // Both statements under one gate: another insert in between would give this caller its id
-                return WithAdo(() =>
+                return WithAdo<long>(() =>
                 {
                     string insert = sql.TrimEnd().TrimEnd(';');
                     Dictionary<string, object?>? row;
@@ -473,7 +473,8 @@ public static partial class LynDb
                             row = AdoRows(insert + "; SELECT CAST(SCOPE_IDENTITY() AS BIGINT) AS id;", parameters).FirstOrDefault();
                             break;
                         default:
-                            using (var cmd = CreateAdoCommand(sql, parameters)) cmd.ExecuteNonQuery();
+                            using (var cmd = CreateAdoCommand(sql, parameters))
+                                if (cmd.ExecuteNonQuery() == 0) return 0L; // a trigger left the row out: the last id is another row's
                             row = AdoRows(Dialect == SqlDialect.MySql ? "SELECT LAST_INSERT_ID() AS id;" : "SELECT last_insert_rowid() AS id;", null).FirstOrDefault();
                             break;
                     }
@@ -483,7 +484,7 @@ public static partial class LynDb
                 });
             }
             EnsureWal();
-            string combined = BindForCli(sql.TrimEnd(';'), parameters) + "; SELECT last_insert_rowid() AS id;";
+            string combined = BindForCli(sql.TrimEnd(';'), parameters) + "; SELECT CASE WHEN changes() > 0 THEN last_insert_rowid() ELSE 0 END AS id;";
             string raw = RunSqliteCli(combined, sql, true).Trim();
             if (raw.Length == 0) return 0;
             var arr = LynJson.ParseArray(raw);
