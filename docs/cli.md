@@ -28,7 +28,7 @@ To inspect your installed version or print help:
 
 ```bash
 ./bin/lyncs version
-# lyn-cs 0.8.1 (.NET 11.0.0)
+# lyn-cs 0.8.2 (.NET 11.0.0)
 
 ./bin/lyncs help
 ```
@@ -115,6 +115,8 @@ Generate a clean `.lyncs` component or page boilerplate quickly:
 
 Migrations are classes implementing `LynDb.IMigration` under `src/`, run in class-name order; `migrate` loads the app, so it uses the connection `LynStartup.Configure` opens.
 
+The functions of a `make:crud` page ask the database only for `id` and the fields you named, because everything they return can be read in the browser. When you add a column to the page, add it to the `.Select(...)` of its list function too. Whole numbers past 9007199254740991, which a browser would round, are texts in the page (`LynJson.Exact`), so that a row with such an id is found again. Pages made before v0.8.2 don't do this: see [Upgrading](limits.md#14-upgrading-generated-pages-and-env-comments-v082).
+
 ---
 
 ## Development Server, Compilation & Inspection
@@ -144,7 +146,7 @@ Example:
 Expected output:
 
 ```text
-Lyn C# 0.8.1 serving /path/to/lyn-cs/examples/taskboard (.NET 11.0.0)
+Lyn C# 0.8.2 serving /path/to/lyn-cs/examples/taskboard (.NET 11.0.0)
   App:           http://127.0.0.1:8080/
   Studio:        http://127.0.0.1:8080/_lyn/studio (loopback clients only)
   Lyn Admin UI:  http://127.0.0.1:8080/_lyn/admin

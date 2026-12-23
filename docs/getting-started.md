@@ -57,7 +57,7 @@ dotnet build src/Lyn.Cs.Cli/Lyn.Cs.Cli.csproj -c Release
 Expected output:
 
 ```text
-lyn-cs 0.8.1 (.NET 11.0.0)
+lyn-cs 0.8.2 (.NET 11.0.0)
 ```
 
 If you prefer not to use `./bin/lyncs`, you can also run any command directly with `dotnet run --project src/Lyn.Cs.Cli -- <command>`.
@@ -110,7 +110,7 @@ Start the development server:
 Expected terminal output:
 
 ```text
-Lyn C# 0.8.1 serving /path/to/lyn-cs/hello-lyn (.NET 11.0.0)
+Lyn C# 0.8.2 serving /path/to/lyn-cs/hello-lyn (.NET 11.0.0)
   App:           http://127.0.0.1:8085/
   Studio:        http://127.0.0.1:8085/_lyn/studio (loopback clients only)
   Lyn Admin UI:  http://127.0.0.1:8085/_lyn/admin
@@ -432,7 +432,7 @@ Variables Lyn itself reads:
 
 | Method | Return Type | Behavior |
 | --- | --- | --- |
-| `LynEnv.Load(path, overrideExisting: false)` | `void` | Parses `KEY=value` lines (supports `#` comments, `export `, single/double quotes, inline ` #` comments) |
+| `LynEnv.Load(path, overrideExisting: false)` | `void` | Parses `KEY=value` lines (supports `#` comments, `export `, single/double quotes, inline ` #` comments, also behind a quoted value) |
 | `LynEnv.Get(key, fallback: null)` | `string?` | Reads OS env first, then loaded `.env`, then `fallback` |
 | `LynEnv.GetInt(key, fallback: 0)` | `int` | Parses integer value or returns `fallback` |
 | `LynEnv.GetBool(key, fallback: false)` | `bool` | `true` for `1`, `true`, `yes`, `on`; `false` for `0`, `false`, `no`, `off` |
