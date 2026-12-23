@@ -783,7 +783,6 @@ public sealed class AdminPanel
         if (req.Method != "GET") return NotAllowed("GET");
         string userId = (req.Query("userId") ?? "").Trim();
         if (userId.Length == 0) return Error("Specify userId", 400);
-        Permissions.DatabaseAnswers();
         var info = Permissions.InspectUser(userId);
         if (info["user"] is not Dictionary<string, object?> account) return Error($"No account has the id {userId}", 404);
         string check = (req.Query("check") ?? "").Trim();

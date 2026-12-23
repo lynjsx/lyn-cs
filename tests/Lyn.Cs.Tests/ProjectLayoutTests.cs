@@ -442,6 +442,8 @@ public static class ProjectLayoutTests
             ("studo", "\"studo\" isn't a setting: did you mean \"studio\"?"), ("studioHosts", "\"studioHosts\" isn't a setting: did you mean \"studio_hosts\"?"), ("bootstap", "\"bootstap\" isn't a setting: did you mean \"bootstrap\"?"),
             ("pubic", "\"pubic\" isn't a setting: did you mean \"public\"?"), ("theme", null), ("x", null), ("description", null), ("version", null), ("$schema", null), ("studio", null), (new string('s', 4000), null)
         }) AssertEqual(said is null ? null : "lyn.json: " + said, LynConfig.Load(App("lyn.json", $"{{\"{key}\":false}}")).MisspelledNotice(), key);
+        string typo = App("lyn.json", "{\"studo\":false}"), said_ = StudioActivityTests.Said(() => { LynConfig.Load(typo); LynConfig.Load(typo); });
+        AssertEqual("[lyn] lyn.json: \"studo\" isn't a setting: did you mean \"studio\"?", said_.Trim(), "said once, when the app is loaded");
         AssertContains(LynConfig.Load(App("lyn.json", "{\"navigation\":\"fast\"}")).WrongTypesNotice()!, "\"navigation\" must be \"spa\" or \"mpa\"");
 
         const string setup = "using Lyn.Http;\npublic static class LynStartup { public static void Configure(LynApp app) { } }";

@@ -243,12 +243,6 @@ public static class Permissions
     /// <summary>As <see cref="HasTables"/>, but a database that doesn't answer is an error, not one without roles.</summary>
     private static bool TablesAreThere() => LynDb.Connection() is var db && db.TableIsThere(TableRoles) && db.TableIsThere(TableRolePermissions);
 
-    /// <summary>Throws when there is a database that doesn't answer: somebody it doesn't know isn't somebody without roles.</summary>
-    internal static void DatabaseAnswers()
-    {
-        if (UseDb()) TablesAreThere();
-    }
-
     /// <summary>
     /// Checks and changes roles or groups in one transaction: nobody sees half of a change, and one that fails halfway leaves
     /// nothing. Grants that were read before are forgotten when it is there for everyone.

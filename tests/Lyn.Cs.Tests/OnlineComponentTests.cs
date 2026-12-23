@@ -435,6 +435,7 @@ public static class OnlineComponentTests
     {
         if (CanRun)
         {
+        AssertContains(Fails("public LynNode Demo() { var all = new List<string>(); while (all.Count < 1000) all.Add(new string('x', 10_000_000)); return (<b>{all.Count}</b>); }"), "OutOfMemoryException", "20 GB");
         AssertEqual("The demo was stopped: it took longer than 6 seconds", Fails("public LynNode Demo() { int n = 0; while (n >= 0) n = (n + 1) % 1000; return (<b>{n}</b>); }", TimeSpan.FromSeconds(6)));
         AssertContains(Fails("public LynNode Demo() { return (<b>{new string('x', 300000)}</b>); }", max: 200_000), "The demo was stopped: it wrote more than 195 KB");
         AssertContains(Fails("public LynNode Demo() { var all = new List<long[]>(); while (all.Count >= 0) { var a = new long[1000000]; a[5] = 1; all.Add(a); } return (<b>{all.Count}</b>); }"), "The demo doesn't run: ");

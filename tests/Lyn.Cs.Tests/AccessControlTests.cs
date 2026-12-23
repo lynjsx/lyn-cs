@@ -66,10 +66,7 @@ public static class AccessControlTests
         Permissions.AddUserToGroup(7, desk);
         Same(List("7"), Permissions.ListUserGroups().Single()["memberIds"], "one member, once");
         AssertTrue(Permissions.Allowed("notes.read", Map(("id", 7))), "has the group's role");
-        string? refused = null;
-        try { Permissions.AddUserToGroup(7, desk + 1); }
-        catch (Exception e) { refused = e.Message; }
-        AssertContains(refused ?? "", (desk + 1).ToString(), "a group that isn't there");
+        UnknownIdsAreRefused(role, desk);
 
         Database();
         Same(List(), Permissions.DiscoverInProject(null), "nothing is defined");
@@ -83,10 +80,31 @@ public static class AccessControlTests
         }
     }
 
+    /// <summary>In memory and in a database: by those that the app's own code calls, too.</summary>
+    private static void UnknownIdsAreRefused(int role, int desk)
+    {
+        foreach (var (what, change, id) in new (string, Action, int)[]
+        {
+            ("a new group", () => Permissions.CreateUserGroup("Ghosts", roleIds: new[] { role, role + 90 }), role + 90), ("a group", () => Permissions.UpdateUserGroup(desk, "Desk", roleIds: new[] { role + 90 }), role + 90),
+            ("another group", () => Permissions.UpdateUserGroup(desk + 90, "Desk"), desk + 90), ("another role", () => Permissions.UpdateRole(role + 90, "X"), role + 90),
+            ("a role for a user", () => Permissions.AssignRoleToUser(7, role + 90), role + 90), ("a role for a group", () => Permissions.AssignRoleToGroup(desk, role + 90), role + 90), ("a group for a role", () => Permissions.AssignRoleToGroup(desk + 90, role), desk + 90),
+            ("a user for a group", () => Permissions.AddUserToGroup(7, desk + 90), desk + 90)
+        })
+        {
+            string? refused = null;
+            try { change(); }
+            catch (Exception e) { refused = e.Message; }
+            AssertContains(refused ?? "", $"#{id} ", what);
+        }
+        Same(List("Desk"), Permissions.ListUserGroups().Select(g => g["name"]), "no group was made");
+        Same(List(role), Permissions.ListUserGroups().Single()["roleIds"], "and Desk kept its role");
+    }
+
     private static void Orphans()
     {
         Database();
         int viewer = IdOf(Permissions.CreateRole("Viewer", permissions: new[] { "notes.read" })), desk = IdOf(Permissions.CreateUserGroup("Desk", roleIds: new[] { viewer }));
+        UnknownIdsAreRefused(viewer, desk);
         // As an earlier version stored them, or somebody by hand
         Insert(Permissions.TableUserRoles, ("user_id", "7"), ("role_id", viewer + 1));
         Insert(Permissions.TableGroupRoles, ("group_id", desk), ("role_id", viewer + 1));
@@ -101,6 +119,8 @@ public static class AccessControlTests
         AssertFalse(Permissions.Allowed("billing.refund", Map(("id", 9))), "a member of the group that had");
         AssertEqual(desk + 1, IdOf(Permissions.CreateUserGroup("Office")), "and the next group");
         AssertFalse(Permissions.Allowed("notes.read", Map(("id", 8))), "has no members and no roles yet");
+        var office = Permissions.ListUserGroups().Single(g => IdOf(g) == desk + 1);
+        Same(List(List(), List()), List(office["memberIds"], office["roleIds"]), "nor does the console show any");
         AssertTrue(Permissions.Allowed("notes.read", Map(("id", 9))), "Desk is as it was");
     }
 

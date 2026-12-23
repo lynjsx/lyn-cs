@@ -70,7 +70,7 @@ public static class StudioActivityTests
     }
 
     /// <summary>What is written to stderr (or stdout) meanwhile.</summary>
-    private static string Said(Action action, bool stdout = false)
+    internal static string Said(Action action, bool stdout = false)
     {
         var was = stdout ? Console.Out : Console.Error;
         var said = new StringWriter();
