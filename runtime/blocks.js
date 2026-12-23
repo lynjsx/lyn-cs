@@ -401,6 +401,39 @@ __lyn.extend('blocks', ({ global, lyn, php, report, runHandler, applyAttr, isPla
     return val === null || val === undefined || val === false ? '' : php.strval(val);
   }
 
+  /**
+   * Whether the server wrote this <input> for the same value (or checked) as val: then it stays as it is, with what
+   * a visitor typed or chose before this, or the browser filled in after a reload.
+   */
+  function servedInput(node, name, val) {
+    if (node.tagName !== 'INPUT') return false;
+    if (name === 'checked') return node.defaultChecked === php.bool(val);
+    return name === 'value' && !hasChoice(node) && sameNumber(node.defaultValue, valueText(val));
+  }
+
+  /** Whether an <input> is a checkbox or a radio button: a visitor changes its checked, not its value. */
+  function hasChoice(node) {
+    return node.type === 'checkbox' || node.type === 'radio';
+  }
+
+  const NUMBER = /^\s*[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?\s*$/;
+
+  /**
+   * Whether the server's text a and the browser's b are the same, or the same number written another way: C#'s
+   * 1E+17 for 100000000000000000, an integer past 2^53 the browser holds rounded, a number the browser writes as
+   * b, or one past 2^53 written with 15 significant digits or more.
+   */
+  function sameNumber(a, b) {
+    if (a === b) return true;
+    if (!NUMBER.test(a) || !NUMBER.test(b)) return false;
+    const x = Number(a);
+    const y = Number(b);
+    if (x === y || php.strval(x) === b) return true;
+    if (!(Math.abs(y) > Number.MAX_SAFE_INTEGER)) return false;
+    const digits = a.trim().split(/[eE]/)[0].replace(/[-+.]/g, '').replace(/^0+/, '').length;
+    return digits >= 15 && digits <= 100 && Number(y.toPrecision(digits)) === x;
+  }
+
   function create(v, mounts) {
     if (v.tag === null) return (v.el = document.createTextNode(v.text));
     if (v.tag === '#tpl') return createTpl(v, mounts);
@@ -508,7 +541,7 @@ __lyn.extend('blocks', ({ global, lyn, php, report, runHandler, applyAttr, isPla
         if ((name === 'value' || name === 'checked') && node.hasAttribute(name)) node['__lynAttr_' + name] = true;
         else if (keepServer && (typeof val === 'string' || typeof val === 'number')
           && node.hasAttribute(name === 'className' ? 'class' : name === 'htmlFor' ? 'for' : name)) continue;
-        applyAttr(node, name, val);
+        if (!servedInput(node, name, val)) applyAttr(node, name, val);
       }
     }
     if (attrs.html === undefined && !filled && !VOID_TAGS.has(v.tag.toLowerCase())) {
@@ -553,6 +586,8 @@ __lyn.extend('blocks', ({ global, lyn, php, report, runHandler, applyAttr, isPla
     if (a.tag === '#node') return a.el === b.el;
     if (a.tag === '#tpl') return a.tpl.src === b.tpl.src; // b's may be built for elsewhere (see createTpl)
     if (a.tag === '#comp') return a.tpl.name === b.tpl.name; // (a hot reload brings new code for the same one)
+    // What a <textarea> shows once a value was set isn't its children any more: without value={...} it is another one
+    if (!isFilledTextarea(a) !== !isFilledTextarea(b)) return false;
     const ta = a.attrs && a.attrs.type !== undefined ? a.attrs.type : undefined;
     const tb = b.attrs && b.attrs.type !== undefined ? b.attrs.type : undefined;
     return ta === tb;
@@ -604,11 +639,7 @@ __lyn.extend('blocks', ({ global, lyn, php, report, runHandler, applyAttr, isPla
       }
     }
     // With html={...} the string is the content; without it (again), the children are
-    if (!(b && b.html !== undefined) && !isFilledTextarea(v)) {
-      const filled = isFilledTextarea(old); // (its text isn't of old.children)
-      if (filled) el.textContent = '';
-      patchChildren(el, filled ? [] : old.children, v.children, null, null, mounts);
-    }
+    if (!(b && b.html !== undefined) && !isFilledTextarea(v)) patchChildren(el, old.children, v.children, null, null, mounts);
     if (props) {
       if (selectValue !== undefined) {
         applyAttr(el, 'value', selectValue);

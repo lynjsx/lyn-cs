@@ -31,6 +31,7 @@ public static class StudioActivityTests
         ATest("live: channels, events and sending one", Live);
         ATest("live: what a hub besides this process says, without its password", LiveTransports);
         ATest("live: who may listen to a channel, and events that come from another server", LiveGuards);
+        ATest("live: a page's values and events that come while it is made", LivePage);
         ATest("live: the open streams of a real server are counted", LiveStreams);
         ATest("schedules: the tasks, their next and last run, here and in other processes", Schedules);
         ATest("Run now, in a process of its own", RunNow);
@@ -154,6 +155,20 @@ public static class StudioActivityTests
             AssertEqual((DateTimeOffset?)At(next), task.NextRun(At(now)), $"{expression} after {now} in {zone}: {task.NextRun(At(now))}");
             AssertTrue(LynSchedule.IsDue(expression, At(next)), "the scheduler's own rule agrees");
         }
+        // The first minute in which the scheduler says yes, on the nights the clocks change too (Lord Howe's move by 30 minutes)
+        foreach (var (zone, night) in new[] { ("America/New_York", "2026-03-08T04:00Z"), ("America/New_York", "2026-11-01T03:00Z"), ("Australia/Lord_Howe", "2026-04-04T12:00Z"), ("Australia/Lord_Howe", "2026-10-03T12:30Z"), ("America/Santiago", "2026-09-06T02:00Z") })
+            foreach (string line in new[] { "0 0 * * *", "45 1 * * *", "30 2 * * *", "*/7 * * * *", "15 */2 * * *", "10-20 1,2 * * 0" })
+            {
+                LynSchedule.Reset();
+                LynSchedule.UseTimeZone(zone);
+                var task = LynSchedule.Cron("t", line, () => { });
+                for (var now = At(night).AddSeconds(17); now < At(night).AddHours(5); now = now.AddMinutes(41))
+                {
+                    var want = now.AddSeconds(43);
+                    while (!LynSchedule.IsDue(line, want)) want = want.AddMinutes(1);
+                    AssertEqual((DateTimeOffset?)want, task.NextRun(now), $"{line} after {now} in {zone}");
+                }
+            }
         LynSchedule.UseTimeZone("UTC");
         var clock = Stopwatch.StartNew();
         AssertEqual(null, LynSchedule.Cron("t", "0 0 31 2 *", () => { }).NextRun(At("2026-01-05T03:00Z")), "31 February never comes");
@@ -399,10 +414,53 @@ public static class StudioActivityTests
         hub.Notify("news", Map(("n", 1)));
         long first = hub.Cursor;
         Same(List(true, List("news"), 1), List(Math.Abs(first - DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()) < 60_000 && first.Equals(hub.Stats()["cursor"]), hub.Stats()["channels"], ((System.Collections.ICollection)hub.Stats()["events"]!).Count), "what the hub counts");
+        // A browser asks with the number it had before a restart: it is given what there is, and no number comes twice
+        Same(List(Map(("n", 1))), hub.Since(first + 1_000_000, new() { "news" }).Select(e => e["payload"]), "a number ahead of all (the clock was put back)");
+        for (int i = 0; i < 50; i++) hub.Notify("notes");
+        long last = hub.Cursor;
+        while (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() <= last) Thread.Sleep(1);
+        var restarted = new LiveHub();
+        restarted.Notify("news", "after the restart");
+        Same(List("after the restart"), restarted.Since(last, new() { "news" }).Select(e => e["payload"]), "the numbers of a new process go on from those of the one before");
+        // What comes while the answer is put together is sent the next time: the number to ask with was taken before
+        var meanwhile = new Meanwhile(restarted);
+        restarted.UseTransport(meanwhile);
+        long asked = restarted.Cursor;
+        AssertEqual(asked, restarted.Read(asked, new() { "news" }).Cursor, "the number from before the event");
+        restarted.UseTransport(null);
+        Same(List("meanwhile"), restarted.Since(asked, new() { "news" }).Select(e => e["payload"]), "so that the next one has it");
+
         hub.UseTransport(new Elsewhere());
         Same(List("from elsewhere"), hub.Since(first, new() { "news" }).Select(e => e["payload"]), "nothing new here: the transport is asked");
         Same(List(Map(("n", 1))), hub.Since(0, new() { "news" }).Select(e => e["payload"]), "what is here comes first");
         Same(List(), hub.Since(1, new() { "down" }), "one that doesn't answer has nothing");
+    });
+
+    private sealed class Meanwhile(LiveHub hub) : ILiveTransport
+    {
+        public void Publish(string channel, object? payload) { }
+        public List<Fields> Poll(long afterCursor, List<string> channels)
+        {
+            hub.UseTransport(null);
+            hub.Notify("news", "meanwhile");
+            return new();
+        }
+    }
+
+    /// <summary>A page's live value is as old as the page's first line: what changes while it is made is asked for again.</summary>
+    private static void LivePage() => InApp(Project("ui/pages/index.lyncs", """
+        public string latest() => "rows";
+        public LynNode Home() {
+            liveNotify("rows", 1);
+            string rows = live(latest());
+            return <p>{rows}</p>;
+        }
+        """), app =>
+    {
+        app.Project.LiveHub.Notify("rows", 0);
+        long before = app.Project.LiveHub.Cursor;
+        string html = Call(app, "GET", "/").Body();
+        AssertContains(html, $"\"cursor\":{before}", html);
     });
 
     private sealed class Elsewhere : ILiveTransport

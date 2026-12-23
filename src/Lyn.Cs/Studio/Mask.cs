@@ -50,6 +50,28 @@ internal static class Mask
         return Password.Replace(text, "$1$2" + Text);
     }
 
+    private static readonly Regex QueryPair = new(@"([?&;])([^=&;?#\s]+)=([^&;#\s]+)", RegexOptions.CultureInvariant | RegexOptions.Compiled);
+
+    /// <summary>A text without the secrets of an address in it, also of one in that address: /login?next=/reset?token=. Hidden whole when it is an encoded one.</summary>
+    public static string Query(string text)
+    {
+        string shown = QueryPair.Replace(text, m => Profiler.IsSensitiveKey(Uri.UnescapeDataString(m.Groups[2].Value)) || HoldsSecret(m.Groups[3].Value) ? $"{m.Groups[1].Value}{m.Groups[2].Value}={Text}" : m.Value);
+        return shown == text && HoldsSecret(text) ? Text : shown;
+    }
+
+    /// <summary>Whether a value is an address with a secret in its query, however often it is encoded.</summary>
+    public static bool HoldsSecret(string value)
+    {
+        for (int i = 0; i < 4; i++)
+        {
+            if (QueryPair.Matches(value).Any(m => Profiler.IsSensitiveKey(Uri.UnescapeDataString(m.Groups[2].Value)))) return true;
+            string plain = Uri.UnescapeDataString(value);
+            if (plain == value) return false;
+            value = plain;
+        }
+        return true; // (encoded more often than any program does: what it says isn't known)
+    }
+
     private static volatile Tuple<int, List<string>>? _secretValues;
 
     /// <summary>The values of .env's secret settings, as they are and as they stand in an address, the longest first.</summary>

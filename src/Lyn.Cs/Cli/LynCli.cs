@@ -67,10 +67,13 @@ public static class LynCli
         }
         catch (Exception ex)
         {
-            stderr.WriteLine("Error: " + ex.Message);
+            stderr.WriteLine("Error: " + Said(ex));
             return 1;
         }
     }
+
+    /// <summary>An error for the terminal: one of the compiler's says where it is.</summary>
+    private static string Said(Exception ex) => ex is LynErrors.CompileError ? ex.ToString() : ex.Message;
 
     private static int ReturnZero(Action a) { a(); return 0; }
 
@@ -171,7 +174,7 @@ public static class LynCli
                 try { children = StartServices(cfg.Root, start.Distinct(StringComparer.OrdinalIgnoreCase).ToList(), replicas, splitPort, forceProd, stdout); }
                 catch (Exception ex)
                 {
-                    stderr.WriteLine("Could not start the split services: " + ex.Message);
+                    stderr.WriteLine("Could not start the split services: " + Said(ex));
                     return 1;
                 }
             }
@@ -187,7 +190,7 @@ public static class LynCli
         }
         catch (Exception ex)
         {
-            stderr.WriteLine("Startup failed: " + ex.Message);
+            stderr.WriteLine("Startup failed: " + Said(ex));
             return 1;
         }
         // In development every app has a console; one that the startup class configured keeps its guard and title
@@ -740,7 +743,7 @@ public static class LynCli
         }
         catch (Exception ex)
         {
-            stderr.WriteLine("Startup failed: " + ex.Message);
+            stderr.WriteLine("Startup failed: " + Said(ex));
             return null;
         }
         return app;
@@ -940,7 +943,7 @@ public static class LynCli
             stderr.WriteLine("Usage: lyncs ui:add <Component> [dir] [--force]   |   lyncs ui:add <owner/repo>:<path/Name.lyncs> [dir] [--branch=main] [--force]");
             return 1;
         }
-        using var project = LynProject.FromDir(pos.Count > 1 ? pos[1] : ".");
+        using var project = new LynProject(LynConfig.Load(pos.Count > 1 ? pos[1] : ".")); // (not built: an error elsewhere in the app is no reason to refuse)
         string dest = project.Config.ComponentsDir();
         int colon = pos[0].IndexOf(':');
         if (colon < 0)

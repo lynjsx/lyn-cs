@@ -84,6 +84,15 @@ public static class ActivityStoreTests
             ("", "")
         }) AssertEqual(left, Mask.Secrets(text), $"what is left of {text}: {Mask.Secrets(text)}");
         AssertEqual("", Mask.Secrets(null), "nothing of nothing");
+        // An address in an address keeps its secret to itself, however often it is encoded
+        AssertEqual($"/a?api_key={Dots}&x=1&reset%5Ftoken={Dots}#token=y", Mask.Query("/a?api_key=1&x=1&reset%5Ftoken=2#token=y"));
+        foreach (string next in new[] { "/x?token=abc", "%2Fx%3Ftoken%3Dabc", "%252Fx%253Fa%253D1%2526token%253Dabc", "/x?a=1%26token=abc", "%2525252525" })
+        {
+            AssertEqual($"/login?next={Dots}&b=2", Mask.Query($"/login?next={next}&b=2"), next);
+            AssertEqual($"next={Dots}&b=2", Profiler.RedactText($"next={next}&b=2", new(), 500), next + " in a form");
+        }
+        AssertEqual(Dots, Mask.Query("%2Fx%3Ftoken%3Dabc"), "a whole value");
+        foreach (string next in new[] { "/x?page=2", "%2Fx%3Fpage%3D2", "100%25", "a%", "%2Ftoken%3Dabc", "/x?token=" }) AssertEqual($"/login?next={next}&b=2", Mask.Query($"/login?next={next}&b=2"), next);
         foreach (var (name, secret) in new[]
         {
             ("DB_PASSWORD", true), ("API_TOKEN", true), ("apiKey", true), ("STRIPE_SECRET", true), ("REGION", false), ("APP_NAME", false)

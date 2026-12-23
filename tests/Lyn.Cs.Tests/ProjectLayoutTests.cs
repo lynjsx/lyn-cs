@@ -106,6 +106,7 @@ public static class ProjectLayoutTests
         ATest("lyncs new never writes into a folder that has files", NewWhereFilesAre);
         ATest("Each key of lyn.json, and its default", StandardKeys);
         ATest("\"sources\" as an object or a list; no ui/ folder; \"pages\": false", SourceFolders);
+        ATest("Linked folders are read once, and one that points up isn't", LinkedFolders);
         ATest("\"bootstrap\": a file, a class name, or the class LynStartup", Bootstrap);
         ATest("\"database\" is made on the first query, and only when the app connects none", DatabaseKey);
         ATest("The names before the standard ones keep working, with one line that says so", OldNames);
@@ -603,6 +604,11 @@ public static class ProjectLayoutTests
         Done("ui:add", "datatable", dir);
         Failed("exists", "ui:add", "DataTable", dir);
         Failed("Unknown UI component", "ui:add", "Nope", dir);
+        // What was broken before doesn't keep a component out; what would break the app does
+        string ill = App("lyn.json", "{}", "ui/pages/index.lyncs", "public LynNode Home() { return <p>{nope}</p>; }");
+        Done("ui:add", "datatable", ill);
+        AssertTrue(File.Exists(Path.Combine(ill, "ui", "components", "DataTable.lyncs")));
+        Failed(Path.Combine("ui", "pages", "index.lyncs") + ":1:", "cache", ill); // (every command says where the mistake is)
         string bundle = Path.Combine(Temp(), "out", "card.lyn-ui.json");
         Done("ui:export", "Card", dir, "--out=" + bundle, "--name=Tile", "--version=2.1.0", "--author=Ada", "--description=A card", "--tags=a, b");
         var b = LynJson.ParseObject(File.ReadAllText(bundle));
@@ -616,6 +622,17 @@ public static class ProjectLayoutTests
         string third = App("lyn.json", "{}");
         AssertContains(Done("ui:install", all, third).Out, "Installed 2 component");
         Failed("Invalid .lyn-ui.json", "ui:install", Path.Combine(App("x.json", "{"), "x.json"), third);
+    }
+
+    private static void LinkedFolders()
+    {
+        string dir = App("lyn.json", "{}", "ui/pages/index.lyncs", "public LynNode Home() { return <p>hi</p>; }"), shared = App("Card.lyncs", "public LynNode Card() { return <b>c</b>; }");
+        string ui = Path.Combine(dir, "ui");
+        foreach (var (name, target) in new[] { ("up", ".."), ("self", "."), ("pages/back", "../../ui"), ("shared", shared), ("again", shared) }) Directory.CreateSymbolicLink(Path.Combine(ui, name), target);
+        var files = LynConfig.Load(dir).SourceFiles();
+        AssertEqual(2, files.Count, string.Join(", ", files));
+        AssertTrue(files.Any(f => f.EndsWith("Card.lyncs", StringComparison.Ordinal)), "a folder that apps share");
+        AssertContains(Done("check", dir).Out, "OK: 2 .lyncs files");
     }
 
     internal static int FreePort()

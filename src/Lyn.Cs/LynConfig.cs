@@ -192,8 +192,8 @@ public sealed class LynConfig
             {
                 string name = Path.GetFileName(d);
                 if (name is "bin" or "obj" or "node_modules" || name.StartsWith('.')) continue;
-                // Each linked folder once: a link that points up would never end
-                if (new DirectoryInfo(d) is { LinkTarget: not null } link && !linked.Add(RealPath(link))) continue;
+                // Each linked folder once, and none that points up: it would never end, or find every file twice
+                if (new DirectoryInfo(d) is { LinkTarget: not null } link && (RealPath(link) is var real && !linked.Add(real) || Within(at + Path.DirectorySeparatorChar, real))) continue;
                 folders.Push(d);
             }
         }

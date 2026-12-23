@@ -221,7 +221,7 @@ public sealed class Profiler
             s = s[..(m.Index + m.Length)] + Mask.Text;
             break;
         }
-        s = PairInText.Replace(s, HideNamed);
+        s = PairInText.Replace(s, m => Mask.HoldsSecret(m.Value[m.Groups[1].Length..]) ? m.Groups[1].Value + Mask.Text : HideNamed(m)); // (next=/reset?token=... has one of its own)
         s = FieldInText.Replace(s, HideNamed);
         return Cut(Mask.Secrets(HashOrJwt.Replace(s, Mask.Text)), max);
     }
@@ -336,7 +336,7 @@ public sealed class Profiler
     public static object? Sanitize(object? value, int depth = 0)
     {
         if (value is null or bool || IsNumber(value)) return value;
-        if (value is string or char) return Cut(value.ToString()!, 1024);
+        if (value is string or char) return Mask.Query(Cut(value.ToString()!, 1024)); // (a field can be such an address too)
         if (value is byte[] bytes) return $"({bytes.Length} bytes)";
         if (value is DateTime or DateTimeOffset or Guid) return Convert.ToString(value, CultureInfo.InvariantCulture);
         if (depth > 6) return "…";

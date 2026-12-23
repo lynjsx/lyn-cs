@@ -665,6 +665,14 @@ public static class StudioContractTests
         foreach (string secret in new[] { "tok-in-the-url", "hunter2-password", "secret-bearer", "key-in-header", "tok-in-referer" }) AssertNotContains(text, secret, secret + " is shown");
         AssertContains(text, "hello");
         Same(1, Get(app, "overview")["recentErrors"], "recentErrors");
+        // What a request says under a secret name is hidden wherever it comes again, a number too
+        Post(app, "profiler/clear");
+        Call(app, "POST", "/api/ping?code=482913&n=17&next=%2Freset%3Ftoken%3Dabcdef", With(Local, "Content-Type", "application/json"), Map(("password", 482913L), ("token", 17), ("nested", List(Map(("next", "/reset?token=abcdef"), ("page", "/list?q=x")))), ("same", 482913L)));
+        text = Canonical(Get(app, "profiler")["entries"]);
+        AssertNotContains(text, "482913");
+        AssertNotContains(text, "abcdef");
+        AssertContains(text, "n=17", "a number as short as that is in every text");
+        AssertContains(text, "/list?q=x");
         Post(app, "profiler/clear");
         Same(List(), Get(app, "profiler")["entries"], "cleared");
     });
