@@ -123,6 +123,39 @@ public static class DemoAppsTests
                 AssertEqual(0, snap.Errors.Count);
             });
 
+            Test("examples/roster: a manager and a charge lead add, unassign and delete shifts; other staff are refused", () =>
+            {
+                var client = new LynAppTester(LoadDemo("roster"));
+                int Call(string fn, params object?[] args) => client.Rpc(fn, args).Status;
+                List<string> Ids() => ((List<object?>)client.Rpc("rosterListShifts", Array.Empty<object?>()).Json()["result"]!)
+                    .Select(s => ((Dictionary<string, object?>)s!)["id"]!.ToString()!).ToList();
+
+                foreach (var manages in new[] { "e1", "e3" })
+                {
+                    AssertEqual(200, Call("rosterSwitchPersona", manages));
+                    var before = Ids();
+                    AssertEqual(200, Call("rosterAddShift", "e4", "ER", "wed", "day", "Triage"));
+                    string added = Ids().Except(before).Single();
+                    AssertEqual(200, Call("rosterUnassignShift", added));
+                    AssertEqual(200, Call("rosterDeleteShift", added));
+                    AssertEqual(before.Count, Ids().Count);
+                }
+
+                AssertEqual(200, Call("rosterSwitchPersona", "e4"));
+                try
+                {
+                    var before = Ids();
+                    AssertEqual(403, Call("rosterAddShift", "e4", "ER", "wed", "day", ""));
+                    AssertEqual(403, Call("rosterUnassignShift", before[0]));
+                    AssertEqual(403, Call("rosterDeleteShift", before[0]));
+                    AssertEqual(before.Count, Ids().Count);
+                }
+                finally
+                {
+                    AssertEqual(200, Call("rosterSwitchPersona", "e1"));
+                }
+            });
+
             Test("examples/kanban (SprintFlow) — SSR pages, DnD board, API, Admin 4 groups & BrowserSession hydration", () =>
             {
                 var app = LoadDemo("kanban");

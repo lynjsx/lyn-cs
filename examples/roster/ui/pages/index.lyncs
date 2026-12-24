@@ -8,21 +8,18 @@ public List<Dict> rosterClaimShift(string shiftId) {
     return updated;
 }
 
-[Permission("roster.manage", Label = "Manage hospital shifts", Group = "Roster")]
 public List<Dict> rosterAddShift(string employeeId, string deptCode, string dayKey, string preset, string notes) {
     var updated = RosterStore.AddShift(employeeId, deptCode, dayKey, preset, notes);
     liveNotify("roster_shifts", dict("action", "add", "dept", deptCode));
     return updated;
 }
 
-[Permission("roster.manage", Label = "Manage hospital shifts", Group = "Roster")]
 public List<Dict> rosterUnassignShift(string shiftId) {
     var updated = RosterStore.UnassignShift(shiftId);
     liveNotify("roster_shifts", dict("action", "unassign", "id", shiftId));
     return updated;
 }
 
-[Permission("roster.manage", Label = "Manage hospital shifts", Group = "Roster")]
 public List<Dict> rosterDeleteShift(string shiftId) {
     var updated = RosterStore.DeleteShift(shiftId);
     liveNotify("roster_shifts", dict("action", "delete", "id", shiftId));
