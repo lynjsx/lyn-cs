@@ -316,7 +316,7 @@ A security fix for development servers that others can reach (`--host 0.0.0.0`, 
 
 ---
 
-## 14. Upgrading: Standard Project Layout, Studio and Admin Console (after v0.8.1)
+## 14. Upgrading: Standard Project Layout, Studio and Admin Console (v0.9.0)
 
 Studio, the Admin Console, the project layout and `lyn.json` are now the same as in every other Lyn port. Existing projects keep working; [Project structure](project-structure.md#upgrading-an-existing-project) says how to move one to the standard layout. What behaves differently:
 
