@@ -53,7 +53,7 @@ and to rebuild `runtime/dist/*`.)
 ## Step 1: Install the `lyncs` Command
 
 ```bash
-git clone --branch v0.9.0 https://github.com/lynjsx/lyn-cs.git ~/lyn-cs
+git clone --branch v0.10.0 https://github.com/lynjsx/lyn-cs.git ~/lyn-cs
 mkdir -p ~/.local/bin && ln -s ~/lyn-cs/bin/lyncs ~/.local/bin/lyncs
 export PATH="$HOME/.local/bin:$PATH"          # and the same line in ~/.profile or ~/.zshrc
 lyncs version
@@ -62,7 +62,7 @@ lyncs version
 The first `lyncs` builds Lyn itself, which takes some seconds. No NuGet package is downloaded.
 
 ```text
-lyn-cs 0.9.0 (.NET 11.0.1)
+lyn-cs 0.10.0 (.NET 11.0.1)
 ```
 
 To update, run `git fetch --tags && git checkout v<new version>` in `~/lyn-cs`, then
@@ -135,7 +135,7 @@ my-app/
 `lyncs serve` says where everything is:
 
 ```text
-Lyn C# 0.9.0 serving /home/you/my-app (.NET 11.0.1)
+Lyn C# 0.10.0 serving /home/you/my-app (.NET 11.0.1)
   App:           http://127.0.0.1:8080/
   Studio:        http://127.0.0.1:8080/_lyn/studio (loopback clients only)
   Lyn Admin UI:  http://127.0.0.1:8080/_lyn/admin
