@@ -222,16 +222,20 @@ public static class EdgeCaseTests
             }
 
             AssertEqual(1, Changed(Both("migrations/run", "{}"), "applied"), "each migration runs once");
-            Write(dir, "database/migrations/M002_b.cs", Table("M002_b", "b"));
-            Write(dir, "database/migrations/M003_c.cs", Table("M003_c", "c"));
-            app.Project.Rebuild();
+            string[] second = [Path.Combine(dir, "database/migrations/M002_b.cs"), Path.Combine(dir, "database/migrations/M003_c.cs")];
             for (int i = 0; i < 4; i++)
             {
+                Write(dir, "database/migrations/M002_b.cs", Table("M002_b", "b"));
+                Write(dir, "database/migrations/M003_c.cs", Table("M003_c", "c"));
+                app.Project.Rebuild();
                 AssertEqual(2, Changed(Both("migrations/run", "{}"), "applied"), "the second batch");
                 AssertEqual(2, Items(Get(app, "migrations"), "migrations").Count(m => Canonical(Value(m, "batch")) == "2"), "in one batch");
                 int undone = Changed(Both("migrations/rollback", "{}"), "rolledBack");
                 AssertTrue(undone is 2 or 3, "undone: " + undone); // (3: one after the other, and the second was asked after the first ended)
-                if (undone == 3) Post(app, "migrations/run");
+                if (undone == 2) continue;
+                foreach (string file in second) File.Delete(file); // the first batch again, of one
+                app.Project.Rebuild();
+                Post(app, "migrations/run");
             }
 
             LynQueue.Reset();
