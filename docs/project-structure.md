@@ -13,7 +13,7 @@ source folders need no namespace (a `.lyncs` file without one gets its own under
 my-app/
 ├── lyn.json              the project's settings (below)
 ├── .env                  APP_NAME, APP_ENV, APP_KEY (random), DB settings; never committed
-├── .gitignore            .env, keys, the cache, database/*.sqlite, storage/
+├── .gitignore            .env, keys, the cache, database/*.sqlite, storage/, build/, dist/
 ├── ui/
 │   ├── pages/            pages: ui/pages/index.lyncs is /, ui/pages/layout.lyncs wraps them
 │   └── components/       components the pages use
@@ -76,13 +76,13 @@ access rules. Keys Lyn doesn't know are ignored.
 
 | Key | Meaning | Default |
 | --- | --- | --- |
-| `name` | The app's name: the Admin Console's title (`<name> Admin`) and the title of a page that sets none | none (`Lyn Admin`) |
+| `name` | The app's name: the Admin Console's title (`<name> Admin`) and the title of a page that sets none | `APP_NAME` of `.env`, else the folder's name |
 | `sources` | The source folders. Lyn C# reads the `.lyncs` and `.lcs` files under each one; the value of a folder is unused, so `{"ui": ""}` and the list `["ui"]` mean the same. The `pages` and `components` folders are read too, wherever they are | `{"ui": ""}` |
 | `pages` | The pages folder; `false` for none (`[Route]` endpoints still work) | `pages` in the first source folder |
 | `components` | The components folder: where `lyncs make:component`, `lyncs ui:add`, Studio's UI kit and the generators put components | `components` in the first source folder |
 | `extension` | What the generators name source files: `"lyncs"` or `"lcs"`. Files of both are always read | `"lyncs"` |
 | `public` | Static files, served as they are (never dotfiles) | `public` |
-| `cache` | The generated C# files `lyncs cache` writes, and what Lyn Studio keeps in development (`studio/`: [sent mail and the last runs of tasks](studio-lsp-testing.md#activity-live-events-scheduled-tasks-and-mail)). Keep it out of git | `.lyn-cache` |
+| `cache` | The generated C# files `lyncs cache` writes, and what Lyn Studio keeps in development (`studio/`: [sent mail and the last runs of tasks](studio-lsp-testing.md#activity-live-events-scheduled-tasks-and-mail)). Keep it out of git, and give it a folder of its own: `lyncs clear` deletes nothing in one that holds something of the app (`.`, `ui`, `public`), and only Lyn's files in one that isn't named `.lyn-cache` | `.lyn-cache` |
 | `navigation` | `"spa"`: links load the next page in the background and keep shared layouts alive; `"mpa"`: every link loads a whole page | `"spa"` |
 | `bootstrap` | The code every entry point runs first: sessions, middleware, the database, auth. A `.cs` file of `app/`, or a class name (`"MyStartup"`) | the class `LynStartup`, when there is one |
 | `database` | The default SQLite database: used when the bootstrap connects no database. Opened on the first query | none |
@@ -159,8 +159,9 @@ when both exist. In a project that has only `src/`, the generators go on writing
 ## What `lyncs new` writes
 
 `lyn.json` with every key above, `.env` with a random `APP_KEY`, `.gitignore`, `app/LynStartup.cs`,
-`public/style.css`, `ui/pages/` (layout, index, not_found), `ui/components/Counter.lyncs` and
-`database/migrations/` (empty, with a `.gitkeep`). The presets `--minimal`, `--api` and `--saas` have the same
+`public/style.css`, `ui/pages/` (layout, index, not_found, login, register, dashboard), `ui/components/Counter.lyncs`, and the
+accounts: `app/Accounts.cs`, `ui/api/account.lyncs` (`login.lyncs` and `register.lyncs` send their forms there), and
+`database/migrations/M2026_01_01_000001_create_users.cs`; `dashboard.lyncs` is for people who are signed in. The presets `--minimal`, `--api` and `--saas` have the same
 folders with less or more in them: see the [CLI](cli.md#lyncs-new-app-name-preset). Add to an app with the
 generators.
 
@@ -168,6 +169,21 @@ The app's name comes from its folder: `lyncs new my-shop` names it "My Shop" in 
 that already has files is refused, so nothing is overwritten.
 
 ## Upgrading an existing project
+
+### From 0.9.0
+
+- `lyncs` refuses an option or a command it doesn't know, where it ignored the option. Commands that work on an app end with exit
+  code 1 in a folder without one; `lyncs check` said OK.
+- `lyncs make:crud` makes a page for people who are signed in; it was open to everybody unless `--auth` was given. `--public`
+  makes an open one. A page over the table `users` needs the ability `admin`. Pages that are there stay as they are.
+- A type of `--fields` that isn't known is refused; so is anything but `:nullable` behind it.
+- New migrations are called `M2026_12_24_153000_create_notes`. Those with the older names still run, and before the new ones.
+- A page with `[Auth]` sends a guest to `/login` when the app has a page there and `login_path` isn't set; it was a 401. Set
+  `"login_path": ""` to keep that. Endpoints and server functions still answer 401.
+- A page without a title of its own is called as the app is: `name`, else `APP_NAME`, else the folder. It was "Lyn C# App".
+- `lyncs serve` warns about a missing `APP_KEY` whenever it runs in production, not only with `--prod`.
+
+### From the layout before 0.9.0
 
 Nothing has to change. To use the standard layout:
 

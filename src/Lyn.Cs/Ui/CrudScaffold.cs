@@ -24,25 +24,45 @@ public static class CrudScaffold
         internal bool IsText => Type is "string" or "text" or "email";
     }
 
-    /// <summary>What was written. <c>Migration</c> makes the table; null when the table is there, or a migration for it is.</summary>
-    public sealed record Result(string Path, string? Migration, string Component, string Table, string Route, string Mode, List<Field> Fields);
+    /// <summary>
+    /// What was written. <c>Migration</c> makes the table; null when the table is there (<c>HasTable</c>), or a migration for it is.
+    /// <c>Ability</c> says who may open the page: null for everybody, "" for people who are signed in, "admin" for admins.
+    /// </summary>
+    public sealed record Result(string Path, string? Migration, string Component, string Table, string Route, string Mode, List<Field> Fields, string? Ability, bool HasTable);
 
     /// <summary>
-    /// Reads <c>"title:string, price:float, notes:text:nullable"</c>. A field with an unknown type is a string; a name keeps
-    /// only its letters, digits and _; <c>id</c> is the table's own.
+    /// Reads <c>"title:string, price:float, notes:text:nullable"</c>; a name alone is a string. <c>id</c> and the times are the
+    /// table's own, and a second field of the same name counts once.
     /// </summary>
+    /// <exception cref="ArgumentException">A name or a type can't be used.</exception>
     public static List<Field> ParseFields(string? spec)
     {
         var fields = new List<Field>();
         foreach (string part in (spec ?? "").Split(','))
         {
-            string[] bits = part.Trim().Split(':');
-            string name = Regex.Replace(bits[0], "[^A-Za-z0-9_]", "");
-            if (name.Length == 0 || char.IsAsciiDigit(name[0]) || KeptByTheTable.Contains(name) || fields.Any(f => f.Name.Equals(name, StringComparison.OrdinalIgnoreCase))) continue;
-            fields.Add(new Field(name, bits.Length > 1 ? bits[1].Trim().ToLowerInvariant() : "string", bits.Length < 3 || !bits[2].Trim().Equals("nullable", StringComparison.OrdinalIgnoreCase)));
+            if (part.Trim().Length == 0) continue;
+            string[] bits = part.Split(':').Select(b => b.Trim()).ToArray();
+            string name = bits[0], type = bits.Length > 1 ? bits[1].ToLowerInvariant() : "string", last = bits.Length > 2 ? bits[2].ToLowerInvariant() : "required";
+            if (!Regex.IsMatch(name, @"\A[A-Za-z_][A-Za-z0-9_]{0,62}\z")) throw new ArgumentException($"Invalid field name '{Http.LynResponse.LogSafe(name, 60)}': letters, digits and _, as in title:string");
+            if (!Types.Contains(type) && type is not ("integer" or "number" or "boolean"))
+                throw new ArgumentException($"Unknown field type '{Http.LynResponse.LogSafe(type, 60)}' of {name}: there are string, text, int, bigint, float, bool, email");
+            if (bits.Length > 3 || last is not ("nullable" or "required")) throw new ArgumentException($"The field '{Http.LynResponse.LogSafe(part.Trim(), 80)}' can only end in :nullable");
+            if (IsKeptByTheTable(name) || fields.Any(f => f.Name.Equals(name, StringComparison.OrdinalIgnoreCase))) continue;
+            fields.Add(new Field(name, type, last == "required"));
         }
         return fields;
     }
+
+    internal static bool IsKeptByTheTable(string column) => KeptByTheTable.Contains(column);
+
+    /// <summary>Whether a page for this model would be over the table of the accounts.</summary>
+    public static bool IsAccounts(string model)
+    {
+        string name = model.Trim()[(model.Trim().LastIndexOf('.') + 1)..];
+        return IsAccountsTable(name) || IsAccountsTable(Snake(Plural(Singular(Pascal(name)))));
+    }
+
+    private static bool IsAccountsTable(string table) => table.Equals("users", StringComparison.OrdinalIgnoreCase) || table.Equals(Auth.LynAuth.TableName, StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
     /// Writes <c>&lt;pages&gt;/&lt;plural&gt;.lyncs</c> for the model <paramref name="name"/>: "Book" makes the page /books over the
@@ -52,7 +72,8 @@ public static class CrudScaffold
     /// <param name="project">Checked to build with the page before it is written.</param>
     /// <param name="fields">Null or empty: the table's own columns when it exists, else name and status.</param>
     /// <param name="scrolling">One scrolling list of up to 500 rows instead of a paginated table.</param>
-    /// <param name="auth">Only for signed-in visitors ([Auth] on the page and its server functions).</param>
+    /// <param name="auth">Only for signed-in visitors ([Auth] on the page and its server functions); the table of the accounts
+    /// (<see cref="Auth.LynAuth.TableName"/>) is for admins then ([Auth("admin")]).</param>
     /// <param name="overwrite">Replaces a page that is there already.</param>
     public static Result Generate(LynProject project, string? name, List<Field>? fields = null, bool scrolling = false, bool auth = false, bool overwrite = false)
     {
@@ -79,12 +100,13 @@ public static class CrudScaffold
 
         string page = table.ToLowerInvariant(), file = SourceFile.Target(Path.Combine(cfg.PagesDir() ?? Path.GetFullPath(cfg.UiDir), page), cfg.Extension), component = plural + "Page";
         string root = cfg.Root;
+        string? ability = !auth ? null : IsAccountsTable(table) ? "admin" : "";
         bool isNew = !File.Exists(file);
         if (!overwrite && !isNew) throw new ArgumentException($"CRUD page already exists: {Path.GetRelativePath(root, file)} (use force to overwrite it)");
         string? migration = null;
         try
         {
-            UiKit.Write(file, Render(singular, plural, table, key, component, used, keptOff, scrolling, auth, cfg.PagesDir() is null ? page : null), overwrite, project);
+            UiKit.Write(file, Render(singular, plural, table, key, component, used, keptOff, scrolling, ability, cfg.PagesDir() is null ? page : null), overwrite, project);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { throw new InvalidOperationException($"Can't write {Path.GetRelativePath(root, file)}: {e.Message}", e); }
         if (!there && !HasMigration(cfg, table))
@@ -96,7 +118,7 @@ public static class CrudScaffold
                 throw new InvalidOperationException($"Can't write a migration in {Path.GetRelativePath(root, cfg.MigrationsDir)}: {e.Message}", e);
             }
         }
-        return new Result(file, migration, component, table, "/" + page, scrolling ? "VirtualList" : "Paginated DataTable", used);
+        return new Result(file, migration, component, table, "/" + page, scrolling ? "VirtualList" : "Paginated DataTable", used, ability, there);
     }
 
     /// <summary>Writes the migration that makes <paramref name="table"/> with these columns and returns its file.</summary>
@@ -126,10 +148,11 @@ public static class CrudScaffold
         // Later than every migration there, also than one made in the same second
         var at = DateTime.UtcNow;
         foreach (string f in LynConfig.FilesIn(cfg.MigrationsDir, "M*.cs"))
-            if (Regex.Match(Path.GetFileName(f), @"\AM(\d{14})_") is { Success: true } m
-                && DateTime.TryParseExact(m.Groups[1].Value, "yyyyMMddHHmmss", CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var last) && last.AddSeconds(1) > at)
+            // (M20261224153000_create_notes is how Lyn C# 0.9.0 and before wrote it)
+            if (Regex.Match(Path.GetFileName(f), @"\AM(\d{4}_?\d\d_?\d\d_?\d{6})_") is { Success: true } m
+                && DateTime.TryParseExact(m.Groups[1].Value.Replace("_", ""), "yyyyMMddHHmmss", CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var last) && last.AddSeconds(1) > at)
                 at = last.AddSeconds(1);
-        string cls = $"M{at.ToString("yyyyMMddHHmmss", CultureInfo.InvariantCulture)}_{name}";
+        string cls = $"M{at.ToString("yyyy_MM_dd_HHmmss", CultureInfo.InvariantCulture)}_{name}";
         string file = Path.Combine(cfg.MigrationsDir, cls + ".cs");
         UiKit.Write(file, $$"""
             using Lyn.Db;
@@ -235,7 +258,7 @@ public static class CrudScaffold
         _ => ""
     };
 
-    private static string Render(string singular, string plural, string table, string key, string component, List<Field> fields, List<(string Name, bool Needed)> keptOff, bool scrolling, bool auth, string? route)
+    private static string Render(string singular, string plural, string table, string key, string component, List<Field> fields, List<(string Name, bool Needed)> keptOff, bool scrolling, string? ability, string? route)
     {
         // Text columns can be searched on every database; a LIKE on a number is an error on PostgreSQL
         var searched = fields.Any(f => f.IsText) ? fields.Where(f => f.IsText).ToList() : new();
@@ -270,7 +293,7 @@ public static class CrudScaffold
             .Replace("@CREATED@", key == "number" ? "long id = LynDb.Table(\"@TABLE@\").Insert(clean);\n    if (id == 0) throw new LynErrors.HttpError(\"The database didn't take this row\", 422);\n    return LynJson.Exact(LynDb.Table(\"@TABLE@\")@OWN@.Find(id));"
                 : "LynDb.Table(\"@TABLE@\").Insert(clean);\n    return LynJson.Exact(LynDb.Table(\"@TABLE@\")@OWN@.Find(clean[\"id\"]!)) ?? throw new LynErrors.HttpError(\"The database didn't take this row\", 422);")
             .Replace("@OWN@", own).Replace("@LEFT_OUT@", note)
-            .Replace("@AUTH@", auth ? "[Auth]\n" : "").Replace("@ROUTE@", route is null ? "" : $"[Route(\"/{route}\")]\n")
+            .Replace("@AUTH@", ability switch { null => "", "" => "[Auth]\n", _ => $"[Auth(\"{ability}\")]\n" }).Replace("@ROUTE@", route is null ? "" : $"[Route(\"/{route}\")]\n")
             .Replace("@CLEAN@", numbers + bools)
             .Replace("@SEARCH@", searched.Count == 0 ? "" : $$"""
                     if (trim(search) != "") {

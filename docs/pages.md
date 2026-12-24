@@ -269,8 +269,8 @@ public LynNode ReportsPage() {
 }
 ```
 
-- If a guest visits an `[Auth]` page and `"login_path": "/login"` is set in `lyn.json`, Lyn automatically redirects to `/login?next=%2Fadmin_reports`.
-- Without `login_path`, unauthenticated guests receive HTTP `401` and unauthorized signed-in users receive HTTP `403`, both with `Cache-Control: no-store`.
+- If a guest visits an `[Auth]` page and the app has a page `/login` (or `"login_path"` in `lyn.json` names another address), Lyn redirects to `/login?next=%2Fadmin_reports`.
+- Without either, or with `"login_path": ""`, unauthenticated guests receive HTTP `401` and unauthorized signed-in users receive HTTP `403`, both with `Cache-Control: no-store`.
 - `[RateLimit(Max = 30, Per = 60)]` above a page component limits how often one client IP may load it: the 31st request in 60 seconds gets HTTP `429` with a `Retry-After` header. (Builds older than `v0.1.0` ignored `[RateLimit]` on pages.)
 
 ---

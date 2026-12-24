@@ -365,6 +365,12 @@ Studio, the Admin Console, the project layout and `lyn.json` are now the same as
 
 ---
 
+## 15. Upgrading: `lyncs clear` (v0.10.0)
+
+`lyncs clear` deletes nothing when the `"cache"` folder of `lyn.json` holds something of the app, such as `"ui"`, and says so with exit code 1; it deleted that folder. In a folder that isn't named `.lyn-cache`, only Lyn's own files go: other files stay.
+
+---
+
 ## Common Mistakes & Troubleshooting
 
 **Every user was signed out after upgrading**

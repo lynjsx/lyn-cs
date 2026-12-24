@@ -386,7 +386,7 @@ public static class AlignTests
             AssertEqual("tick\ntick\n", File.ReadAllText(Path.Combine(dir, "tick.txt")));
             var none = Cli("schedule:list", Path.Combine(dir, "nowhere"));
             AssertEqual(1, none.Code);
-            AssertContains(none.Err, "No Lyn app");
+            AssertContains(none.Err, "There is no lyn.json in");
         });
         LynReset.All();
 
@@ -792,7 +792,7 @@ public static class AlignTests
         Test("F42 make:crud writes a migration and a page; `lyncs migrate` creates the table and the page works", () =>
         {
             string dir = Project("src/LynStartup.cs", DbStartup, "lyn.json", "{}");
-            var made = Cli("make:crud", "notes", dir, "--fields=title:string,done:bool,qty:int");
+            var made = Cli("make:crud", "notes", dir, "--public", "--fields=title:string,done:bool,qty:int");
             AssertEqual(0, made.Code, made.Err);
             AssertTrue(File.Exists(Path.Combine(dir, "ui", "pages", "notes.lyncs")));
             AssertEqual(1, Directory.GetFiles(Path.Combine(dir, "database", "migrations"), "M*_create_notes.cs").Length);
@@ -833,12 +833,12 @@ public static class AlignTests
         });
         LynReset.All();
 
-        Test("F42 `lyncs new --saas` makes a database app with a Projects CRUD page that works after `lyncs migrate`", () =>
+        Test("F42 `lyncs new --saas` makes a database app that works after `lyncs migrate`, its projects for people who are signed in", () =>
         {
             string dir = Path.Combine(MakeTempDir("lyncs_saas_"), "app");
             var made = Cli("new", dir, "--saas");
             AssertEqual(0, made.Code, made.Err);
-            AssertContains(made.Out, "lyncs migrate");
+            AssertContains(made.Out, " migrate\n");
             AssertEqual(0, Cli("check", dir).Code);
             var up = Cli("migrate", dir);
             AssertEqual(0, up.Code, up.Err);
@@ -847,8 +847,11 @@ public static class AlignTests
             var app = LynApp.FromDir(dir);
             AssertTrue(app.RunStartup());
             var t = new LynAppTester(app);
+            t.Rpc("addProject", "Apollo").AssertStatus(401);
+            AssertEqual(0L, Lyn.Db.LynDb.Table("projects").Count());
+            t.ActingAs(new Dictionary<string, object?> { ["id"] = 1L, ["name"] = "Ada" });
             t.Get("/projects").AssertOk().AssertSee("<h1>Projects</h1>");
-            t.Rpc("createProject", new Dictionary<string, object?> { ["name"] = "Apollo", ["plan"] = "pro" }).AssertOk();
+            t.Rpc("addProject", "Apollo").AssertOk();
             AssertEqual(1L, Lyn.Db.LynDb.Table("projects").Count());
             app.Project.Dispose();
         });

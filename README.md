@@ -47,32 +47,55 @@ That's the whole model:
 
 ## Quickstart
 
-Requires the **.NET 11 SDK** (zero external NuGet packages; Node.js is only needed if you want to run the offline headless DOM E2E tests or rebuild `runtime/dist/*`).
+### What it needs
+
+The **.NET 11 SDK** (the SDK, not only the runtime: Lyn compiles your pages with its Roslyn compiler), and the `sqlite3` program
+for the SQLite database of a new app. With another database you need its ADO.NET driver instead.
 
 ```bash
-# Build the CLI once (0 external NuGet packages)
-dotnet build src/Lyn.Cs.Cli/Lyn.Cs.Cli.csproj -c Release
+# Ubuntu 24.04 and newer: .NET 11 is in Ubuntu's backports archive, not in the usual packages
+sudo add-apt-repository ppa:dotnet/backports && sudo apt install dotnet-sdk-11.0 sqlite3 git
 
-# Scaffold a new project (presets: default, --minimal, --api, --saas)
-./bin/lyncs new my-app
-cd my-app
-
-# Type-check & compile all .lyncs files via Roslyn
-../bin/lyncs check
-
-# Start the dev server with hot reload & Lyn Studio (http://127.0.0.1:8080/_lyn/studio)
-../bin/lyncs serve
+# macOS, which has git and sqlite3
+brew install dotnet
 ```
 
-Try any of the included standard showcase apps right now (each ships with **Lyn Studio** at `/_lyn/studio` and **Admin Console** at `/_lyn/admin`):
+For Debian, other systems and Windows: [dotnet.microsoft.com/download](https://dotnet.microsoft.com/download).
+
+### Install
+
+```bash
+git clone --branch v0.10.0 https://github.com/lynjsx/lyn-cs.git ~/lyn-cs
+mkdir -p ~/.local/bin && ln -s ~/lyn-cs/bin/lyncs ~/.local/bin/lyncs
+export PATH="$HOME/.local/bin:$PATH"          # and the same line in ~/.profile or ~/.zshrc
+lyncs version
+```
+
+The first `lyncs` builds Lyn itself, which takes some seconds. No NuGet package is downloaded.
+
+### A new app
+
+```bash
+lyncs new my-app
+cd my-app
+lyncs migrate
+lyncs serve
+```
+
+`lyncs new` prints these steps too, written for your machine. Open http://127.0.0.1:8080/ for the app and
+http://127.0.0.1:8080/_lyn/studio for **Lyn Studio**. The app has a sign-up, a sign-in and a page for people who are signed in;
+`lyncs new my-app --minimal` has one page only, `--api` endpoints only, and `--saas` has projects and settings too. The
+[Getting Started](docs/getting-started.md) guide goes on from here.
+
+Try any of the included standard showcase apps right now, in `~/lyn-cs` (each ships with **Lyn Studio** at `/_lyn/studio` and **Admin Console** at `/_lyn/admin`):
 
 | Demo App | Command | Highlights |
 | --- | --- | --- |
-| **Koto Tea & Craft** (`examples/site`) | `./bin/lyncs serve --dir examples/site --admin --port 8080` | Multi-page storefront, 0-byte-JS About page, Cart drawer, Express Checkout, Custom 404 |
-| **BayaniCoop** (`examples/coop`) | `./bin/lyncs serve --dir examples/coop --admin --port 8080` | Cooperative Finance portal: Dashboard, Savings & CBU, Loans & Co-Makers, Approvals Queue, Persona Switcher |
-| **ShiftGrid** (`examples/roster`) | `./bin/lyncs serve --dir examples/roster --admin --port 8080` | Hospital Shift Roster: Weekly Schedule Grid, Open Shift Pool claim, `>40h` Overtime Compliance, Swaps & Time Off |
-| **SprintFlow** (`examples/kanban`) | `./bin/lyncs serve --dir examples/kanban --admin --port 8080` | Multi-page HTML5 Drag-and-Drop Kanban, WIP alerts, Task Drawer (checklists/comments/attachments), Sprints, Team Digest, Insights & Cron |
-| **TaskBoard** (`examples/taskboard`) | `./bin/lyncs serve --dir examples/taskboard --admin --port 8080` | Compact Kanban + `live()` + `call()` multipart upload progress + CSV Import + Granular RBAC |
+| **Koto Tea & Craft** (`examples/site`) | `lyncs serve --dir examples/site --admin --port 8080` | Multi-page storefront, 0-byte-JS About page, Cart drawer, Express Checkout, Custom 404 |
+| **BayaniCoop** (`examples/coop`) | `lyncs serve --dir examples/coop --admin --port 8080` | Cooperative Finance portal: Dashboard, Savings & CBU, Loans & Co-Makers, Approvals Queue, Persona Switcher |
+| **ShiftGrid** (`examples/roster`) | `lyncs serve --dir examples/roster --admin --port 8080` | Hospital Shift Roster: Weekly Schedule Grid, Open Shift Pool claim, `>40h` Overtime Compliance, Swaps & Time Off |
+| **SprintFlow** (`examples/kanban`) | `lyncs serve --dir examples/kanban --admin --port 8080` | Multi-page HTML5 Drag-and-Drop Kanban, WIP alerts, Task Drawer (checklists/comments/attachments), Sprints, Team Digest, Insights & Cron |
+| **TaskBoard** (`examples/taskboard`) | `lyncs serve --dir examples/taskboard --admin --port 8080` | Compact Kanban + `live()` + `call()` multipart upload progress + CSV Import + Granular RBAC |
 
 ---
 

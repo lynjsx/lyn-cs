@@ -27,6 +27,11 @@ public static partial class LynDb
     /// <summary>Whether the sqlite3 program is on PATH: Connect and lyn.json's "database" run it.</summary>
     public static bool SqliteAvailable() => SqliteProgram.Value;
 
+    internal const string SqliteMissing = "lyn.json's \"database\" needs the sqlite3 program, which isn't installed: sudo apt install sqlite3 (Ubuntu, Debian) or brew install sqlite (macOS), or connect another database in app/LynStartup.cs";
+
+    /// <summary>Why the app has no default connection, when lyn.json names one that can't be opened.</summary>
+    internal static string? WhyNone { get; set; }
+
     /// <summary>One statement a request ran: Rows are those it read (0 for a write), Time is in Unix seconds.</summary>
     public sealed record QueryRecord(string Connection, string Sql, IReadOnlyList<object?> Bindings, int Rows, double DurationMs, double Time);
 

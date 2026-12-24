@@ -1,13 +1,12 @@
-# Lyn C# (.lyncs · v0.9.0)
+# Lyn C# (.lyncs · v0.10.0)
 
-> Version: v0.9.0 · Canonical: https://lynjsx.com/cs/llms.txt · Pinned: https://lynjsx.com/cs/v0.9.0/llms.txt · Umbrella: https://lynjsx.com/llms.txt
+> Version: v0.10.0 · Canonical: https://lynjsx.com/cs/llms.txt · Pinned: https://lynjsx.com/cs/v0.10.0/llms.txt · Umbrella: https://lynjsx.com/llms.txt
 > Full-stack reactive web framework for C# / .NET with zero external NuGet dependencies and no bundler or Node.js required at runtime. Components are capitalized C# methods returning JSX inside `.lyncs` files, compiled in-process by the local .NET SDK's Roslyn compiler into collectible `AssemblyLoadContext`s. Static components ship 0 bytes of JavaScript; interactive components compile reactive state, derived locals, C# interpolated strings, lambdas, and RPC calls to minimal ES2020 JS backed by tree-shaken `__pe.cs.*` helpers.
 
 ## Quickstart
 
 ```bash
-dotnet build src/Lyn.Cs.Cli/Lyn.Cs.Cli.csproj -c Release
-./bin/lyncs new my-app           # presets: default, --minimal, --api, --saas
+./bin/lyncs new my-app           # needs the .NET 11 SDK; default (accounts), --minimal, --api, --saas; then lyncs migrate
 ./bin/lyncs check my-app         # compile all .lyncs and .lcs files via Roslyn; reports file:line:col
 ./bin/lyncs serve --dir my-app   # DevServer + hot reload + Lyn Studio at /_lyn/studio
 ```

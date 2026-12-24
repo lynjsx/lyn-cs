@@ -304,6 +304,8 @@ internal sealed class Activity
         foreach (string file in gone) Delete(file);
     }
 
+    private static readonly Regex Stamped = new(@"\A[0-9]{16}-", RegexOptions.CultureInvariant);
+
     private static readonly Regex Mark = new(@"\A([0-9]{16}-[0-9a-f]{8})-([0-9a-f]{40})\.run\z", RegexOptions.CultureInvariant);
 
     /// <summary>What schedule.json says; what can't be read isn't there.</summary>
@@ -419,10 +421,11 @@ internal sealed class Activity
     /// <summary>A name that sorts by time: 16 digits of microseconds, and something that no other has.</summary>
     private static string Stamp(long at) => $"{at:D16}-{Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(4))}";
 
-    /// <summary>The files of a folder with this ending, oldest first.</summary>
+    /// <summary>The files of a folder with this ending, oldest first. The cache folder can be one of the app's: a file
+    /// without a <see cref="Stamp"/> is somebody else's.</summary>
     private List<string> Files(string folder, string end)
     {
-        try { return Directory.GetFiles(At(folder)).Where(f => f.EndsWith(end, StringComparison.Ordinal)).OrderBy(f => f, StringComparer.Ordinal).ToList(); }
+        try { return Directory.GetFiles(At(folder)).Where(f => f.EndsWith(end, StringComparison.Ordinal) && Stamped.IsMatch(Path.GetFileName(f))).OrderBy(f => f, StringComparer.Ordinal).ToList(); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return new(); } // no such folder yet
     }
 

@@ -90,7 +90,7 @@ public static partial class LynDb
                 return c;
             }
         }
-        throw new InvalidOperationException($"No LynDb connection registered for '{name}'");
+        throw new InvalidOperationException(name == "default" && WhyNone is { } why ? why : $"No LynDb connection registered for '{name}'");
     }
 
     public static bool HasTable(string tableName, string connName = "default") =>
@@ -116,6 +116,7 @@ public static partial class LynDb
         Factories.Clear();
         Dialects.Clear();
         Connections.Clear();
+        WhyNone = null;
         DatabaseChanged();
     }
 
@@ -1283,7 +1284,7 @@ public static partial class LynDb
 
     /// <summary>
     /// A migration in the app's database/migrations/ (lyncs make:migration writes one): `lyncs migrate` runs every class that
-    /// implements it, in the order of their names (M20261218120000_create_notes).
+    /// implements it, in the order of their names (M2026_12_18_120000_create_notes).
     /// </summary>
     public interface IMigration
     {

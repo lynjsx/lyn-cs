@@ -1,39 +1,32 @@
 using System.Security.Cryptography;
 using System.Text;
 using Lyn.Json;
-using Lyn.Ui;
+using Lyn.Util;
 
 namespace Lyn.Cli;
 
 /// <summary>The files of <c>lyncs new</c>: the standard layout every Lyn port shares (docs/project-structure.md).</summary>
-internal static class AppScaffold
+internal static partial class AppScaffold
 {
-    internal static readonly string[] Presets = { "minimal", "api", "saas" };
+    /// <summary>Whether the app has accounts: the default one and --saas.</summary>
+    private static bool HasAccounts(string preset) => preset is "default" or "saas";
 
     /// <summary>Writes a new app into <paramref name="dir"/>, which must be new or empty (a .git folder may be there).</summary>
     internal static void Create(string dir, string preset, string extension)
     {
         if (File.Exists(dir)) throw new IOException($"'{dir}' is a file, not a directory");
-        if (Directory.Exists(dir) && Directory.EnumerateFileSystemEntries(dir).Any(e => Path.GetFileName(e) != ".git"))
-            throw new IOException($"Directory '{dir}' already exists and is not empty.");
+        if (Directory.Exists(dir) && Directory.EnumerateFileSystemEntries(dir).Select(Path.GetFileName).FirstOrDefault(e => e != ".git") is { } there)
+            throw new IOException($"There are files in {dir} already ({there}): lyncs new needs an empty folder. Nothing was written.");
 
-        foreach (var (name, text) in Files(AppTitle(Path.GetFileName(dir)), preset))
+        foreach (var (name, text) in Files(LynConfig.TitleOf(dir), preset))
         {
             string Named(string s) => s.Replace(".lyncs", "." + extension, StringComparison.Ordinal).Replace("\"extension\": \"lyncs\"", $"\"extension\": \"{extension}\"", StringComparison.Ordinal);
             string file = Path.Combine(dir, Named(name));
             Directory.CreateDirectory(Path.GetDirectoryName(file)!);
-            File.WriteAllText(file, Named(text).ReplaceLineEndings("\n"), new UTF8Encoding(false));
+            string written = Named(text).ReplaceLineEndings("\n");
+            if (name == ".env") PrivateFiles.WriteAllText(file, written); // it holds APP_KEY
+            else File.WriteAllText(file, written, new UTF8Encoding(false));
         }
-        if (preset != "saas") return;
-        using var project = LynProject.FromDir(dir);
-        CrudScaffold.Generate(project, "Project", CrudScaffold.ParseFields("name:string,plan:string:nullable"));
-    }
-
-    /// <summary>The app's name from its folder's: "my-shop" is "My Shop".</summary>
-    internal static string AppTitle(string folder)
-    {
-        var words = folder.Split(new[] { '-', '_', '.', ' ' }, StringSplitOptions.RemoveEmptyEntries).Select(w => char.ToUpperInvariant(w[0]) + w[1..]);
-        return string.Join(' ', words) is { Length: > 0 } title ? title : "Lyn App";
     }
 
     private static IEnumerable<(string Name, string Text)> Files(string name, string preset)
@@ -80,11 +73,22 @@ internal static class AppScaffold
             /storage/
             bin/
             obj/
+            build/
+            dist/
             node_modules/
 
             """);
-        yield return ("app/LynStartup.cs", """
-            using Lyn.Http;
+        bool accounts = HasAccounts(preset);
+        string setup = !accounts ? "" : """
+
+                    // Sessions that ended (sign-out, another password) stay so when the app starts again
+                    LynAuth.SetTokenRevocations(new FileTokenRevocations(Path.Combine(app.Config.Root, "storage", "revocations.json")));
+                    // [Auth("admin")]: the accounts whose role in the table users is admin
+                    LynAuth.DefineGate("admin", Accounts.IsAdmin);
+
+            """;
+        yield return ("app/LynStartup.cs", $$"""
+            {{(accounts ? "using System.IO;\nusing Lyn.Auth;\n" : "")}}using Lyn.Http;
 
             /// <summary>Runs once when the app starts (lyn.json's "bootstrap"): sessions, middleware, the database, jobs.</summary>
             public static class LynStartup
@@ -93,7 +97,7 @@ internal static class AppScaffold
                 {
                     // The user of the session cookie LynAuth.EncodeSession makes; APP_KEY from .env signs it
                     app.Use(LynApp.SessionMiddleware());
-
+            {{setup}}
                     // Another database than lyn.json's "database", with its ADO.NET provider:
                     // LynDb.ConnectAdo(new Npgsql.NpgsqlConnection(LynEnv.Get("DATABASE_URL")));
 
@@ -106,10 +110,17 @@ internal static class AppScaffold
         yield return ("public/style.css", """
             body { margin: 0; font: 16px/1.6 system-ui, -apple-system, sans-serif; color: #1f2937; background: #fff; }
             .site { max-width: 780px; margin: 0 auto; padding: 24px; }
-            nav { display: flex; gap: 16px; padding-bottom: 16px; border-bottom: 1px solid #e5e7eb; margin-bottom: 28px; }
+            nav { display: flex; gap: 16px; align-items: center; padding-bottom: 16px; border-bottom: 1px solid #e5e7eb; margin-bottom: 28px; }
             nav a { color: #2563eb; text-decoration: none; font-weight: 500; }
+            nav form { margin-left: auto; }
             button { font: inherit; padding: 6px 12px; border: 1px solid #d1d5db; border-radius: 6px; background: #f9fafb; cursor: pointer; }
             input { font: inherit; padding: 6px 10px; border: 1px solid #d1d5db; border-radius: 6px; }
+            .form { display: grid; gap: 14px; max-width: 360px; }
+            .form label { display: grid; gap: 4px; }
+            .error { color: #b91c1c; }
+            .saved { color: #15803d; }
+            .rows { list-style: none; padding: 0; }
+            .rows li { display: flex; gap: 12px; align-items: center; justify-content: space-between; padding: 8px 0; border-bottom: 1px solid #e5e7eb; }
 
             """);
         yield return ("database/migrations/.gitkeep", "");
@@ -131,6 +142,7 @@ internal static class AppScaffold
                     return dict("items", LynDb.Table("items").OrderBy("id", "DESC").Limit(100).Get());
                 }
 
+                [RateLimit(60, 60)]
                 [Route("/api/items", Methods = new[] { "POST" })]
                 public Dict itemsCreate(LynRequest req) {
                     var data = validate(req.JsonMap(), stringMap("name", "required|max:120"));
@@ -139,11 +151,11 @@ internal static class AppScaffold
                 }
 
                 """);
-            yield return ("database/migrations/M20260101000000_create_items.cs", """
+            yield return ("database/migrations/M2026_01_01_000001_create_items.cs", """
                 using Lyn.Db;
 
                 /// <summary>Run with `lyncs migrate`, undone with `lyncs migrate:rollback`.</summary>
-                public sealed class M20260101000000_create_items : LynDb.IMigration
+                public sealed class M2026_01_01_000001_create_items : LynDb.IMigration
                 {
                     public void Up(LynDb.Conn db) =>
                         LynDb.Schema.Create(db, "items", t => t.Id().String("name"));
@@ -156,7 +168,15 @@ internal static class AppScaffold
             yield break;
         }
 
-        string projects = preset == "saas" ? "\n                <a href=\"/projects\">Projects</a>" : "";
+        string links = !accounts ? """
+            <a href="/_lyn/studio" data-reload>Studio</a>
+                            <a href="/_lyn/admin" data-reload>Admin</a>
+            """ : $$"""
+            {LynAuth.Check() ? <a href="/dashboard">Dashboard</a> : null}{{(preset == "saas" ? "\n                {LynAuth.Check() ? <a href=\"/projects\">Projects</a> : null}\n                {LynAuth.Check() ? <a href=\"/settings\">Settings</a> : null}" : "")}}
+                            {LynAuth.Check() ? null : <a href="/login">Sign in</a>}
+                            {LynAuth.Check() ? null : <a href="/register">Create an account</a>}
+                            {LynAuth.Check() ? <form method="post" action="/logout"><button>Sign out</button></form> : null}
+            """;
         yield return ("ui/pages/layout.lyncs", $$"""
             public LynNode Layout(LynNode children) {
                 Page.head("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />");
@@ -165,9 +185,8 @@ internal static class AppScaffold
                 return (
                     <div class="site">
                         <nav>
-                            <a href="/">Home</a>{{projects}}
-                            <a href="/_lyn/studio" data-reload>Studio</a>
-                            <a href="/_lyn/admin" data-reload>Admin</a>
+                            <a href="/">Home</a>
+                            {{links}}
                         </nav>
                         <main>{children}</main>
                     </div>
@@ -221,10 +240,10 @@ internal static class AppScaffold
             }
 
             """);
-        yield return ("ui/pages/not_found.lyncs", """
+        yield return ("ui/pages/not_found.lyncs", $$"""
             public LynNode NotFound() {
                 Page.status(404);
-                Page.title("Not found");
+                Page.title({{LynJson.Quote("Not found — " + name)}});
 
                 return (
                     <section>
@@ -249,5 +268,7 @@ internal static class AppScaffold
             }
 
             """);
+        if (accounts)
+            foreach (var file in Accounts(name, preset == "saas")) yield return file;
     }
 }
