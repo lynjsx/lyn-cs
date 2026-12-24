@@ -1157,7 +1157,7 @@ public sealed class AdminPanel
             if (!mustLogin && _cfg.AllowLoopbackDev && IsLocalDevRequest(req)) return null;
             if (isApi) return Error("Unauthenticated", 401);
             if (_cfg.BuiltInLogin) return LynResponse.Html(RenderLoginHtml(req));
-            if (_project.Config.LoginPath is not { Length: > 0 } login)
+            if (_project.LoginPath() is not { } login)
                 return LynResponse.Html(SharedUi.AdminForbiddenPage(Title, _cfg.Prefix, "Sign in to the app to open the admin console."), 401);
             return LynResponse.Redirect($"{login}{(login.Contains('?') ? "&" : "?")}next={Uri.EscapeDataString(_cfg.Prefix)}", 302);
         }

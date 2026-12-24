@@ -1,14 +1,32 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-DLL="$ROOT/src/Lyn.Cs.Cli/bin/Release/net11.0/lyncs.dll"
-DEBUG_DLL="$ROOT/src/Lyn.Cs.Cli/bin/Debug/net11.0/lyncs.dll"
+# Where this file is, also when it is started by a link
+SELF="${BASH_SOURCE[0]}"
+while [[ -L "$SELF" ]]; do
+  TO="$(readlink "$SELF")"
+  [[ "$TO" == /* ]] || TO="$(dirname "$SELF")/$TO"
+  SELF="$TO"
+done
+ROOT="$(cd "$(dirname "$SELF")/.." && pwd -P)"
+CLI="$ROOT/src/Lyn.Cs.Cli"
+DLL="$CLI/bin/Release/net11.0/lyncs.dll"
+DEBUG_DLL="$CLI/bin/Debug/net11.0/lyncs.dll"
+export LYN_LAUNCHER="$ROOT/bin/lyncs" # lyncs prints commands to copy with it
 
-if [[ -f "$DLL" ]]; then
-  exec dotnet "$DLL" "$@"
-elif [[ -f "$DEBUG_DLL" ]]; then
-  exec dotnet "$DEBUG_DLL" "$@"
-else
-  exec dotnet run --project "$ROOT/src/Lyn.Cs.Cli/Lyn.Cs.Cli.csproj" -- "$@"
+missing() {
+  echo "lyncs needs the .NET 11 SDK, and $1. Ubuntu: sudo add-apt-repository ppa:dotnet/backports && sudo apt install dotnet-sdk-11.0 - macOS: brew install dotnet - others: https://dotnet.microsoft.com/download" >&2
+  exit 1
+}
+
+command -v dotnet >/dev/null || missing "there is no dotnet command"
+
+if [[ ! -f "$DLL" && -f "$DEBUG_DLL" ]]; then
+  DLL="$DEBUG_DLL"
+elif [[ ! -f "$DLL" ]]; then
+  SDKS="$(dotnet --list-sdks 2>/dev/null || true)"
+  grep -qE '^(1[1-9]|[2-9][0-9])\.' <<<"$SDKS" || missing "this machine has $([[ -n "$SDKS" ]] && cut -d' ' -f1 <<<"$SDKS" | paste -sd, - || echo "no SDK")"
+  echo "Building lyncs, which happens once ..." >&2
+  LOG="$(cd "$ROOT" && DOTNET_NOLOGO=1 dotnet build "$CLI/Lyn.Cs.Cli.csproj" -c Release -v quiet -nologo 2>&1)" || { echo "$LOG" >&2; exit 1; }
 fi
+exec dotnet "$DLL" "$@"

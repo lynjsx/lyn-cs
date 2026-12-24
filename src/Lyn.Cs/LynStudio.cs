@@ -777,7 +777,9 @@ public sealed class LynStudio
         var body = Body(req);
         string model = Text(body, "model"), fields = Text(body, "fields");
         if (model.Length == 0) return Error("Model or table name is required", 400);
-        var r = CrudScaffold.Generate(_project, model, fields.Length == 0 ? null : CrudScaffold.ParseFields(fields), Flag(body, "virtual"), Flag(body, "auth"), Flag(body, "force"));
+        // The accounts are for admins, whatever the box says: lyncs make:crud --public opens them
+        bool auth = Flag(body, "auth") || CrudScaffold.IsAccounts(model);
+        var r = CrudScaffold.Generate(_project, model, fields.Length == 0 ? null : CrudScaffold.ParseFields(fields), Flag(body, "virtual"), auth, Flag(body, "force"));
         var made = new List<(string, object?)>
         {
             ("ok", true), ("path", _project.DisplayPath(r.Path)), ("component", r.Component), ("table", r.Table), ("route", r.Route), ("mode", r.Mode)

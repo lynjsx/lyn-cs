@@ -32,94 +32,110 @@ If you are newer to full-stack web development, keep these 6 terms in mind as yo
 
 ## Requirements
 
-- **.NET 11 SDK** (check with `dotnet --version`).
-  - macOS: `brew install dotnet`
-  - Linux or Windows: download from [dotnet.microsoft.com/download](https://dotnet.microsoft.com/download)
-  - Make sure you install the **SDK** (which includes Roslyn), not just the bare ASP.NET runtime.
-- *(Optional)* `sqlite3` CLI (already pre-installed on macOS and most Linux distributions) if you use SQLite without extra NuGet packages, or any ADO.NET driver (`Npgsql`, `Microsoft.Data.SqlClient`, `MySqlConnector`, `Microsoft.Data.Sqlite`).
-- *(Optional)* Node.js 20+ only if you want to run offline headless browser E2E tests (`BrowserSession`) or rebuild `runtime/dist/*`.
+The **.NET 11 SDK** (the SDK, not only the runtime: Lyn compiles your pages with its Roslyn compiler), and the `sqlite3` program
+for the SQLite database of a new app. With another database you need its ADO.NET driver instead.
 
-You do **not** need npm, Node.js, Docker, or a database server to follow this entire guide.
+```bash
+# Ubuntu 24.04 and newer: .NET 11 is in Ubuntu's backports archive, not in the usual packages
+sudo add-apt-repository ppa:dotnet/backports && sudo apt install dotnet-sdk-11.0 sqlite3 git
+
+# macOS, which has git and sqlite3
+brew install dotnet
+```
+
+For Debian, other systems and Windows: [dotnet.microsoft.com/download](https://dotnet.microsoft.com/download).
+
+Nothing else: no npm, Node.js, Docker or database server. (Node.js 20+ is only for offline browser tests with `BrowserSession`,
+and to rebuild `runtime/dist/*`.)
 
 ---
 
-## Step 1: Build the `lyncs` CLI Once
-
-Clone `lyn-cs` and build the Release CLI once (zero NuGet downloads required):
+## Step 1: Install the `lyncs` Command
 
 ```bash
-git clone https://github.com/lynjsx/lyn-cs.git
-cd lyn-cs
-dotnet build src/Lyn.Cs.Cli/Lyn.Cs.Cli.csproj -c Release
-./bin/lyncs version
+git clone --branch v0.9.0 https://github.com/lynjsx/lyn-cs.git ~/lyn-cs
+mkdir -p ~/.local/bin && ln -s ~/lyn-cs/bin/lyncs ~/.local/bin/lyncs
+export PATH="$HOME/.local/bin:$PATH"          # and the same line in ~/.profile or ~/.zshrc
+lyncs version
 ```
 
-Expected output:
+The first `lyncs` builds Lyn itself, which takes some seconds. No NuGet package is downloaded.
 
 ```text
-lyn-cs 0.9.0 (.NET 11.0.0)
+lyn-cs 0.9.0 (.NET 11.0.1)
 ```
 
-If you prefer not to use `./bin/lyncs`, you can also run any command directly with `dotnet run --project src/Lyn.Cs.Cli -- <command>`.
+To update, run `git fetch --tags && git checkout v<new version>` in `~/lyn-cs`, then
+`dotnet build src/Lyn.Cs.Cli/Lyn.Cs.Cli.csproj -c Release` there, and restart your servers. The
+[releases](https://github.com/lynjsx/lyn-cs/releases) say what changed.
 
 ---
 
 ## Step 2: Scaffold & Run Your First App
 
-Create a new project folder called `hello-lyn`:
-
 ```bash
-./bin/lyncs new hello-lyn
+lyncs new my-app
+cd my-app
+lyncs migrate
+lyncs serve
 ```
 
-Expected output:
+`lyncs new` prints the steps after it too, written for your machine:
 
 ```text
-Created Lyn C# (default) app in /path/to/lyn-cs/hello-lyn
-Run: lyncs serve hello-lyn   (then open http://127.0.0.1:8080/)
+Created Lyn C# (default) app in /home/you/my-app
+
+Next:
+  cd my-app
+  lyncs migrate
+  lyncs serve
+
+App:    http://127.0.0.1:8080/
+Studio: http://127.0.0.1:8080/_lyn/studio
 ```
+
+`lyncs migrate` makes the table with the accounts. In a folder without an app, `lyncs` says so and makes nothing.
 
 Available scaffolding presets:
 
-- *(default)* — Full-stack starter: a layout, an interactive home page with a `Counter` component, a 404 page and `app/LynStartup.cs`.
-- `--minimal` — One page and its layout.
+- *(default)* — A home page with a `Counter` component, accounts (`/register`, `/login`, sign-out), a `/dashboard` for people who are signed in, a 404 page and `app/LynStartup.cs`.
+- `--minimal` — One page and its layout, without a table: there is nothing to migrate.
 - `--api` — JSON API starter without pages: `ui/api/health.lyncs` (`GET /api/ping`) and `ui/api/items.lyncs` with its table's migration.
-- `--saas` — The default starter plus a `/projects` CRUD page and its migration (`lyncs migrate` creates the table).
+- `--saas` — The default starter plus `/projects`, where everybody has their own, and `/settings` for the name and the password.
 
 All of them use the [standard project layout](project-structure.md).
 
-Here is the exact folder structure created by `./bin/lyncs new hello-lyn`:
+Here is the exact folder structure created by `lyncs new my-app`:
 
 ```text
-hello-lyn/
-├── .env                    # APP_NAME, APP_ENV and a random APP_KEY that signs sessions (never commit it)
-├── .gitignore              # Keeps .env, keys, *.sqlite, .lyn-cache/ and storage/ out of Git
+my-app/
+├── .env                    # APP_NAME, APP_ENV and a random APP_KEY that signs sessions (never commit it); only you can read it
+├── .gitignore              # Keeps .env, keys, *.sqlite, .lyn-cache/, storage/, build/ and dist/ out of Git
 ├── lyn.json                # App configuration (name, folders, navigation, database, port)
 ├── app/
-│   └── LynStartup.cs       # Runs once when the app starts: sessions, middleware, the database
+│   ├── LynStartup.cs       # Runs once when the app starts: sessions, middleware, who is an admin
+│   └── Accounts.cs         # Sign-up and sign-in
 ├── database/
-│   └── migrations/         # Migration classes (lyncs make:migration); app.sqlite appears on the first query
+│   └── migrations/         # Migration classes: the table users is there; app.sqlite appears on the first query
 ├── public/
 │   └── style.css           # Static assets served directly at /style.css
 └── ui/
+    ├── api/
+    │   └── account.lyncs   # [Route] endpoints: here, where the forms are sent
     ├── components/
     │   └── Counter.lyncs   # A component the home page uses
     └── pages/
-        ├── layout.lyncs    # Shared HTML document wrapper around every page
+        ├── layout.lyncs    # The menu and frame of every page
         ├── index.lyncs     # Home page answering GET /
+        ├── login.lyncs     # /login, and register.lyncs is /register
+        ├── dashboard.lyncs # /dashboard, only for people who are signed in
         └── not_found.lyncs # The 404 page
 ```
 
-Start the development server:
-
-```bash
-./bin/lyncs serve hello-lyn
-```
-
-Expected terminal output:
+`lyncs serve` says where everything is:
 
 ```text
-Lyn C# 0.9.0 serving /path/to/lyn-cs/hello-lyn (.NET 11.0.0)
+Lyn C# 0.9.0 serving /home/you/my-app (.NET 11.0.1)
   App:           http://127.0.0.1:8080/
   Studio:        http://127.0.0.1:8080/_lyn/studio (loopback clients only)
   Lyn Admin UI:  http://127.0.0.1:8080/_lyn/admin
@@ -129,8 +145,9 @@ Lyn C# 0.9.0 serving /path/to/lyn-cs/hello-lyn (.NET 11.0.0)
 
 Open `http://127.0.0.1:8080/` in your browser:
 
-- Click **Increment**: the counter updates instantaneously in the browser with zero network requests.
-- Click **Call Server**: the browser calls the lowercase C# `greet("Lyn C#")` method on your server and updates the status text.
+- Click **+1**: the counter changes in the browser, with no network request.
+- Write a name and click **Greet**: the browser calls the C# method `greet` on your server and shows its answer.
+- Click **Create an account**: you are signed in and on `/dashboard`.
 - Open `http://127.0.0.1:8080/_lyn/studio` to inspect your routes, components, RPC playground, and request profiler.
 
 Keep this server running while you work through Steps 3 to 6. Press `Ctrl+C` whenever you want to stop it.
@@ -139,7 +156,7 @@ Keep this server running while you work through Steps 3 to 6. Press `Ctrl+C` whe
 
 ## Step 3: Write Your First Static Page (0 Bytes of JS)
 
-Create a brand-new file at `hello-lyn/ui/pages/hello.lyncs`:
+Create a brand-new file at `ui/pages/hello.lyncs`:
 
 ```csharp
 // ui/pages/hello.lyncs
@@ -180,7 +197,7 @@ Notice what makes this work:
 
 ## Step 4: Make It Interactive with `state()` and Server RPCs
 
-Now create `hello-lyn/ui/pages/notes.lyncs` — a complete notes app combining browser reactivity, server storage, and input validation:
+Now create `ui/pages/notes.lyncs` — a complete notes app combining browser reactivity, server storage, and input validation:
 
 ```csharp
 // ui/pages/notes.lyncs
@@ -257,7 +274,7 @@ Understanding the server/browser boundary is the single most important skill in 
 
 ### Pages with URL Parameters (`[id].lyncs`)
 
-Put square brackets around a filename segment to capture URL parameters. Create `hello-lyn/ui/pages/users/[id].lyncs`:
+Put square brackets around a filename segment to capture URL parameters. Create `ui/pages/users/[id].lyncs`:
 
 ```csharp
 // ui/pages/users/[id].lyncs
@@ -279,7 +296,7 @@ Open `http://127.0.0.1:8080/users/42`. Lyn automatically matches `/users/42`, co
 
 ### Custom 404 Page (`not_found.lyncs`)
 
-`hello-lyn/ui/pages/not_found.lyncs` is the page for addresses that don't exist. Replace what the starter put there with your own:
+`ui/pages/not_found.lyncs` is the page for addresses that don't exist. Replace what the starter put there with your own:
 
 ```csharp
 // ui/pages/not_found.lyncs
@@ -303,37 +320,91 @@ Visit `http://127.0.0.1:8080/does-not-exist` — Lyn renders `NotFound` inside `
 
 ## Step 6: Check & Inspect Your App from the CLI
 
-Before committing or deploying, run `./bin/lyncs check` to parse, analyze, and Roslyn-compile every `.lyncs` file:
+Before committing or deploying, run `lyncs check` in the app's folder to parse, analyze, and Roslyn-compile every `.lyncs` file:
 
 ```bash
-./bin/lyncs check hello-lyn
+lyncs check
 ```
 
 Expected output:
 
 ```text
-OK: 7 source files compiled cleanly (7 components, 4 pages, 0 endpoints)
+OK: 11 source files compiled cleanly (10 components, 7 pages, 3 endpoints)
 ```
 
 List every discovered page route, REST endpoint, and server RPC:
 
 ```bash
-./bin/lyncs list hello-lyn
+lyncs list
 ```
 
 Expected output:
 
 ```text
-Pages (4):
+Pages (7):
   /                        -> <Home />  (ui/pages/index.lyncs)
+  /dashboard               -> <Dashboard />  (ui/pages/dashboard.lyncs)
   /hello                   -> <Hello />  (ui/pages/hello.lyncs)
+  /login                   -> <Login />  (ui/pages/login.lyncs)
   /notes                   -> <NotesPage />  (ui/pages/notes.lyncs)
+  /register                -> <Register />  (ui/pages/register.lyncs)
   /users/:id               -> <UserProfile />  (ui/pages/users/[id].lyncs)
-Endpoints (0):
+Endpoints (3):
+  POST     /login                 -> signIn()
+  POST     /register              -> signUp()
+  POST     /logout                -> signOut()
 Server RPCs, called from the browser (2):
   greet(string name)
   addNote(string text)
 ```
+
+---
+
+## Step 7: A Page with a Table Behind It
+
+```bash
+lyncs make:crud Book --fields=title:string,price:float
+lyncs migrate
+```
+
+`http://127.0.0.1:8080/books` lists, adds, changes and deletes the rows, for people who are signed in. The command says who may
+open the page and how; `--public` makes one for everybody. See
+[the CLI](cli.md#lyncs-makecrud-makemodel-makemigration-makejob-and-migrate).
+
+---
+
+## Run It in Production
+
+Copy the app's folder to the server, without `.env` and `.lyn-cache/`. The server needs the same things as your computer: the
+.NET 11 SDK, because the app is compiled when it starts, and `sqlite3` when it uses SQLite. In the app's folder there:
+
+```bash
+(umask 077; printf 'APP_ENV=production\nAPP_KEY=%s\n' "$(openssl rand -hex 32)" > .env)
+lyncs build                 # compiles everything, and names what is wrong
+lyncs migrate
+lyncs serve --prod          # 127.0.0.1:8080: put nginx or Caddy, with HTTPS, in front of it
+```
+
+`lyncs serve` alone is for development. With `APP_ENV=production` in `.env` it runs in production too, as `--prod` says it does,
+and warns when there is no `APP_KEY`. Tell Lyn about the proxy with [`trusted_proxies`](#lynjson-reference). As a service of
+systemd, with Lyn C# in `/srv/lyn-cs`:
+
+```ini
+[Unit]
+After=network.target
+
+[Service]
+User=app
+WorkingDirectory=/srv/my-app
+ExecStart=/srv/lyn-cs/bin/lyncs serve --prod
+Restart=always
+
+[Install]
+WantedBy=multi-user.target
+```
+
+The user `app` needs to write to `database/`, `storage/` and `.lyn-cache/`. Run `lyncs version` once as somebody who may write to
+`/srv/lyn-cs`, which builds Lyn there.
 
 ---
 
@@ -394,7 +465,7 @@ Every setting below is loaded by `LynConfig.Load(dir)` (all paths are relative t
 | `trusted_proxies` | `string[]` | `[]` | IPs or CIDR ranges of your reverse proxies (`["10.0.0.0/8", "::1"]`). Only these may set the client IP (`X-Forwarded-For`), HTTPS (`X-Forwarded-Proto`) and host (`X-Forwarded-Host`). Also `LYN_TRUSTED_PROXIES` (comma-separated) |
 | `redirect_hosts` | `string[]` | `[]` | Other hosts `Page.redirect(...)` may send users to (`["pay.example.com"]`); any other host goes to `/` |
 | `hsts` | `bool` or `long` | off | `true` sends `Strict-Transport-Security: max-age=31536000; includeSubDomains` on HTTPS responses; a number sets the max-age in seconds |
-| `login_path` | `string?` | `null` | Redirect target when an unauthenticated user visits an `[Auth]` page (appends `?next=...`) |
+| `login_path` | `string?` | `"/login"` when the app has a page there | Redirect target when an unauthenticated user visits an `[Auth]` page (appends `?next=...`). `""`: no redirect, a `401` |
 
 > **Production Safety:** Whenever `LYN_ENV`, `APP_ENV`, `ASPNETCORE_ENVIRONMENT`, or `DOTNET_ENVIRONMENT` names anything but `local`, `development`, `dev`, `test` or `testing` (so `production`, but also `staging` or a typo, which the terminal names once) — or when started with `lyncs serve --prod` — `Dev` and `Studio` are forcibly disabled regardless of `lyn.json`. This holds however the config is made: `LynConfig.Load(dir)`, `new LynConfig(dir)`, or a config you pass to `new LynApp(...)`.
 
@@ -431,7 +502,7 @@ Variables Lyn itself reads:
 | --- | --- |
 | `LYN_APP_SECRET`, or `APP_KEY` when it isn't set | Key that signs sessions, API tokens, the Admin cookie and temporary file URLs. Must be **at least 32 bytes** in production: with a shorter (or missing) one, every sign-in, session check and signed link throws `InvalidOperationException`. Generate one with `openssl rand -hex 32` |
 | `LYN_ENV` / `APP_ENV` / `ASPNETCORE_ENVIRONMENT` / `DOTNET_ENVIRONMENT` | `local`, `development`, `dev`, `test` and `testing` are development; `production`, and every name Lyn doesn't know, turns off dev mode and Studio |
-| `APP_NAME` | Yours to use (`env("APP_NAME")`); Lyn takes the app's name from `lyn.json` |
+| `APP_NAME` | The app's name when `lyn.json` has no `"name"`; also yours to use (`env("APP_NAME")`) |
 | `LYN_TRUSTED_PROXIES` | Same as `lyn.json` `"trusted_proxies"`, comma-separated (`10.0.0.0/8,127.0.0.1`) |
 | `LYN_SCHEDULE_TZ` | Time zone cron entries are read in (`America/New_York`, `UTC`); see [Scheduled Tasks](schedule.md#time-zones--daylight-saving-time) |
 | `LYN_SERVICE` / `LYN_SERVICE_SECRET` | Microservice name and shared signing key; see [Microservices](microservices.md) |
@@ -459,19 +530,19 @@ Explore full working apps right away — each runs with zero external dependenci
 
 ```bash
 # 1. Koto Tea & Craft — multi-page storefront, 0-byte-JS About page, cart drawer, checkout
-./bin/lyncs serve --dir examples/site --admin --port 8080
+lyncs serve --dir ~/lyn-cs/examples/site --admin --port 8080
 
 # 2. BayaniCoop — cooperative finance portal (Dashboard, Savings, Loans, Approvals)
-./bin/lyncs serve --dir examples/coop --admin --port 8080
+lyncs serve --dir ~/lyn-cs/examples/coop --admin --port 8080
 
 # 3. ShiftGrid — hospital shift roster (Weekly Grid, Open Pool, >40h overtime alerts)
-./bin/lyncs serve --dir examples/roster --admin --port 8080
+lyncs serve --dir ~/lyn-cs/examples/roster --admin --port 8080
 
 # 4. SprintFlow — multi-page Drag-and-Drop Kanban, WIP alerts, Sprints, Insights
-./bin/lyncs serve --dir examples/kanban --admin --port 8080
+lyncs serve --dir ~/lyn-cs/examples/kanban --admin --port 8080
 
 # 5. TaskBoard — compact Kanban + live() + call() upload progress + CSV Import + RBAC
-./bin/lyncs serve --dir examples/taskboard --admin --port 8080
+lyncs serve --dir ~/lyn-cs/examples/taskboard --admin --port 8080
 ```
 
 ---
@@ -503,7 +574,7 @@ To embed `.lyncs` islands inside an existing ASP.NET Core / Razor application, s
 Install the full **.NET 11 SDK** (not just the runtime) and ensure `dotnet` is on your `PATH` (or set `DOTNET_ROOT` to your SDK installation directory). Run `dotnet --list-sdks` to verify.
 
 **My new `.lyncs` page returns `404 Not Found`**
-Check two things: (1) the file must be inside `ui/pages/` (or the `pages` folder `lyn.json` names) and end in `.lyncs`, and (2) the component method name must start with a **Capital letter** (`public LynNode About()`, not `about()`). Run `./bin/lyncs list` to confirm what routes Lyn discovered.
+Check two things: (1) the file must be inside `ui/pages/` (or the `pages` folder `lyn.json` names) and end in `.lyncs`, and (2) the component method name must start with a **Capital letter** (`public LynNode About()`, not `about()`). Run `lyncs list` to confirm what routes Lyn discovered.
 
 **Compile error when using JavaScript backticks `` `Hello ${name}` ``**
 Inside `.lyncs` files, write valid C# interpolated strings `$"Hello {name}"`. The compiler translates `$"..."` into JavaScript template literals automatically for browser code.
@@ -518,7 +589,7 @@ Add `e.preventDefault();` at the start of your `onSubmit={e => { e.preventDefaul
 HTML event handlers in `.lyncs` must be **camelCase**: write `onClick={...}`, `onInput={...}`, `onSubmit={...}` — never lowercase `onclick={...}`.
 
 **`Port 8080 is already in use` when starting `lyncs serve`**
-Another server is already listening there. Pass a different port with `./bin/lyncs serve --port 8090`, or set `"port"` in `lyn.json`.
+Another server is already listening there. Pass a different port with `lyncs serve --port 8090`, or set `"port"` in `lyn.json`.
 
 **A change to `app/LynStartup.cs` has no effect**
 `.lyncs` files and the C# files in `app/` recompile on the next request in dev mode, but `Configure` runs only once, when the app starts. Restart `lyncs serve`.
@@ -527,9 +598,9 @@ Another server is already listening there. Pass a different port with `./bin/lyn
 
 ## Practice Exercise (Try It Yourself)
 
-1. In `hello-lyn/ui/pages/notes.lyncs`, add a `public List<string> clearNotes()` server function that clears `_notes` and returns an empty `List<string>`.
+1. In `ui/pages/notes.lyncs`, add a `public List<string> clearNotes()` server function that clears `_notes` and returns an empty `List<string>`.
 2. Add a `<button onClick={() => { notes = clearNotes(); }}>Clear All</button>` button next to the form (only shown when `total > 0`).
-3. Run `./bin/lyncs check hello-lyn` to verify zero compile errors, then test it in the browser and inspect the `clearNotes` RPC call in `/_lyn/studio`.
+3. Run `lyncs check` to verify zero compile errors, then test it in the browser and inspect the `clearNotes` RPC call in `/_lyn/studio`.
 
 ---
 

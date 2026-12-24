@@ -6,8 +6,7 @@
 ## Quickstart
 
 ```bash
-dotnet build src/Lyn.Cs.Cli/Lyn.Cs.Cli.csproj -c Release
-./bin/lyncs new my-app           # presets: default, --minimal, --api, --saas
+./bin/lyncs new my-app           # needs the .NET 11 SDK; default (accounts), --minimal, --api, --saas; then lyncs migrate
 ./bin/lyncs check my-app         # compile all .lyncs and .lcs files via Roslyn; reports file:line:col
 ./bin/lyncs serve --dir my-app   # DevServer + hot reload + Lyn Studio at /_lyn/studio
 ```

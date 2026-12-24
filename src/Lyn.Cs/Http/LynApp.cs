@@ -129,7 +129,8 @@ public sealed class LynApp
         if (Interlocked.Exchange(ref _databaseChecked, 1) != 0 || Config.Database is not { } file || Lyn.Db.LynDb.HasConnection()) return;
         if (!Lyn.Db.LynDb.SqliteAvailable())
         {
-            Console.Error.WriteLine("[lyn] lyn.json names a \"database\", but the sqlite3 program isn't installed: no database is connected (install it, or connect one with LynDb.ConnectAdo in the startup class)");
+            Lyn.Db.LynDb.WhyNone = Lyn.Db.LynDb.SqliteMissing;
+            Console.Error.WriteLine("[lyn] " + Lyn.Db.LynDb.SqliteMissing);
             return;
         }
         Lyn.Db.LynDb.Register(() =>
@@ -684,11 +685,11 @@ public sealed class LynApp
             }
         }
         if (status == 0) return null;
-        if (status == 401 && !string.IsNullOrEmpty(Config.LoginPath))
+        if (status == 401 && Project.LoginPath() is { } login && login.Split('?')[0] != req.Path) // (a sign-in page behind a guard would send to itself)
         {
             string next = req.Path + (req.QueryString.Length == 0 ? "" : "?" + req.QueryString);
-            string sep = Config.LoginPath.Contains('?') ? "&" : "?";
-            return LynResponse.Redirect($"{Config.LoginPath}{sep}next={Uri.EscapeDataString(next)}", 302);
+            string sep = login.Contains('?') ? "&" : "?";
+            return LynResponse.Redirect($"{login}{sep}next={Uri.EscapeDataString(next)}", 302);
         }
         string title = status == 401 ? "401 Authentication required" : "403 Forbidden";
         return LynResponse.Html($"<!doctype html><title>{title}</title><h1>{title}</h1>", status,

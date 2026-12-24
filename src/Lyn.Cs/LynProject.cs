@@ -85,6 +85,15 @@ public sealed partial class LynProject : IDisposable
 
     public IReadOnlyDictionary<string, CompEntry> Components => _components;
     public IReadOnlyList<PageRoute> PageRoutes => _pageRoutes;
+
+    /// <summary>Whether the app has a page at this address, written as it is (/login, not one that a parameter takes).</summary>
+    internal bool HasPage(string pattern) => _pageRoutes.Any(p => p.Pattern == pattern);
+
+    /// <summary>
+    /// Where a page sends visitors who aren't signed in: lyn.json's "login_path", else the app's page /login when it has one.
+    /// Null: they get a 401 ("login_path": "" says so for an app with such a page).
+    /// </summary>
+    public string? LoginPath() => Config.LoginPath is { } said ? (said.Length > 0 ? said : null) : HasPage("/login") ? "/login" : null;
     public IReadOnlyList<EndpointRoute> Endpoints => _endpoints;
     public IReadOnlyList<AdminFnEntry> AdminOnlyFunctions => _adminOnlyFunctions;
     public IReadOnlyDictionary<string, FileCompiler.CompiledFile> CompiledFiles => _compiledFiles;
