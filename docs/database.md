@@ -119,6 +119,8 @@ LynDb.Table("tasks")
 LynDb.Table("tasks").Where("id", newId).Delete();
 ```
 
+`Update` and `Delete` change every row that the conditions match. After `Limit`, `Offset`, `Join`, `GroupBy` or `Having` they throw and change nothing: read the ids first, then `WhereIn("id", ids)`.
+
 ```csharp
 List<object?> titles = LynDb.Table("tasks").OrderBy("id").Pluck("title");
 object? spent = LynDb.Table("orders").Where("customer_id", 7).Sum("total");      // Avg, Min, Max too
