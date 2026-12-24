@@ -28,7 +28,7 @@ To inspect your installed version or print help:
 
 ```bash
 ./bin/lyncs version
-# lyn-cs 0.8.2 (.NET 11.0.0)
+# lyn-cs 0.8.3 (.NET 11.0.0)
 
 ./bin/lyncs help
 ```
@@ -155,7 +155,7 @@ Example:
 Expected output:
 
 ```text
-Lyn C# 0.8.2 serving /path/to/lyn-cs/examples/taskboard (.NET 11.0.0)
+Lyn C# 0.8.3 serving /path/to/lyn-cs/examples/taskboard (.NET 11.0.0)
   App:           http://127.0.0.1:8080/
   Studio:        http://127.0.0.1:8080/_lyn/studio (loopback clients only)
   Lyn Admin UI:  http://127.0.0.1:8080/_lyn/admin

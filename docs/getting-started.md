@@ -57,7 +57,7 @@ dotnet build src/Lyn.Cs.Cli/Lyn.Cs.Cli.csproj -c Release
 Expected output:
 
 ```text
-lyn-cs 0.8.2 (.NET 11.0.0)
+lyn-cs 0.8.3 (.NET 11.0.0)
 ```
 
 If you prefer not to use `./bin/lyncs`, you can also run any command directly with `dotnet run --project src/Lyn.Cs.Cli -- <command>`.
