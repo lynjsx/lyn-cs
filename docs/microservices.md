@@ -108,7 +108,7 @@ From the CLI with `--split`:
 
 ```bash
 LYN_SERVICE_SECRET="replace-with-64-char-random-secret" \
-  ./bin/lyncs serve --dir my-app --port 8085 --split=billing=http://127.0.0.1:8091
+  ./bin/lyncs serve --dir my-app --port 8080 --split=billing=http://127.0.0.1:8091
 ```
 
 Or programmatically in startup C# with **comma-separated replica URLs** for automatic round-robin load balancing and failover:

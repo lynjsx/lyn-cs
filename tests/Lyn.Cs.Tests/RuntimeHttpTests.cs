@@ -251,7 +251,7 @@ public Dict uploadFile(UploadedFile? file) {
 
                 Test("Lyn Studio loopback protection, header enforcement, and API endpoints", () =>
                 {
-                    tester.FromIp("203.0.113.9").Get("/_lyn/studio").AssertStatus(404);
+                    tester.FromIp("203.0.113.9").Get("/_lyn/studio").AssertStatus(403);
                     tester.FromIp("127.0.0.1").Get("/_lyn/studio").AssertOk().AssertSee("Lyn Studio");
                     tester.StudioGet("/api/overview").AssertOk().AssertSee("\"lyn-cs\"");
                     tester.StudioGet("/api/routes").AssertOk().AssertSee("/api/items/:id");
@@ -292,10 +292,10 @@ public Dict uploadFile(UploadedFile? file) {
                             tester.StudioPost("/api/env/reveal", new Dictionary<string, object?> { ["key"] = "DB_URL" }).AssertOk().Json()["value"]);
                         tester.Get("/_lyn/studio/api/env/reveal", json).AssertStatus(405);
                         tester.PostJson("/_lyn/studio/api/env/reveal", new Dictionary<string, object?> { ["key"] = "STRIPE_SECRET" }).AssertStatus(403);
-                        // Another site never reaches Studio at all (H-01): LynApp answers as if it were not there
+                        // Another site never reaches Studio at all (H-01)
                         var crossSite = tester.PostJson("/_lyn/studio/api/env/reveal", new Dictionary<string, object?> { ["key"] = "STRIPE_SECRET" },
                             new Dictionary<string, string> { ["X-Lyn-Studio"] = "1", ["Sec-Fetch-Site"] = "cross-site" });
-                        AssertTrue(crossSite.Status is 403 or 404, $"reveal from another site: {crossSite.Status}");
+                        AssertEqual(403, crossSite.Status, "reveal from another site");
                         AssertNotContains(crossSite.Body, secret, "another site never gets the secret");
                         AssertTrue(!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("PATH")), "PATH is set in the process environment");
                         tester.StudioPost("/api/env/reveal", new Dictionary<string, object?> { ["key"] = "PATH" }).AssertStatus(404);

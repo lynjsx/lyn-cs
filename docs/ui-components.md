@@ -46,7 +46,7 @@ Run inside your project directory (or pass the project path as a positional argu
 ./bin/lyncs ui:add DataTable ./my-app --force
 ```
 
-Each command writes `ui/components/<Name>.lyncs`. You can also add components visually with one click from **Lyn Studio -> UI Kit** (`/_lyn/studio`).
+Each command writes `ui/components/<Name>.lyncs`. You can also add components visually with one click from **Lyn Studio -> UI & Generator** (`/_lyn/studio`).
 
 ### Step 3: Render Them in Any Page
 
@@ -223,6 +223,12 @@ Once your team customizes components in `ui/components/`, package all of them in
 
 # Install the bundle into ./other-app (skips existing files unless --force is passed)
 ./bin/lyncs ui:install acme-ui-kit.json ./other-app
+
+# One component, with who made it, in the format every Lyn port's Studio exports and installs
+./bin/lyncs ui:export DataTable ./my-app --author="Acme" --version=1.2.0 --out=DataTable.lyn-ui.json
+
+# A component from a public GitHub repository, pinned to its commit in lyn-ui.lock.json
+./bin/lyncs ui:add acme/ui:components/Card.lyncs ./my-app
 ```
 
 > **Security:** `UiKit.InstallBundle` validates every entry in the JSON bundle, rejecting `..` path traversal, non-`.lyncs` filenames, paths that escape `ui/components/` or go through a symbolic link, more than 500 files, and files over 1 MiB. One bad entry means nothing is installed.

@@ -1,6 +1,6 @@
 # Realtime `live()` Subscriptions (`LiveHub`)
 
-**What You'll Learn:** How to make any `.lyncs` component update automatically across every open browser tab when data changes on the server — using a single line of C# (`live(...)`), with zero WebSocket boilerplate, built-in deny-by-default channel authorization, ETag `304` + native Server-Sent Events (SSE), and Redis/Mercure multi-server scale-out.
+**What You'll Learn:** How to make any `.lyncs` component update automatically across every open browser tab when data changes on the server — using a single line of C# (`live(...)`), with zero WebSocket boilerplate, built-in deny-by-default channel authorization, ETag `304` + native Server-Sent Events (SSE), and what happens with more than one server.
 
 ---
 
@@ -135,7 +135,7 @@ hub.Authorize((channel, user) => {
 
 ---
 
-## 3. Protocols & Multi-Node Scale-Out (ETag `304`, SSE, Redis & Mercure)
+## 3. Protocols & Several Servers (ETag `304`, SSE, Redis & Mercure)
 
 ### Single-Node Modes (Built-In)
 
@@ -146,7 +146,7 @@ hub.Authorize((channel, user) => {
 
 ### Multi-Node Scale-Out Transports (Zero NuGet Packages)
 
-When you run multiple servers behind a load balancer, plug in Redis or Mercure so a `liveNotify(...)` on Server A reaches browsers connected to Server B:
+An event reaches the browsers that are connected to the server process that sent it. Browsers on another process don't get it, not even with Redis or Mercure: these two transports only **send** every event on, for other programs to read, and Lyn receives nothing from them. With more than one server process, keep a browser on one server (sticky sessions), run the pages that use `live()` in a single process, or write a transport that also receives (below). A page that is loaded again always shows what the database has.
 
 ```csharp
 using Lyn.Env;
@@ -166,7 +166,9 @@ app.Project.LiveHub.UseMercure(
 );
 ```
 
-You can also implement `ILiveTransport` (`Publish` and `Poll`) to plug in PostgreSQL `LISTEN/NOTIFY`, NATS, or Azure Service Bus.
+In development, Lyn Studio (`/_lyn/studio` → **Activity** → **Live Hub**) shows the channels and the latest events of this server process, and sends one.
+
+To receive the events of other servers too, implement `ILiveTransport` and give it to `UseTransport(...)`. `Publish` sends an event on. Receive in the background, and keep the last few hundred events. `Poll(afterCursor, channels)` returns those of the other servers with a higher `id`, as dictionaries with `id`, `channel`, `payload` and `ts`. It is called for every browser that asks, so it answers from memory. `id` is a number of this server, not one from the sender: the time in milliseconds at which it received the event, or one more than the last `id` and the hub's `Cursor` when that is higher. A browser that already heard something newer never asks for an older number again.
 
 ---
 
@@ -179,8 +181,8 @@ You can also implement `ILiveTransport` (`Publish` and `Poll`) to plug in Postgr
 | `hub.Allow(params string[] channels)` | Enables deny-by-default mode and allows the named channels or `prefix:*` |
 | `hub.Channel(pattern, guard)` | Allows `pattern` (`"orders"` or `"orders:*"`) and attaches a `(channel, user) => bool` guard |
 | `hub.Authorize(check)` | Sets fallback global `(channel, user) => bool` authorizer |
-| `hub.UseRedis(...)` / `hub.UseMercure(...)` / `hub.UseTransport(...)` | Attaches a multi-node scale-out transport |
-| `hub.Stats()` | Returns `{ cursor, channels, events }` (also displayed in `/_lyn/studio`) |
+| `hub.UseRedis(...)` / `hub.UseMercure(...)` / `hub.UseTransport(...)` | Sends every event on to other programs; only a transport of your own can also receive |
+| `hub.Stats()` | Returns `{ cursor, channels, events }` |
 
 ---
 
@@ -204,7 +206,7 @@ Ensure Nginx respects `X-Accel-Buffering: no` (which Lyn sends automatically) or
 
 1. Open `examples/taskboard` in two browser windows side by side (`./bin/lyncs serve --dir examples/taskboard --port 8080`).
 2. Add or drag a task in Window 1 and watch Window 2 update automatically.
-3. Open **Lyn Studio** (`/_lyn/studio`) -> **Overview** and watch `liveCursor` increment each time you move a card.
+3. Open **Lyn Studio** (`/_lyn/studio`) -> **Profiler** and look at a `moveTask` request: the server function that wakes the other window.
 
 ---
 

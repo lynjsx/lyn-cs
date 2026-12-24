@@ -65,6 +65,7 @@ public sealed class AspNetCoreAdapter
         string remoteIp = connection?.GetType().GetProperty("RemoteIpAddress")?.GetValue(connection)?.ToString() ?? "unknown";
         var lynReq = new LynRequest(method, path, rawQs, headers, bodyBytes, remoteIp, currentUser);
         lynReq.PeerAddr = ConnectedAddress(ctxType.GetProperty("Features")?.GetValue(httpContext)) ?? lynReq.RemoteAddr;
+        App.ServerStarts();
         if (reqType.GetProperty("IsHttps")?.GetValue(request) is bool https && https) lynReq.IsHttps = true;
         var lynRes = App.Handle(lynReq);
 
@@ -78,10 +79,10 @@ public sealed class AspNetCoreAdapter
             // The server frames the body itself
             if (kv.Key.Equals("Content-Length", StringComparison.OrdinalIgnoreCase)
                 || kv.Key.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase)) continue;
-            setHeader(kv.Key, new[] { AsciiHeader(kv.Value) });
+            setHeader(kv.Key, new[] { kv.Value });
         }
         if (lynRes.SetCookies.Count > 0)
-            setHeader("Set-Cookie", lynRes.SetCookies.Select(AsciiHeader).ToArray());
+            setHeader("Set-Cookie", lynRes.SetCookies.ToArray());
 
         var aborted = ctxType.GetProperty("RequestAborted")?.GetValue(httpContext) as CancellationToken? ?? CancellationToken.None;
         if (resType.GetProperty("Body")?.GetValue(response) is Stream outStream)
@@ -131,10 +132,6 @@ public sealed class AspNetCoreAdapter
         }
         throw new InvalidOperationException($"Can't set response headers on {type.FullName}: not an ASP.NET Core header collection");
     }
-
-    // Kestrel refuses (throws on) a header value that isn't ASCII; DevServer sends "?" for such characters
-    private static string AsciiHeader(string value) =>
-        value.All(char.IsAscii) ? value : string.Concat(value.Select(c => char.IsAscii(c) ? c : '?'));
 
     internal static async Task<byte[]> ReadBoundedAsync(Stream body, long max)
     {

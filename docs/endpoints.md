@@ -80,8 +80,8 @@ public LynResponse deleteApiTask(int id) {
 Test it right from your terminal with `curl`:
 
 ```bash
-curl http://127.0.0.1:8085/api/tasks?status=todo
-curl http://127.0.0.1:8085/api/tasks/1
+curl http://127.0.0.1:8080/api/tasks?status=todo
+curl http://127.0.0.1:8080/api/tasks/1
 ```
 
 ---
@@ -157,7 +157,7 @@ public Dict search(List<string> tag, LynRequest req, string q = "") =>
 | `LynResponse.Json(data, status: 200)` | JSON response with `Content-Type: application/json; charset=utf-8` |
 | `LynResponse.Text(text, status: 200)` | Plain-text response (`text/plain; charset=utf-8`) |
 | `LynResponse.Html(html, status: 200)` | HTML response (`text/html; charset=utf-8`) |
-| `LynResponse.Redirect(location, status: 302)` | HTTP redirect with CRLF-sanitized `Location` header |
+| `LynResponse.Redirect(location, status: 302)` | HTTP redirect to any address, another site too: unlike `Page.redirect` it doesn't check where to (line breaks and tabs are percent-encoded). For an address from the request, use `LynResponse.Redirect(Page.SanitizeLocalPath(next))` |
 | `LynResponse.Bytes(bytes, contentType, status: 200)` | Binary downloads (PDFs, images, exports) |
 | `LynResponse.Stream(contentType, writerAsync, status: 200)` | Chunked / SSE streaming responses |
 | `res.WithHeader(name, value)` | Sets a response header (automatically strips `\r`, `\n`, `\0` to block header injection) |
@@ -175,7 +175,7 @@ public Dict search(List<string> tag, LynRequest req, string q = "") =>
   ```json
   { "ok": false, "error": "Already taken", "errors": { "email": "Already taken" } }
   ```
-- **Unexpected exception**: logs a unique 12-character hex reference ID (`ref`) to stderr with `.lyncs` line mapping, returning the message only in dev mode and generic `"Internal server error"` in production.
+- **Unexpected exception**: logs a unique 12-character hex reference ID (`ref`) to stderr with `.lyncs` line mapping, returning the message only to you [at this computer](studio-lsp-testing.md#who-counts-as-this-computer) in development, with passwords masked, and generic `"Internal server error"` to everybody else.
 
 ---
 

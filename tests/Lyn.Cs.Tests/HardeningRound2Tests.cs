@@ -18,6 +18,7 @@ using Lyn.Json;
 using Lyn.Mail;
 using Lyn.Queue;
 using Lyn.Runtime;
+using Lyn.Schedule;
 using Lyn.Service;
 using Lyn.Testing;
 using Lyn.Ui;
@@ -112,7 +113,7 @@ public static class HardeningRound2Tests
         return w.ToString();
     }
 
-    private static string AdminCookie(LynAppTester.TestResponse login)
+    internal static string AdminCookie(LynAppTester.TestResponse login)
     {
         string c = login.Raw.SetCookies.First(x => x.StartsWith(AdminPanel.SessionCookie + "=", StringComparison.Ordinal));
         return c[(AdminPanel.SessionCookie.Length + 1)..c.IndexOf(';')];
@@ -168,7 +169,7 @@ public static class HardeningRound2Tests
                 AssertEqual("text/html; charset=utf-8", page.Content.Headers.ContentType?.ToString());
                 AssertEqual("nosniff", string.Join(",", page.Headers.TryGetValues("X-Content-Type-Options", out var ns) ? ns : Array.Empty<string>()));
                 AssertEqual(2, page.Headers.TryGetValues("Set-Cookie", out var sc) ? sc.Count() : 0);
-                AssertEqual("caf?", string.Join(",", page.Headers.TryGetValues("X-Name", out var xn) ? xn : Array.Empty<string>()));
+                AssertEqual("caf%C3%A9", string.Join(",", page.Headers.TryGetValues("X-Name", out var xn) ? xn : Array.Empty<string>()));
                 using var svg = http.GetAsync("/x.svg").GetAwaiter().GetResult();
                 AssertEqual("sandbox", string.Join(",", svg.Headers.TryGetValues("Content-Security-Policy", out var csp) ? csp : Array.Empty<string>()));
                 using var go = http.GetAsync("/api/go").GetAwaiter().GetResult();
@@ -268,6 +269,37 @@ public static class HardeningRound2Tests
             AssertEqual("431", Status("GET / HTTP/1.1\r\nHost: a\r\n" + string.Concat(Enumerable.Range(0, 200).Select(i => $"X-{i}: 1\r\n")) + "\r\n"));
             AssertEqual(0, handled, "a refused request reached the app");
             AssertEqual("200", Status("GET / HTTP/1.1\r\nHost: a\r\nCookie: a=1\r\nCookie: b=2\r\n\r\n"));
+        });
+
+        Test("a header is written in bytes that can't change its meaning: one Location, on this site, whatever its characters", () =>
+        {
+            var app = LynApp.FromDir(NewApp("""
+                public LynNode Home() {
+                    string to = Page.query("next", "");
+                    if (to != "") Page.redirect(to);
+                    return <p>home</p>;
+                }
+                [Route("/api/go")]
+                public LynResponse go(string next) => LynResponse.Redirect(Page.SanitizeLocalPath(next));
+                [Route("/api/byhand")]
+                public LynResponse byHand(string next) => new LynResponse(302, new Dictionary<string, string> { ["location"] = next }, new byte[0]);
+                [Route("/api/with")]
+                public LynResponse with(string next) => LynResponse.Text("x", 302).WithHeader("Location", next).WithHeader("X-Name", next).WithCookie("a", next);
+                """));
+            using var server = new DevServer(app, "127.0.0.1", 0);
+            server.Start();
+            foreach (string path in new[] { "/", "/api/go", "/api/byhand", "/api/with" })
+                foreach (var (next, sent) in new[] { ("/%C4%AF/other.example", "/%C4%AF/other.example"), ("/%C4%8D%C4%8ASet-Cookie:x=1", "/%C4%8D%C4%8ASet-Cookie:x=1"), ("/%F0%9F%98%80", "/%F0%9F%98%80"), ("/caf%C3%A9?q=%2Fa", "/caf%C3%A9?q=/a") })
+                {
+                    string got = RawRequest(server.Port, $"GET {path}?next={next} HTTP/1.1\r\nHost: a\r\n\r\n");
+                    var lines = got.Split("\r\n\r\n")[0].Split("\r\n");
+                    AssertEqual("Location: " + sent, string.Join(" | ", lines.Where(l => l.StartsWith("location:", StringComparison.OrdinalIgnoreCase)).Select(l => "L" + l[1..])), $"{path} {next}: {got}");
+                    AssertFalse(lines.Any(l => l.StartsWith("Set-Cookie:x", StringComparison.OrdinalIgnoreCase)), got);
+                    if (path == "/api/with") AssertTrue(lines.Contains("X-Name: " + sent) && lines.Any(l => l.StartsWith("Set-Cookie: a=" + sent + ";", StringComparison.Ordinal)), "and the others: " + got);
+                }
+            foreach (string next in new[] { "/%09/other.example", "/%0A/other.example", "/%5Cother.example" })
+                foreach (string path in new[] { "/api/byhand", "/api/with" })
+                    AssertContains(RawRequest(server.Port, $"GET {path}?next={next} HTTP/1.1\r\nHost: a\r\n\r\n").Replace("location:", "Location:"), $"Location: {next}\r\n", "what a browser would drop or turn round stays part of the path");
         });
 
         Test("H-37 DevServer doesn't run a request whose body stopped half way", () =>
@@ -453,6 +485,26 @@ public static class HardeningRound2Tests
             AssertTrue(refused);
         });
 
+        Test("a value that ends with a line break isn't an address, a number or what a pattern's $ means", () =>
+        {
+            bool Ok(object? v, string rule)
+            {
+                try { Validator.Validate(Map("v", v), new() { ["v"] = rule }); return true; }
+                catch (LynErrors.ValidationError) { return false; }
+            }
+            foreach (var (value, rule) in new[] { ("ann@example.com", "email"), ("https://example.com/", "url"), ("12", "int"), ("12", "integer"), ("1.5", "numeric"), ("1.5", "float"), ("12", "int|min:3"),
+                ("ab", "regex:^[a-z]+$"), ("ab$", @"regex:^[a-z]+\$$"), ("a$", "regex:^[a-z$]+$"), ("a]", "regex:^[]a$]+$"), ("a", "regex:^[^]$]$"), ("xz", "regex:^[a-z-[aeiou$]]+$"), ("ab", "regex:(?i)^[A-C]+$") })
+            {
+                AssertTrue(Ok(value, rule), $"{rule} refuses {value}");
+                foreach (string end in new[] { "\n", "\r\n" }) AssertFalse(Ok(value + end, rule), $"{rule} takes {value} with a line break after it");
+            }
+            AssertTrue(Ok(" ann@example.com ", "email"), "spaces around it are cut, as before");
+            AssertTrue(Ok(" 12 ", "int"));
+            AssertTrue(Ok("ab\n", "regex:(?m)^[a-z]+$"), "a pattern that asks for lines gets lines");
+            AssertTrue(Ok("ab\n", @"regex:^[a-z]+\s$"), "a pattern that allows the line break");
+            AssertTrue(Ok("a\nb\n", "string|max:4"), "text may have lines");
+        });
+
         Test("H-36 asking for unknown runtime assets leaves nothing in memory", () =>
         {
             var cache = (System.Collections.IDictionary)typeof(BrowserRuntime).GetField("AssetCache", BindingFlags.NonPublic | BindingFlags.Static)!.GetValue(null)!;
@@ -493,7 +545,7 @@ public static class HardeningRound2Tests
             var customer = new LynAppTester(app).FromIp("203.0.113.5").ActingAs(Map("id", 7, "name", "Customer", "role", "customer"));
             AssertEqual(401, customer.AdminGet("/api/schema").Status);
             AssertEqual(401, customer.AdminPost("/api/rbac/roles", Map("name", "Own", "permissions", new List<object?> { "*" })).Status);
-            AssertEqual(302, customer.Get("/_lyn/admin").Status);
+            customer.Get("/_lyn/admin").AssertOk().AssertSee("Sign in").AssertDontSee("/api/rbac/roles");
 
             var login = new LynAppTester(app).FromIp("203.0.113.5").AdminPost("/api/login", Map("email", "root", "password", "right"));
             login.AssertOk();
@@ -510,7 +562,8 @@ public static class HardeningRound2Tests
             });
             var app = LynApp.FromDir(NewApp());
             app.Admin();
-            var remote = new LynAppTester(app).FromIp("203.0.113.5");
+            AssertEqual(403, new LynAppTester(app).FromIp("203.0.113.5").AdminPost("/api/login", Map("email", "boss@x.test", "password", "pw-boss")).Status, "not even with the password, from elsewhere");
+            var remote = new LynAppTester(app);
             AssertEqual(403, remote.AdminPost("/api/login", Map("email", "joe@x.test", "password", "pw-joe")).Status);
             remote.AdminPost("/api/login", Map("email", "boss@x.test", "password", "pw-boss")).AssertOk();
         });
@@ -540,7 +593,7 @@ public static class HardeningRound2Tests
             AssertEqual(403, lead.AdminPost("/api/rbac/roles", Map("name", "More", "permissions", new List<object?> { "billing.view" })).Status);
             AssertEqual(403, lead.AdminPost("/api/rbac/roles", Map("id", strongId, "name", "Strong", "permissions", new List<object?>())).Status);
             AssertEqual(403, lead.AdminPost("/api/rbac/groups", Map("name", "G", "roleIds", new List<object?> { strongId }, "memberIds", new List<object?> { "8" })).Status);
-            AssertEqual(403, lead.AdminPost("/api/rbac/groups", Map("name", "G", "roleIds", new List<object?> { 999 })).Status);
+            AssertEqual(422, lead.AdminPost("/api/rbac/groups", Map("name", "G", "roleIds", new List<object?> { 999 })).Status, "a role that doesn't exist");
             lead.AdminPost("/api/rbac/groups", Map("name", "G", "roleIds", new List<object?> { weakId }, "memberIds", new List<object?> { "8" })).AssertOk();
 
             var admin = new LynAppTester(app).FromIp("203.0.113.5").ActingAs(Map("id", 1, "role", "admin"));
@@ -738,6 +791,7 @@ public static class HardeningRound2Tests
                 catch (TargetInvocationException e) when (e.InnerException is ArgumentException) { return "refused"; }
             }
             AssertEqual("refused", Env("a@b.c> NOTIFY=SUCCESS ORCPT=rfc822;x@y.z"));
+            foreach (string name in new[] { "Jo <other@y.test>", "Jo <", "> Jo", "Jo \\\"<other@y.test>\\\"" }) AssertEqual("me@x.test", Env($"\"{name}\" <me@x.test>"), "brackets in a quoted name: " + name);
             AssertEqual("refused", Env("Ann <a@b.c SIZE=1>"));
             AssertEqual("a@b.c", Env("Ann Lee <a@b.c>"));
         });
@@ -745,16 +799,14 @@ public static class HardeningRound2Tests
         Test("H-44 the Admin CSV export neutralises formulas and leaves numbers alone", () =>
         {
             string root = RepoRoot() ?? throw new InvalidOperationException("repo root not found");
-            string html = File.ReadAllText(Path.Combine(root, "src", "Lyn.Cs", "Admin", "Resources", "admin.html"));
+            string html = File.ReadAllText(Path.Combine(root, "src", "Lyn.Cs", "Studio", "Resources", "ui", "admin.html"));
             int at = html.IndexOf("function exportCsv(id)", StringComparison.Ordinal);
             string export = html[at..html.IndexOf("window.exportCsv", at, StringComparison.Ordinal)];
-            int c = html.IndexOf("function csvCell(v)", StringComparison.Ordinal);
-            string cell = c < 0 ? "" : html[c..at];
             string js = Path.Combine(MakeTempDir("lyncs_csv_"), "t.mjs");
-            File.WriteAllText(js, cell + export + """
+            File.WriteAllText(js, export + """
 
                 const rows = [{ a: '=HYPERLINK("http://x")', b: '+1+1', c: '-2+3', d: '@SUM(A1)', e: '\t=1', f: -12.5, g: '-7', h: 'plain', '=k': 1 }];
-                globalThis.schema = { items: [] }; globalThis.stOf = () => ({ result: rows }); globalThis.extractRows = r => r;
+                globalThis.schema = { items: [] }; globalThis.stOf = () => ({ result: rows }); globalThis.extractRows = r => r; globalThis.shownCols = (it, row) => Object.keys(row);
                 let out; globalThis.Blob = class { constructor(p) { out = p[0]; } };
                 globalThis.document = { createElement: () => ({ click() {} }) };
                 URL.createObjectURL = () => ''; URL.revokeObjectURL = () => {};
@@ -1058,6 +1110,23 @@ public static class HardeningRound2Tests
             AssertFalse(q.Retry(id), "a completed job was queued again");
             q.WorkAll();
             AssertEqual(1, runs);
+
+            // What the failed attempt left is gone when the job is queued again
+            bool broken = true;
+            q.Define("send", 1, (_, _) => broken ? throw new InvalidOperationException("no route to host") : "sent");
+            string failed = q.Dispatch("send");
+            CaptureErr(() => q.WorkNext());
+            var before = (Dictionary<string, object?>)((System.Collections.IDictionary)typeof(LynQueue.Manager).GetField("_jobs", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(q)!)[failed]!;
+            AssertEqual("failed", before["status"]);
+            AssertEqual("no route to host", before["error_detail"]);
+            AssertTrue(before.ContainsKey("trace"));
+            AssertTrue(q.Retry(failed));
+            var again = (Dictionary<string, object?>)((System.Collections.IDictionary)typeof(LynQueue.Manager).GetField("_jobs", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(q)!)[failed]!;
+            AssertEqual("queued", again["status"]);
+            foreach (string key in new[] { "error_detail", "error_class", "trace", "reserved_until", "reserved_at", "reserved_by" }) AssertFalse(again.ContainsKey(key), key + " is still there");
+            broken = false;
+            q.WorkNext();
+            AssertEqual("completed", q.Progress(failed)!["status"]);
         });
 
         Test("H-47 token revocations survive parallel writers and an unreadable file refuses tokens", () =>
@@ -1086,7 +1155,7 @@ public static class HardeningRound2Tests
             string src = Path.Combine(MakeTempDir("lyncs_src_"), "Helper.cs");
             File.WriteAllText(src, "public static class Helper { public static int N = 1; }");
             byte[] before = File.ReadAllBytes(src);
-            var m = typeof(RoslynCompiler).GetMethod("CompileViaCscProcess", BindingFlags.NonPublic | BindingFlags.Static)!;
+            var m = typeof(RoslynCompiler).GetMethod("EmitViaCscProcess", BindingFlags.NonPublic | BindingFlags.Static)!;
             UnixFileMode? mode = null;
             using var watch = OperatingSystem.IsWindows() ? null : new Timer(_ =>
             {
@@ -1103,6 +1172,29 @@ public static class HardeningRound2Tests
             AssertTrue(before.AsSpan().SequenceEqual(File.ReadAllBytes(src)), "the compiler wrote over " + Path.GetFileName(src));
             if (!OperatingSystem.IsWindows())
                 AssertEqual(UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute, mode);
+        });
+
+        Test("A program of this name in the current folder isn't started instead of the installed one", () =>
+        {
+            if (OperatingSystem.IsWindows()) return;
+            string dir = MakeTempDir("lyncs_path_"), cwd = Directory.GetCurrentDirectory();
+            foreach (string name in new[] { "uname", "lyn-only-here" })
+            {
+                File.WriteAllText(Path.Combine(dir, name), "#!/bin/sh\necho planted\n");
+                File.SetUnixFileMode(Path.Combine(dir, name), UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            }
+            try
+            {
+                Directory.SetCurrentDirectory(dir);
+                AssertNotContains(ChildProcess.Run(new ProcessStartInfo("uname")).Stdout, "planted");
+                // (a scheduled command of the app's own folder still runs)
+                LynSchedule.Reset();
+                LynSchedule.Command("own", "* * * * *", "lyn-only-here");
+                AssertEqual("own", string.Join(" ", LynSchedule.RunDue()));
+                AssertContains(AssertThrows<InvalidOperationException>(() => ChildProcess.Run(new ProcessStartInfo("lyn-only-here"))).Message, "Could not start 'lyn-only-here': not found on PATH");
+                AssertEqual("planted\n", ChildProcess.Run(new ProcessStartInfo("./uname")).Stdout);
+            }
+            finally { Directory.SetCurrentDirectory(cwd); }
         });
 
         Test("H-50 in production the browser runtime isn't taken from folders around the program", () =>

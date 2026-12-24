@@ -510,7 +510,8 @@ public LynNode Ext() { Page.redirectExternal("https://partner.example/ok"); retu
             Test("H-11 Admin logout revokes the cookie's token on the server; session cookies are Secure in production", () =>
             {
                 LynAuth.SetSecret(new string('a', 40));
-                string token = LynAuth.SignToken(LynAuth.AdminPurpose, Map("id", "1", "name", "Admin", "_made_by", "password"), 600);
+                LynAuth.RegisterUsers(new[] { Map("id", 1, "email", "a@x.test", "role", "admin", "password", LynAuth.HashPassword("right", 1000)) });
+                string token = HardeningRound2Tests.AdminCookie(new LynAppTester(app).AdminPost("/api/login", Map("email", "a@x.test", "password", "right")).AssertOk());
                 var withCookie = new LynRequest("GET", "/_lyn/admin", null, H("Cookie", $"{AdminPanel.SessionCookie}={token}"));
                 AssertTrue(app.AdminPanel!.ResolveAdminSessionUser(withCookie) is not null);
                 tester.WithCookie(AdminPanel.SessionCookie, token).AdminPost("/api/logout", Map()).AssertOk();

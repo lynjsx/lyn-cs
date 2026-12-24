@@ -8,6 +8,7 @@ using Lyn.Auth;
 using Lyn.Json;
 using Lyn.Runtime;
 using Lyn.Service;
+using Lyn.Studio;
 
 namespace Lyn.Http;
 
@@ -44,11 +45,15 @@ public sealed class LynApp
 
     public LynConfig Config { get; }
     public LynProject Project { get; }
-    public LynStudio.RequestProfiler Profiler { get; } = new();
+    public Profiler Profiler { get; } = new();
     public LynStudio Studio { get; }
+    /// <summary>UseStudio(guard) turned Studio on, whatever the environment.</summary>
+    private volatile bool _studioOpened;
     public AdminPanel? AdminPanel { get; private set; }
 
     private readonly List<LynMiddleware> _middlewares = new();
+    /// <summary>What Studio calls the middlewares that are made here: a lambda has no name of its own.</summary>
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<LynMiddleware, string> MiddlewareNames = new();
     private int _liveStreams;
 
     public LynApp(LynConfig config) : this(config, new LynProject(config).Load()) { }
@@ -64,28 +69,90 @@ public sealed class LynApp
         }
         Config = config;
         Project = project;
-        Studio = new LynStudio(project, Profiler, () => _middlewares.Select(m => m.Method.DeclaringType?.Name ?? m.Method.Name).ToList());
+        Profiler.RecordCompile(project.LastBuildMs, project.CompiledFiles.Count, project.CompiledFiles.Count);
+        Studio = new LynStudio(project, Profiler)
+        {
+            GlobalMiddlewares = () => _middlewares.Select(NameOf).ToList(),
+            CurrentUser = FindUser,
+            SignOutAdmin = (req, res) => AdminPanel.EndSession(req, res)
+        };
         if (config.Dev && !LynConfig.IsProductionEnv())
         {
             AdminPanel = new AdminPanel(project, new AdminPanel.Config
             {
-                Title = "Lyn Admin",
+                DefaultTitle = AdminTitle,
                 AllowLoopbackDev = true,
                 RpcPath = config.RpcPath,
-                StudioUrl = () => config.StudioEnabled() ? "/_lyn/studio" : null
+                StudioUrl = () => StudioOn ? LynStudio.Prefix : null
             });
         }
     }
 
     public static LynApp FromDir(string dir) => new(LynConfig.Load(dir));
 
+    /// <summary>"&lt;name&gt; Admin" when lyn.json names the app.</summary>
+    private string AdminTitle => string.IsNullOrWhiteSpace(Config.Name) ? "Lyn Admin" : Config.Name.Trim() + " Admin";
+
+    /// <summary>
+    /// Opens Lyn Studio at <c>/_lyn/studio</c> to the requests <paramref name="guard"/> returns true for, wherever they come
+    /// from and in production too. Studio runs SQL, signs in as other users and writes files, so the guard must ask for more
+    /// than a signed-in user: <c>app.UseStudio(req =&gt; LynAuth.Can("studio"))</c>. With
+    /// <paramref name="allowedHosts"/>, it answers only at those host names.
+    /// </summary>
+    public LynApp UseStudio(Func<LynRequest, bool> guard, params string[] allowedHosts)
+    {
+        ArgumentNullException.ThrowIfNull(guard);
+        Studio.Guard = guard;
+        Studio.AllowedHosts = allowedHosts.ToList();
+        _studioOpened = true;
+        return this;
+    }
+
+    private bool StudioOn => _studioOpened || Config.StudioEnabled();
+
+    private int _served;
+
+    /// <summary>A server serves this app from now on: see <see cref="Activity.ServerStarts"/>.</summary>
+    internal void ServerStarts()
+    {
+        if (StudioOn && Interlocked.Exchange(ref _served, 1) == 0) Lyn.Studio.Activity.ServerStarts(Config.CacheDir);
+    }
+
+    private int _databaseChecked;
+
+    /// <summary>
+    /// lyn.json's "database", when the app connected none: the SQLite file becomes LynDb's default connection, opened on the
+    /// first query. Looked at once: after the startup class ran, or at the first request in an app of its own.
+    /// </summary>
+    private void ConnectProjectDatabase()
+    {
+        if (Interlocked.Exchange(ref _databaseChecked, 1) != 0 || Config.Database is not { } file || Lyn.Db.LynDb.HasConnection()) return;
+        if (!Lyn.Db.LynDb.SqliteAvailable())
+        {
+            Console.Error.WriteLine("[lyn] lyn.json names a \"database\", but the sqlite3 program isn't installed: no database is connected (install it, or connect one with LynDb.ConnectAdo in the startup class)");
+            return;
+        }
+        Lyn.Db.LynDb.Register(() =>
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+            return new Lyn.Db.LynDb.Conn(file, false, null);
+        }, "default", Lyn.Db.LynDb.SqlDialect.Sqlite);
+    }
+
     /// <summary>
     /// Runs the project's startup class: the public static Configure(LynApp app) of the class lyn.json "bootstrap"
-    /// names (default LynStartup), in the project's src/**/*.cs. lyncs serve calls it once, before the first request,
+    /// names (default LynStartup), in the project's app/**/*.cs. lyncs serve calls it once, before the first request,
     /// so session middleware, LynAuth users and gates, LiveHub.Allow and storage disks are set up as they would be in
     /// a Program.cs. Returns whether there was one. A "bootstrap" naming no such class is an error.
     /// </summary>
     public bool RunStartup()
+    {
+        bool ran = RunStartupClass();
+        ConnectProjectDatabase();
+        return ran;
+    }
+
+    private bool RunStartupClass()
     {
         string? named = string.IsNullOrWhiteSpace(Config.Bootstrap) ? null : Config.Bootstrap.Trim();
         string cls = named is null ? "LynStartup"
@@ -97,7 +164,7 @@ public sealed class LynApp
         {
             if (named is null) return false;
             throw new InvalidOperationException(
-                $"lyn.json \"bootstrap\": \"{named}\" names no class {cls} with a public static void Configure(LynApp app) in src/");
+                $"lyn.json \"bootstrap\": \"{named}\" names no class {cls} with a public static void Configure(LynApp app) in app/");
         }
         try { configure.Invoke(null, new object?[] { this }); }
         catch (System.Reflection.TargetInvocationException tie) when (tie.InnerException is not null)
@@ -120,12 +187,13 @@ public sealed class LynApp
         }
         if (!hasExplicitAuth) c.AllowLoopbackDev = true;
         c.RpcPath = Config.RpcPath;
-        c.StudioUrl = () => Config.StudioEnabled() ? "/_lyn/studio" : null;
+        c.StudioUrl = () => StudioOn ? LynStudio.Prefix : null;
+        c.DefaultTitle = AdminTitle;
         AdminPanel = new AdminPanel(Project, c);
         return this;
     }
 
-    public LynApp Admin(string ability, string title = "Lyn Admin") =>
+    public LynApp Admin(string ability, string? title = null) =>
         Admin(new AdminPanel.Config { Ability = ability, Title = title });
 
     public LynApp DisableAdmin()
@@ -146,9 +214,27 @@ public sealed class LynApp
         return this;
     }
 
+    /// <summary>For Studio's list: the class of an ILynMiddleware, the name of a method, or where a lambda is written.</summary>
+    private static string NameOf(LynMiddleware mw)
+    {
+        if (MiddlewareNames.TryGetValue(mw, out string? known)) return known;
+        if (mw.Target is ILynMiddleware own) return own.GetType().Name;
+        var type = mw.Method.DeclaringType;
+        while (type?.DeclaringType is not null && type.Name.StartsWith('<')) type = type.DeclaringType;
+        bool lambda = mw.Method.Name.StartsWith('<');
+        return (type?.Name ?? "") + (lambda ? " (lambda)" : "." + mw.Method.Name);
+    }
+
+    private static LynMiddleware Named(string name, LynMiddleware mw)
+    {
+        MiddlewareNames.Add(mw, name);
+        return mw;
+    }
+
     public static LynMiddleware SessionMiddleware(string cookieName = "lyn_session")
     {
-        return (req, next) =>
+        Impersonation.SessionCookies[cookieName] = true;
+        return Named(cookieName == "lyn_session" ? "LynApp.SessionMiddleware" : $"LynApp.SessionMiddleware(\"{cookieName}\")", (req, next) =>
         {
             string? token = req.Cookie(cookieName);
             if (!string.IsNullOrEmpty(token))
@@ -157,12 +243,12 @@ public sealed class LynApp
                 if (data is not null) req.User = data;
             }
             return next(req);
-        };
+        });
     }
 
     public static LynMiddleware BearerTokenMiddleware()
     {
-        return (req, next) =>
+        return Named("LynApp.BearerTokenMiddleware", (req, next) =>
         {
             if (req.User is null)
             {
@@ -174,7 +260,7 @@ public sealed class LynApp
                 }
             }
             return next(req);
-        };
+        });
     }
 
     /// <summary>
@@ -206,7 +292,13 @@ public sealed class LynApp
     private LynResponse HandleCore(LynRequest req)
     {
         var sw = Stopwatch.StartNew();
-        if (Config.Dev) Project.ReloadIfChanged();
+        ConnectProjectDatabase();
+        req.HotReload = IsDeveloper(req);
+        bool recorded = StudioOn && !IsStudio(req.Path) && !req.Path.StartsWith("/_lyn/admin", StringComparison.Ordinal)
+            && !req.Path.StartsWith("/_lyn/assets", StringComparison.Ordinal) && req.Path != "/_lyn/hmr";
+        if (recorded) Lyn.Db.LynDb.RecordQueries((req.Trace = new Profiler.Details()).Queries);
+        // Answered before the project builds: a file with a mistake has to reach the page as a change
+        bool hotReload = req.Path == "/_lyn/hmr" && req.HotReload;
 
         Func<LynRequest, LynResponse> chain = Dispatch;
         for (int i = _middlewares.Count - 1; i >= 0; i--)
@@ -226,15 +318,26 @@ public sealed class LynApp
             {
                 res = LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = "Request body too large" }, 413);
             }
+            else if (hotReload)
+            {
+                res = HotReload(req);
+            }
             else
             {
+                // Studio stays open while a file doesn't compile: it is where one looks what is wrong
+                if (Config.Dev && !IsStudio(req.Path) && !req.Path.StartsWith("/_lyn/assets/", StringComparison.Ordinal) && Project.ReloadIfChanged())
+                    Profiler.RecordCompile(Project.LastBuildMs, Project.CompiledFiles.Count, Project.CompiledFiles.Count);
                 res = chain(req);
             }
         }
         catch (Exception err)
         {
+            TraceError(req, err);
             res = HandleError(err, req);
         }
+
+        // Who signs in or out while acting as another user has chosen their own account again
+        if (req.Impersonated is not null && !IsStudio(req.Path) && res is not null && Impersonation.ChangesSession(res)) res = Impersonation.End(req, res);
 
         // Dev tools are never shared cross-origin, whatever app-wide CORS middleware added
         if (IsDevToolPath(req.Path) && res is not null)
@@ -245,18 +348,54 @@ public sealed class LynApp
 
         res = HardenResponse(res, req);
         sw.Stop();
-        if (!req.Path.StartsWith("/_lyn/studio", StringComparison.Ordinal)
-            && !req.Path.StartsWith("/_lyn/admin", StringComparison.Ordinal)
-            && !req.Path.StartsWith("/_lyn/assets", StringComparison.Ordinal)
-            && req.Path != "/_lyn/hmr")
+        if (recorded)
         {
-            if (Config.StudioEnabled()) Profiler.RecordRequest(req, res, sw.Elapsed.TotalMilliseconds);
+            Lyn.Db.LynDb.RecordQueries(null);
+            Profiler.Record(req, res, sw.Elapsed.TotalMilliseconds, req.Trace!, Project.ServerRegistry);
         }
         return res;
     }
 
+    /// <summary>Notes an unexpected error for the profiler; a 404 or a failed validation is an answer, not an error.</summary>
+    private static void TraceError(LynRequest req, Exception err)
+    {
+        if (req.Trace is null || err is LynErrors.ValidationError || err is LynErrors.HttpError { Status: < 500 }) return;
+        req.Trace.Error = err.Message;
+    }
+
+    private static void TraceRoute(LynRequest req, string kind, string pattern, string handler, Dictionary<string, string>? values = null)
+    {
+        if (req.Trace is not null)
+            req.Trace.Route = new() { ["kind"] = kind, ["pattern"] = pattern, ["handler"] = handler, ["params"] = values ?? new Dictionary<string, string>() };
+    }
+
+    private static void TraceContext(LynRequest req, ComponentContext ctx)
+    {
+        if (req.Trace is not null) req.Trace.Context = ctx.ContextStore.All();
+    }
+
+    /// <summary>
+    /// What changed, for hmr.js. A browser asks for a stream first: its answer is one "poll" event, and the page then
+    /// asks for the fingerprint twice a second.
+    /// </summary>
+    private LynResponse HotReload(LynRequest req)
+    {
+        var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["Cache-Control"] = "no-store" };
+        if (!IsSafeMethod(req.Method))
+        {
+            headers["Allow"] = "GET, HEAD";
+            return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = "Method not allowed" }, 405, headers);
+        }
+        if (!(req.Header("accept") ?? "").Contains("text/event-stream", StringComparison.OrdinalIgnoreCase))
+            return LynResponse.Json(Project.HmrFingerprint(), 200, headers);
+        headers["Content-Type"] = "text/event-stream; charset=utf-8";
+        return new LynResponse(200, headers, Encoding.UTF8.GetBytes("event: poll\ndata: {}\n\n"));
+    }
+
+    private static bool IsStudio(string path) => path == LynStudio.Prefix || path.StartsWith(LynStudio.Prefix + "/", StringComparison.Ordinal);
+
     private bool IsDevToolPath(string path) =>
-        path == "/_lyn/studio" || path.StartsWith("/_lyn/studio/", StringComparison.Ordinal)
+        IsStudio(path)
         || (AdminPanel is not null && AdminPanel.Handles(path));
 
     private LynResponse HardenResponse(LynResponse? res, LynRequest req)
@@ -318,8 +457,6 @@ public sealed class LynApp
     private static LynResponse Forbidden(string msg) =>
         LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = msg }, 403);
 
-    private bool StudioAllowed(LynRequest req) => Config.StudioEnabled() && (Config.StudioRemote || IsDeveloper(req));
-
     /// <summary>
     /// Whether the developer at this computer asks (see LocalVisitor), under a local name (DNS rebinding sends the other
     /// site's) and not through another site's page.
@@ -341,6 +478,26 @@ public sealed class LynApp
     }
 
     private LynResponse Dispatch(LynRequest req)
+    {
+        bool studio = IsStudio(req.Path);
+        if (StudioOn && (studio || req.Cookie(Impersonation.Cookie) is not null))
+        {
+            // Studio's guard is asked about the user behind a "sign in as", who may not use Studio, or they couldn't stop
+            if (Studio.Refusal(req) is { } refused)
+            {
+                if (studio) return refused;
+            }
+            else
+            {
+                req.Impersonated = Impersonation.User(req);
+                if (studio) return Studio.Answer(req);
+                if (req.Impersonated is { } user) return LynAuth.WithUser(user, () => Route(req));
+            }
+        }
+        return Route(req);
+    }
+
+    private LynResponse Route(LynRequest req)
     {
         string path = req.Path;
         string method = req.Method;
@@ -364,16 +521,6 @@ public sealed class LynApp
         if (AdminPanel is not null && AdminPanel.Handles(path))
             return AdminPanel.Handle(req);
 
-        if ((path == "/_lyn/studio" || path.StartsWith("/_lyn/studio/", StringComparison.Ordinal)) && StudioAllowed(req))
-        {
-            if (!IsSafeMethod(method))
-            {
-                if (IsCrossSite(req) || req.Header("x-lyn-studio") != "1")
-                    return Forbidden("Studio actions require the X-Lyn-Studio header from the same site");
-            }
-            return Studio.Handle(req).WithHeader("Cache-Control", "no-store");
-        }
-
         var am = AssetRe.Match(path);
         if (method == "GET" && am.Success)
         {
@@ -384,14 +531,6 @@ public sealed class LynApp
                 ["Content-Type"] = "application/javascript; charset=utf-8",
                 ["Cache-Control"] = Config.Dev ? "no-cache" : "public, max-age=31536000, immutable"
             }, Encoding.UTF8.GetBytes(js));
-        }
-
-        if (path == "/_lyn/hmr" && IsDeveloper(req))
-        {
-            return LynResponse.Json(
-                new Dictionary<string, object?> { ["version"] = Project.VersionHash },
-                200,
-                new Dictionary<string, string> { ["Cache-Control"] = "no-store" });
         }
 
         if (path == Config.RpcPath)
@@ -413,6 +552,7 @@ public sealed class LynApp
         {
             if (!IsSafeMethod(method) && IsCrossSite(req)) return Forbidden("Cross-site request refused");
             req.RouteParams = epMatch.Params;
+            TraceRoute(req, "endpoint", epMatch.Route.Pattern, epMatch.Route.Name, epMatch.Params);
             return HandleEndpoint(epMatch.Route, epMatch.Params, req, EffectiveUser(req));
         }
 
@@ -427,12 +567,14 @@ public sealed class LynApp
             var pm = Project.MatchPage(path);
             if (pm is not null)
             {
+                TraceRoute(req, "page", pm.Route.Pattern, pm.Route.Comp, pm.Params);
                 object? activeUser = EffectiveUser(req);
                 var denied = CheckPageAuth(pm.Route, req, activeUser);
                 if (denied is not null) return denied;
                 return (LynResponse)ServerRegistry.Wrap(PageMiddlewares(pm.Route), req, r =>
                 {
                     var rendered = Project.RenderPage(pm.Route, pm.Params, path, req.Query(), activeUser, r ?? req);
+                    TraceContext(req, rendered.Context);
                     if (rendered.RedirectUrl is not null)
                         return LynResponse.Redirect(SafeRedirectTarget(rendered.RedirectUrl, rendered.RedirectExternal, req), rendered.RedirectStatus);
                     return LynResponse.Html(rendered.Html, rendered.Status, rendered.Headers);
@@ -463,9 +605,13 @@ public sealed class LynApp
 
     private object? EffectiveUser(LynRequest req)
     {
-        if (req.Cookie(LynStudio.ImpersonationCookie) is not null && StudioAllowed(req)
-            && LynStudio.ImpersonatedUser(req) is { } impersonated)
-            return impersonated;
+        object? user = FindUser(req);
+        if (req.Trace is not null) (req.Trace.User, req.Trace.Impersonating) = (user, req.Impersonated is not null);
+        return user;
+    }
+
+    private object? FindUser(LynRequest req)
+    {
         if (req.User is not null) return req.User;
         if (AdminPanel is not null)
         {
@@ -588,6 +734,7 @@ public sealed class LynApp
 
         if (payload.TryGetValue("batch", out var batchObj) && batchObj is List<object?> batch)
         {
+            TraceRoute(req, "rpc", Config.RpcPath, $"batch of {batch.Count}");
             if (batch.Count > MaxBatch)
                 return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = $"Batch limit ({MaxBatch}) exceeded" }, 400);
 
@@ -615,6 +762,7 @@ public sealed class LynApp
         }
 
         string singleFn = payload.TryGetValue("fn", out var sfv) ? sfv?.ToString() ?? "" : "";
+        TraceRoute(req, "rpc", Config.RpcPath, singleFn);
         var singleArgs = payload.TryGetValue("args", out var sav) && sav is List<object?> sal ? sal : new List<object?>();
         var result = ExecuteSingleRpc(singleFn, singleArgs, activeUser, req);
         int status = result.TryGetValue("_status", out var st) && st is int si ? si : 200;
@@ -650,6 +798,7 @@ public sealed class LynApp
         }
         catch (LynErrors.HttpError he)
         {
+            TraceError(req, he);
             var err = new Dictionary<string, object?>(StringComparer.Ordinal)
             {
                 ["ok"] = false,
@@ -662,15 +811,17 @@ public sealed class LynApp
         }
         catch (Exception ex)
         {
+            TraceError(req, ex);
             string refId = LogUnexpected(ex, req);
             return new Dictionary<string, object?>(StringComparer.Ordinal)
             {
                 ["ok"] = false,
-                ["error"] = PublicErrorMessage(ex),
+                ["error"] = PublicErrorMessage(ex, req),
                 ["ref"] = refId,
                 ["_status"] = 500
             };
         }
+        finally { TraceContext(req, ctx); }
     }
 
     private LynResponse HandleEndpoint(
@@ -724,6 +875,7 @@ public sealed class LynApp
         {
             return LynResponse.Json(new Dictionary<string, object?> { ["ok"] = false, ["error"] = he.Message }, he.Status);
         }
+        finally { TraceContext(req, ctx); }
     }
 
     private LynResponse HandleLive(LynRequest req, object? activeUser)
@@ -747,8 +899,7 @@ public sealed class LynApp
         // Native SSE streaming (`/_lyn/live?stream=1&channels=...`)
         if (req.Query("stream") == "1" || (req.Header("accept") ?? "").Contains("text/event-stream", StringComparison.OrdinalIgnoreCase))
         {
-            var initialEvents = Project.LiveHub.Since(afterCursor, channels);
-            long cur = Project.LiveHub.Cursor;
+            var (cur, initialEvents) = Project.LiveHub.Read(afterCursor, channels);
             var ssePayload = new StringBuilder();
             ssePayload.Append($"id: {cur}\nevent: init\ndata: {LynJson.Stringify(new Dictionary<string, object?> { ["cursor"] = cur, ["events"] = initialEvents })}\n\n");
 
@@ -771,6 +922,7 @@ public sealed class LynApp
             return LynResponse.Stream("text/event-stream; charset=utf-8", async (stream, outerCt) =>
             {
                 Interlocked.Increment(ref _liveStreams);
+                using var open = Project.LiveHub.Follow(channels);
                 // Also ends a write that blocks because the client stopped reading
                 using var limit = CancellationTokenSource.CreateLinkedTokenSource(outerCt);
                 limit.CancelAfter(TimeSpan.FromSeconds(30));
@@ -786,10 +938,10 @@ public sealed class LynApp
                     while (!ct.IsCancellationRequested && DateTime.UtcNow < deadline)
                     {
                         await Task.Delay(250, ct);
-                        var evs = Project.LiveHub.Since(lastCur, channels);
+                        var (newest, evs) = Project.LiveHub.Read(lastCur, channels);
                         if (evs.Count > 0)
                         {
-                            lastCur = Project.LiveHub.Cursor;
+                            lastCur = newest;
                             string frame = $"id: {lastCur}\nevent: update\ndata: {LynJson.Stringify(new Dictionary<string, object?> { ["cursor"] = lastCur, ["events"] = evs })}\n\n";
                             byte[] fb = Encoding.UTF8.GetBytes(frame);
                             await stream.WriteAsync(fb, ct);
@@ -806,7 +958,8 @@ public sealed class LynApp
             });
         }
 
-        string etag = Project.LiveHub.EtagFor(channels);
+        var (upTo, events) = Project.LiveHub.Read(afterCursor, channels);
+        string etag = LiveHub.EtagFor(channels, upTo); // (of this answer: with a newer one, an event that came since would be a 304)
         string? inm = req.Header("if-none-match");
         if (!string.IsNullOrEmpty(inm) && inm.Trim() == etag)
         {
@@ -817,9 +970,6 @@ public sealed class LynApp
             }, Array.Empty<byte>());
         }
 
-        // The cursor first: an event that comes between the two reads is in the next answer too, not lost
-        long upTo = Project.LiveHub.Cursor;
-        var events = Project.LiveHub.Since(afterCursor, channels);
         return LynResponse.Json(
             new Dictionary<string, object?> { ["cursor"] = upTo, ["events"] = events },
             200,
@@ -828,7 +978,6 @@ public sealed class LynApp
 
     private LynResponse? ServeStatic(string path)
     {
-        if (!Directory.Exists(Config.PublicDir)) return null;
         string rel = path.TrimStart('/');
         if (rel.Length == 0 || rel.Contains("..", StringComparison.Ordinal) || rel.Contains('\0') || rel.Contains('\\')) return null;
         // Dotfiles and dot-directories (.env, .git/...) are never served
@@ -838,7 +987,7 @@ public sealed class LynApp
         string root = Path.GetFullPath(Config.PublicDir);
         string full = Path.GetFullPath(Path.Combine(root, rel.Replace('/', Path.DirectorySeparatorChar)));
         if (!full.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.Ordinal)) return null;
-        if (!File.Exists(full)) return null;
+        if (!File.Exists(full)) return null; // (the one look at the disk that a page costs: a file goes before it, also a new one)
 
         // No symlink on the way: neither the file nor a directory between it and public/ (one could point outside)
         for (string? cur = full; cur is not null && cur.Length > root.Length; cur = Path.GetDirectoryName(cur))
@@ -877,13 +1026,17 @@ public sealed class LynApp
             return LynResponse.Json(new Dictionary<string, object?>
             {
                 ["ok"] = false,
-                ["error"] = PublicErrorMessage(err),
+                ["error"] = PublicErrorMessage(err, req),
                 ["ref"] = refId
             }, 500);
         }
 
         if (Config.Dev)
-            return LynResponse.Html(DevErrorPage.Render(err, req, refId), 500, new Dictionary<string, string> { ["Cache-Control"] = "no-store" });
+        {
+            string page = !MaySeeErrors(req) ? DevErrorPage.Plain(refId)
+                : DevErrorPage.Render(err, req, refId, err is LynErrors.CompileError ce ? $"{Project.DisplayPath(ce.File)}:{ce.Line}:{ce.Column}" : LynSourceMap.Location(err));
+            return LynResponse.Html(page, 500, new Dictionary<string, string> { ["Cache-Control"] = "no-store" });
+        }
 
         return LynResponse.Html($"<h1>500 Internal Server Error</h1><p>Reference: <code>{refId}</code></p>", 500);
     }
@@ -896,9 +1049,15 @@ public sealed class LynApp
             || req.Path.StartsWith("/_lyn/", StringComparison.Ordinal);
     }
 
-    private string PublicErrorMessage(Exception err) =>
+    /// <summary>
+    /// Whether an answer may tell what went wrong: in development, to a visitor at this computer. <c>--host 0.0.0.0</c> and
+    /// tunnels let others in too; for them the details are in the terminal only.
+    /// </summary>
+    private bool MaySeeErrors(LynRequest req) => Config.Dev && LocalVisitor.IsLocal(req);
+
+    private string PublicErrorMessage(Exception err, LynRequest req) =>
         err is LynErrors.HttpError or LynErrors.ValidationError ? err.Message
-            : (Config.Dev ? err.Message : "Internal server error");
+            : (MaySeeErrors(req) ? Mask.Secrets(err.Message) : "Internal server error");
 
     public static string LogUnexpected(Exception err, LynRequest req)
     {

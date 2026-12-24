@@ -134,17 +134,13 @@ public sealed partial class LynProject
             }
         }
 
-        // The startup class (src/**/*.cs) defines context keys and their defaults for every request
-        string projSrc = Path.Combine(Config.Root, "src");
-        if (Directory.Exists(projSrc))
+        // The startup class (in app/) defines context keys and their defaults for every request
+        foreach (string cs in Config.CodeFiles())
         {
-            foreach (string cs in Directory.EnumerateFiles(projSrc, "*.cs", SearchOption.AllDirectories).OrderBy(x => x, StringComparer.Ordinal))
-            {
-                string text;
-                try { text = File.ReadAllText(cs, Encoding.UTF8); }
-                catch (IOException) { continue; }
-                uses.AddRange(StoreUses(text, DisplayPath(cs)));
-            }
+            string text;
+            try { text = File.ReadAllText(cs, Encoding.UTF8); }
+            catch (IOException) { continue; }
+            uses.AddRange(StoreUses(text, DisplayPath(cs)));
         }
 
         // One kind per key: keys kept on the server (serverOnly: true, or only used through the store) are server

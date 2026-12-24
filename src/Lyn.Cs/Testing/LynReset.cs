@@ -17,7 +17,7 @@ namespace Lyn.Testing;
 /// Puts every process-wide piece of Lyn state back to how a fresh process starts: database connections,
 /// permission caches and grants, rate-limit buckets, the RPC guard, the live hub, services, cache, queue, schedule,
 /// events, storage disks, mail driver, auth configuration and revocations, context policies, source maps, the
-/// config store and production flag, and Studio impersonation. Call it between tests that configure Lyn
+/// config store and production flag, and the notices printed once. Call it between tests that configure Lyn
 /// differently, so one test's setup (or a cached grant) can't decide another's result.
 /// </summary>
 public static class LynReset
@@ -37,6 +37,7 @@ public static class LynReset
         LynCache.Reset();
         LynQueue.Reset();
         LynSchedule.Reset();
+        Studio.Activity.KeepIn(null);
         LynEvents.Reset();
         LynStorage.Reset();
         LynMail.Reset();
@@ -45,7 +46,8 @@ public static class LynReset
         LynSourceMap.Clear();
         LynConfig.ResetStore();
         LynConfig.ResetProduction();
-        LynStudio.ResetImpersonation();
+        LynConfig.ResetNotices();
+        Ui.RemoteRegistry.SetFetcher(null);
         LynEnv.Reset();
     }
 }

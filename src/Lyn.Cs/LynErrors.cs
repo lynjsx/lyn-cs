@@ -8,15 +8,27 @@ public static class LynErrors
         public int Line { get; }
         public int Column { get; }
 
+        /// <summary>Each mistake for itself, when the C# compiler found several (the message has them all, a line each).</summary>
+        public IReadOnlyList<CompileError> All { get; }
+
         public CompileError(string message, string? file = null, int line = 1, int column = 1)
             : base(message)
         {
             File = string.IsNullOrEmpty(file) ? "<eval>" : file;
             Line = Math.Max(1, line);
             Column = Math.Max(1, column);
+            All = new[] { this };
         }
 
-        public override string ToString() => $"{File}:{Line}:{Column}: {Message}";
+        private CompileError(List<CompileError> all) : base(string.Join("\n", all))
+        {
+            (File, Line, Column, All) = (all[0].File, all[0].Line, all[0].Column, all);
+        }
+
+        /// <summary>One error for these mistakes; at the first one's place.</summary>
+        internal static CompileError Of(List<CompileError> all) => all.Count == 1 ? all[0] : new CompileError(all);
+
+        public override string ToString() => All.Count > 1 ? Message : $"{File}:{Line}:{Column}: {Message}";
     }
 
     public sealed class HttpError : Exception

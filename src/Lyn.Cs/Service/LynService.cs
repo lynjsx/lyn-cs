@@ -41,8 +41,10 @@ public static class LynService
     /// <summary>Header carrying the V3 signature (timestamp, method, path and body).</summary>
     public const string HeaderV3 = "X-Lyn-Service-Sig-V3";
 
+    private const int TimeoutSeconds = 10;
+
     // No redirects: a signed call must never be forwarded somewhere else with its headers
-    private static readonly HttpClient Http = Lyn.Util.OutboundHttp.Create(TimeSpan.FromSeconds(10));
+    private static readonly HttpClient Http = Lyn.Util.OutboundHttp.Create(TimeSpan.FromSeconds(TimeoutSeconds));
     private static readonly ConcurrentDictionary<string, Target> Registry = new(StringComparer.Ordinal);
     private static readonly ConcurrentDictionary<string, long> Seen = new(StringComparer.Ordinal);
     private const int MaxSeen = 100_000;
@@ -71,6 +73,15 @@ public static class LynService
 
     public static Dictionary<string, string> Services() =>
         Registry.ToDictionary(kv => kv.Key, kv => string.Join(",", kv.Value.BaseUrls), StringComparer.Ordinal);
+
+    /// <summary>This node's own name in the mesh: LYN_SERVICE, or "app".</summary>
+    public static string SelfName() => LynEnv.Get("LYN_SERVICE")?.Trim() is { Length: > 0 } name ? name : "app";
+
+    /// <summary>The registered services as Studio lists them, by name; never their secrets.</summary>
+    internal static List<(string Name, List<string> Urls, bool Signed, int TimeoutSeconds)> Describe() =>
+        Registry.OrderBy(kv => kv.Key, StringComparer.Ordinal)
+            .Select(kv => (kv.Key, kv.Value.BaseUrls.Select(u => u + kv.Value.RpcPath).ToList(), !string.IsNullOrEmpty(kv.Value.Secret), TimeoutSeconds))
+            .ToList();
 
     public static string Sign(string body, string secret) => LynAuth.HmacHex(body, secret);
 

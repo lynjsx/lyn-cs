@@ -41,7 +41,7 @@ New to full-stack web development or new to Lyn C#? Read the guides in this orde
 | **2. Multi-Page Apps** | [Pages, Layouts & SPA Navigation](pages.md) -> [C# in the Browser](browser-stdlib.md) -> [Pre-Built UI Components](ui-components.md) | Multi-page sites with shared layouts, dynamic URLs, sortable data tables, and virtualized lists |
 | **3. Data & Security** | [Database, Migrations & ORM](database.md) -> [JSON & Multipart Endpoints](endpoints.md) -> [Auth, OAuth 2.0 PKCE, Validation & Middleware](auth-and-middleware.md) | Persistent SQLite/SQL/Postgres apps, user login, role-based guards, and REST APIs |
 | **4. Production Polish** | [Admin Console & Granular RBAC](admin.md) -> [Realtime `live()` Subscriptions](live.md) -> [Uploads & Cloud Storage](uploads-and-storage.md) -> [Durable Job Queue](queue.md) | Live collaborative dashboards, file uploads with progress bars, background jobs, and built-in admin tools |
-| **5. Scaling & Integration** | [Caching](cache.md) -> [Mail](mail.md) -> [Scheduled Tasks](schedule.md) -> [Microservices](microservices.md) -> [ASP.NET Core Integration](aspnetcore.md) | Multi-node Redis/Mercure scale-out, email notifications, cron jobs, split services, or embedding inside ASP.NET Core |
+| **5. Scaling & Integration** | [Caching](cache.md) -> [Mail](mail.md) -> [Scheduled Tasks](schedule.md) -> [Microservices](microservices.md) -> [ASP.NET Core Integration](aspnetcore.md) | A Redis cache for several servers, email notifications, cron jobs, split services, or embedding inside ASP.NET Core |
 
 ---
 
@@ -73,7 +73,7 @@ New to full-stack web development or new to Lyn C#? Read the guides in this orde
 
 ### Realtime & Scale
 
-- [Realtime `live()` Subscriptions](live.md) — live server-pushed UI updates with 1-argument auto-tracked DB queries (`live(listTasks())`) or explicit channels (`live("tasks", listTasks())`), `LiveHub` allowlists and per-user guards, ETag `304`, native SSE, and Redis/Mercure scale-out.
+- [Realtime `live()` Subscriptions](live.md) — live server-pushed UI updates with 1-argument auto-tracked DB queries (`live(listTasks())`) or explicit channels (`live("tasks", listTasks())`), `LiveHub` allowlists and per-user guards, ETag `304`, native SSE, and passing events on through Redis or Mercure.
 - [Durable Job Queue & Live Progress](queue.md) — offloading slow work to `LynQueue`, disk persistence, priority, delays, `uniqueKey` deduplication, exponential retries, dead-letter recovery, and streaming live progress bars (`job.Progress()` -> `jobProgress()`).
 - [Scheduled Tasks & Cron](schedule.md) — running recurring background work with `LynSchedule`, 5-field cron expressions, overlap prevention locks (`PreventOverlap()`), and `lyncs schedule:list` / `schedule:run`.
 - [Microservices, `--split` Mode & Events](microservices.md) — peeling domains into isolated worker processes with `[Service("billing")]`, `lyncs split:plan`, `X-Lyn-Service-Sig-V3` HMAC signing with replay protection (and the upgrade order for fleets still on V2), round-robin failover, and `LynEvents`.
@@ -103,14 +103,15 @@ Every showcase app ships inside `examples/` with full source code, **Lyn Studio*
 
 ## Anatomy of a Lyn C# Project
 
-Every Lyn C# application follows the same compact folder layout — no `webpack.config.js`, no `package.json`, and no generated `node_modules`:
+Every Lyn C# application follows the same compact folder layout as in the other Lyn ports ([Project structure and lyn.json](project-structure.md)) — no `webpack.config.js`, no `package.json`, and no generated `node_modules`:
 
 ```text
 my-app/
 ├── .env                    # Local secrets and config (never committed to Git)
-├── lyn.json                # Framework settings (title, ui, public, navigation, studio)
+├── lyn.json                # Framework settings (name, sources, navigation, database, port)
+├── app/                    # Plain C# classes compiled alongside ui/, with LynStartup.cs
+├── database/migrations/    # Migration classes
 ├── public/                 # Static assets served directly (/style.css, /logo.png)
-├── src/                    # Optional plain C# helper classes compiled alongside ui/
 └── ui/
     ├── api/                # [Route("/api/...")] JSON and multipart endpoints
     ├── components/         # Shared UI components + lyncs ui:add widgets

@@ -31,6 +31,9 @@ LynDb.Register(
     () => new LynDb.Conn("storage/analytics.sqlite", wal: true, ado: null),
     name: "analytics"
 );
+
+// The same for another database: the dialect tells Lyn Studio what it is before it is opened
+LynDb.Register(() => new LynDb.Conn(":ado:", false, OpenReports(), LynDb.SqlDialect.Postgres), "reports", LynDb.SqlDialect.Postgres);
 ```
 
 ```csharp
@@ -67,7 +70,7 @@ LynDb.ConnectAdo(conn, dialect: LynDb.SqlDialect.Postgres);                 // o
 
 The query builder, schema builder, `Migrator`, RBAC tables and `HasTable`/`Columns` (through `information_schema`) follow the dialect. The test suite checks the SQL against a fake connection, not against live servers.
 
-Inside `.lyncs` files, `db("tasks")` is a built-in shortcut for `LynDb.Table("tasks")`. To query a secondary connection, pass `connName`: `LynDb.Table("events", connName: "analytics")`.
+Inside `.lyncs` files, `db("tasks")` is a built-in shortcut for `LynDb.Table("tasks")`. To query a secondary connection, pass `connName`: `LynDb.Table("events", connName: "analytics")`. A name that isn't connected throws; the default connection never stands in for it. Lyn Studio's **Database** tab shows the tables of each connection.
 
 All requests share the connection you pass in, and a `DbConnection` can only do one thing at a time, so Lyn runs statements on it one after another. A `Transaction(...)` keeps the connection until it ends: other requests wait for it (up to 30 seconds, then `TimeoutException`), and their writes are never part of it. Use the connection only through `LynDb`, not from your own code at the same time.
 
@@ -129,6 +132,8 @@ var perCustomer = LynDb.Table("orders")
     .GroupBy("customer_id").Having("COUNT(*)", ">", 1).Get();
 LynDb.Table("stock").Upsert(rows, uniqueBy: new[] { "sku" }, update: new[] { "qty" });
 ```
+
+`Count`, `Exists` and the total of `Paginate` count the rows that `Get` would give, without `Limit` and `Offset`: after `Join` the joined rows, after `GroupBy` or `Having` the groups. `Sum`, `Avg`, `Min` and `Max` include joined rows as well; after `GroupBy` or `Having` they throw, because there is one value per group: `Select("SUM(total) AS spent")` reads them, as above.
 
 `Select` takes a column, `col AS alias`, or `COUNT|SUM|AVG|MIN|MAX(col or *) AS alias`, nothing else; `Upsert` needs a unique index on the `uniqueBy` columns.
 
@@ -245,7 +250,7 @@ var status = migrator.Status();          // [{ name, status: "applied" or "pendi
 List<string> rolled = migrator.Down(1);  // Rolls back the last 1 migration
 ```
 
-Or let `lyncs migrate` find them: any `LynDb.IMigration` class in `src/` (`lyncs make:migration create_posts_table` writes one).
+Or let `lyncs migrate` find them: any `LynDb.IMigration` class in `database/migrations/` or `app/` (`lyncs make:migration create_posts_table` writes one).
 
 ```csharp
 public sealed class M20261218093000_create_posts : LynDb.IMigration

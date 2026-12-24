@@ -36,11 +36,33 @@ public sealed class LynRequest
     /// X-Forwarded-Proto: https sent by a trusted proxy.</summary>
     public bool IsHttps { get; set; }
     public Dictionary<string, string> RouteParams { get; set; } = new(StringComparer.Ordinal);
-    public object? User { get; set; }
+
+    /// <summary>
+    /// Who is signed in: set by the app's own middleware (LynApp.SessionMiddleware). While the developer acts as another
+    /// user (Studio's "sign in as"), that user.
+    /// </summary>
+    public object? User
+    {
+        get => Impersonated ?? OwnUser;
+        set => OwnUser = value;
+    }
+
+    /// <summary>The user the browser itself is signed in as, also while Studio's "sign in as" is on.</summary>
+    internal object? OwnUser { get; private set; }
+
+    /// <summary>The account Studio's "sign in as" chose for this browser.</summary>
+    internal Dictionary<string, object?>? Impersonated { get; set; }
+
+    /// <summary>What Studio's profiler records about this request; null while it records nothing.</summary>
+    internal Studio.Profiler.Details? Trace { get; set; }
+
     public bool? ServiceVerified { get; set; }
 
     /// <summary>Set by DevServer when Content-Length is over the limit and the body was not read (answered 413).</summary>
     internal bool DeclaredBodyTooLarge { get; set; }
+
+    /// <summary>The developer at this computer asks, in development: pages load hot reload for them (LynApp sets it).</summary>
+    internal bool HotReload { get; set; }
 
     private Dictionary<string, string>? _query;
     private Dictionary<string, string>? _cookies;

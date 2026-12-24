@@ -8,7 +8,7 @@ Read this page before starting a large production system so you never hit surpri
 
 ## 1. Browser Code Subset Inside `.lyncs`
 
-Code that runs **on the server** (lowercase server functions, `[Route]` endpoints, `src/*.cs` helpers, SSR initialization before `return`) has access to the **entire .NET BCL and any NuGet package** you add to your host project.
+Code that runs **on the server** (lowercase server functions, `[Route]` endpoints, `app/*.cs` helpers, SSR initialization before `return`) has access to the **entire .NET BCL and any NuGet package** you add to your host project.
 
 Code that compiles to **browser JavaScript** (reactive JSX expressions, derived locals, and `on*` event handlers) supports a focused C# subset, listed in [browser-stdlib.md](browser-stdlib.md#1-c-syntax-supported-in-browser-code):
 - `=>` lambdas, `$"..."` (with `:N2`, `:F1`, `:D3` formats), `@"..."`, `??`, `?.`, `is null` / `is not null`, `==` / `!=`, statements (`if`, `while`, `do`, `for`, `foreach`, `switch`, `try / catch / finally`, `throw`, local functions), typed locals, casts, tuple swaps, `Math.*`, string/collection members (`.Count`, `.Length`, `.Add()`, `.Contains()`, `.Select()`, ...), `dict(...)`, `list(...)`, `new List<T> { ... }`, `new Dict { ... }`, browser DOM constructors (`FormData`, `URL`, `Date`, `WebSocket`, etc.), calls to public server functions of any `.lyncs` file (as RPCs), and the tree-shaken `__pe.cs.*` helpers.
@@ -82,7 +82,7 @@ Browser code is JavaScript, so a few C# details don't carry over. `tests/Lyn.Cs.
 | `7 / 2` (two ints) | `3` | `3.5` | `toInt(7 / 2)` or `Math.Truncate(...)` |
 | A whole-number `double` (`1e17`, `-0.0`) | `"1E+17"`, `"-0"` | `"100000000000000000"`, `"0"` | JSON can't tell `2.0` from `2`: the browser writes whole numbers as ints |
 | `decimal` (`1.10m`) | `"1.10"` | `"1.1"` | It is a `double` in the browser: format with `formatNumber(v, 2)` |
-| `long` past 2^53 (`9007199254740993`) | exact | rounded | Send big IDs as strings |
+| `long` past 2^53 (`9007199254740993`) | exact | rounded | Send big IDs as strings: `LynJson.Exact(rows)` |
 | `"a" + null + true` | `"aTrue"` | `"anulltrue"` | `$"a{x}{flag}"` or `str(x)`: interpolation and `str()` write `null` as `""` and `true` as `True` on both sides |
 | `Dictionary<int, V>` keys | `int` | `string` (`"10"`) | `keys(m)` gives strings on both sides; `m[10]` works on both |
 | `SortedDictionary` / `SortedSet` | sorted | insertion order | Sort on the server, or `sort(...)` / `sortBy(...)` the list |
@@ -98,7 +98,7 @@ Browser code is JavaScript, so a few C# details don't carry over. `tests/Lyn.Cs.
 - **`str()` of a list or dict** is its JSON (`str(list(1, 2))` is `"[1,2]"`, `str(dict("a", 1))` is `{"a":1}`), never a .NET type name.
 - **Hydration doesn't change the page.** Right after load, the browser keeps the text and attributes the server rendered (the server's `"1E+17"` stays, even though the browser would write `100000000000000000`); it renders them itself once state changes. The exception is an island whose `context()` values changed in the browser since the server rendered them (on another page of an SPA): it renders at once.
 - **`NaN` and `±Infinity`** in JSON output (state, RPC results, `LynJson.Stringify`) are written as `null`. A request with `NaN`, `Infinity` or `1e999` in it is a `400`.
-- **Integers past 2^53** (`long` IDs over 9,007,199,254,740,991) lose digits in the browser, which reads JSON numbers as doubles; the server keeps them as `long`. Send them as strings.
+- **Integers past 2^53** (`long` IDs over 9,007,199,254,740,991) lose digits in the browser, which reads JSON numbers as doubles; the server keeps them as `long`. Send them as strings: `LynJson.Exact(rows)` gives rows with those numbers as texts, and a `long` parameter takes such a text.
 
 ### Request and rendering limits
 
@@ -118,7 +118,7 @@ Render deep trees (nested comments, org charts) with a depth check of your own, 
 
 To keep `Lyn.Cs.dll` at **zero external NuGet dependencies**, `RoslynCompiler` loads `Microsoft.CodeAnalysis.CSharp.dll` (falling back to `csc.dll`) directly from the installed .NET SDK (`DOTNET_ROOT/sdk/*/Roslyn/bincore/`).
 
-- **Development & dynamic servers**: Make sure the **.NET 10 or .NET 11 SDK** is installed where `.lyncs` files are compiled at startup or during hot reload (for example use `mcr.microsoft.com/dotnet/sdk:10.0` rather than a runtime-only base image when compiling `.lyncs` files dynamically inside a container).
+- **Development & dynamic servers**: Make sure the **.NET 11 SDK** is installed where `.lyncs` files are compiled at startup or during hot reload (for example use `mcr.microsoft.com/dotnet/sdk:11.0` rather than a runtime-only base image when compiling `.lyncs` files dynamically inside a container).
 - **Which SDK is used**: when several SDKs are installed, Lyn prefers one whose major version matches the .NET runtime it is running on (an app on .NET 11 uses an `11.x` SDK), then the newest. Versions are compared as numbers, so `11.0.101` beats `9.0.300` (older builds compared them as text and could pick the wrong one).
 - **Child processes have time limits**: every outside program Lyn starts (`sqlite3`, `dotnet --list-sdks`, `csc`, `node` for `BrowserSession`, `LynSchedule.Command`) runs with a deadline. If it hangs, Lyn kills it (and anything it started) and throws a `TimeoutException` naming the program, instead of hanging your app or test run. A missing program fails with an error naming its path.
 - **Pre-checking in CI**: Run `./bin/lyncs check` and `./bin/lyncs cache` during CI builds so compile errors fail before deployment.
@@ -159,7 +159,7 @@ To keep `Lyn.Cs.dll` at **zero external NuGet dependencies**, `RoslynCompiler` l
 | **Database** | `LynDb.Connect("storage/app.sqlite", wal: true)` | `LynDb.ConnectAdo(...)` with PostgreSQL / SQL Server / MySQL |
 | **Cache** | `LynCache.MemoryStore` | `LynCache.RedisStore` (pure-C# TCP RESP2) |
 | **File Storage** | `LynStorage.LocalDisk` | `LynStorage.S3Disk` (pure-C# AWS SigV4 for S3 / R2 / MinIO) |
-| **Realtime `live()`** | Single-node `LiveHub` (ETag `304` + SSE) | `LiveHub.UseRedis(...)` or `LiveHub.UseMercure(...)` |
+| **Realtime `live()`** | Single-node `LiveHub` (ETag `304` + SSE) | [Events stay in their server process](live.md#multi-node-scale-out-transports-zero-nuget-packages): sticky sessions, or a transport of your own that receives |
 | **Job Queue** | In-memory `LynQueue` | `LynQueue.Configure("storage/queue")` + dedicated worker process |
 | **Token Revocations** | In-memory map | `LynAuth.SetTokenRevocations(new FileTokenRevocations(...))` or custom `ITokenRevocations` backed by DB/Redis |
 | **Sessions & Secrets** | Ephemeral dev secret | Set 32+ byte `LYN_APP_SECRET` (and `LYN_SERVICE_SECRET` for `--split`) |
@@ -175,7 +175,7 @@ Before deploying any Lyn C# app to public users, verify each item below:
 3. **Admin guard**: Configure `Ability`, `Guard`, `Authenticate`, or `LYN_ADMIN_PASSWORD_HASH` on `app.Admin(...)` (or call `app.DisableAdmin()` if you do not use `/_lyn/admin`).
 4. **CI verification**: Run `./bin/lyncs check --format github` and `dotnet test` in CI before building container images.
 5. **Runtime base image**: Ensure the .NET SDK is available in your container if `.lyncs` files compile dynamically at startup.
-6. **External state**: Move cache, live events, and uploads to `RedisStore`, `UseRedis`/`UseMercure`, and `S3Disk` if running more than one server instance.
+6. **External state**: Move the cache and uploads to `RedisStore` and `S3Disk` if running more than one server instance. [Live events](live.md#multi-node-scale-out-transports-zero-nuget-packages) stay in the process that sent them.
 7. **Proxy & HTTPS**: Behind a reverse proxy, set `"trusted_proxies"` so rate limits see real client IPs and Lyn knows the request came over HTTPS. Turn on `"hsts": true` once the site is HTTPS-only.
 
 ---
@@ -192,7 +192,7 @@ The `v0.1.0` release tightened many defaults. Most apps need no code changes, bu
 **Things that can throw an error or change a response**
 
 - **Short secrets are refused in production.** With a `LYN_APP_SECRET` under 32 bytes, signing or checking any session, token or signed link throws `InvalidOperationException` (it used to only warn).
-- **Production always wins.** With `LYN_ENV`/`APP_ENV`/`ASPNETCORE_ENVIRONMENT`/`DOTNET_ENVIRONMENT=production`, `Dev` and `Studio` are off even for a config made with `new LynConfig(...)` or passed to `new LynApp(...)`, so no dev error pages or exception text.
+- **Production always wins.** With `LYN_ENV`/`APP_ENV`/`ASPNETCORE_ENVIRONMENT`/`DOTNET_ENVIRONMENT=production` (or any name that isn't one of development), `Dev` and `Studio` are off even for a config made with `new LynConfig(...)` or passed to `new LynApp(...)`, so no dev error pages or exception text.
 - **Redirects stay on your site.** `Page.redirect("https://other.example/...")` now sends the user to `/` (and logs a line). Use `Page.redirectExternal(url)` when leaving on purpose, or list the host in `lyn.json` `"redirect_hosts": ["pay.example.com"]`. A backslash or control character in a redirect URL is a `400`. See [Pages](pages.md#redirecting-to-another-site-pageredirectexternal).
 - **Smaller JSON bodies.** RPC calls and JSON bodies over **1 MiB** get `413` (raise `"max_json_bytes"` if you really send more). Multipart uploads still use `"max_body_bytes"` (10 MB), but more than 1,000 parts is a `413`.
 - **Validation is stricter.** With `int`, `integer`, `numeric`, `number`, `float` or `double` in the rules, `min`/`max` compare the number: `"year": "required|int|min:1450"` now means "the year is at least 1450", not "at least 1450 characters long". A misspelt rule (`"requird"`) or a bad argument (`"min:abc"`) throws `ArgumentException` instead of silently passing.
@@ -253,7 +253,7 @@ Nothing here changes your `.lyncs` code for most apps. Check these points first:
 
 - With `FileStore` or `RedisStore`, rate limits, Admin login limits and service replay checks are shared between processes. If the store is down, signed service calls are refused.
 - `LynDb.ConnectAdo`: statements run one at a time, and a transaction keeps the connection until it ends. Code that opens a transaction and then waits for another thread using the same connection gets a `TimeoutException` after 30 seconds.
-- `LynQueue.Retry(id)` takes failed jobs only (`force: true` for one left running by a killed worker; after `LynQueue.LeaseSeconds` another worker takes it anyway). In production, browsers see `"Job failed"` instead of the exception text. 1,000 completed jobs are kept.
+- `LynQueue.Retry(id)` takes failed jobs only (`force: true` for one left running by a killed worker; after `LynQueue.LeaseSeconds` another worker takes it anyway). Browsers see `"The job failed"` instead of the exception text. 1,000 completed jobs are kept.
 - A damaged `FileTokenRevocations` file refuses tokens instead of accepting revoked ones.
 - `LynAuth.StripPassword` removes more credential columns (see [Auth](auth-and-middleware.md#what-reaches-the-browser-security)).
 - `Permissions.UpdateRole` / `UpdateUserGroup` throw for an id that doesn't exist.
@@ -282,7 +282,7 @@ Most apps need no changes. Check these points:
 - **`str()` of a list or dict is JSON** on the server (it was the .NET type name), as in the browser.
 - **`call()`'s `.status` is a string** on the server too: `"idle"` before the call runs (it was the `int` `0`).
 - **A `LynRequest` parameter on a page** is the request being answered (it was `null`). It is not sent to the browser.
-- **`lyncs serve` runs a startup class** if `src/**/*.cs` has a `LynStartup` with `public static void Configure(LynApp app)` (or the class `"bootstrap"` names in `lyn.json`). If you have such a class for another purpose, rename it.
+- **`lyncs serve` runs a startup class** if `app/**/*.cs` has a `LynStartup` with `public static void Configure(LynApp app)` (or the class `"bootstrap"` names in `lyn.json`). If you have such a class for another purpose, rename it.
 - **Components nested deeper than 256 levels** get a `500` for that request instead of ending the process.
 - **A component that reads `Page.path` only in its markup** (`{Page.path}`, `class={eq(Page.path, "/") ? "active" : ""}`) is now an island that re-renders on SPA navigation, as documented; it used to stay static. SPA navigation also brings the runtime modules the new page needs.
 
@@ -316,17 +316,52 @@ A security fix for development servers that others can reach (`--host 0.0.0.0`, 
 
 ---
 
-## 14. Upgrading: Generated Pages and `.env` Comments (v0.8.2)
+## 14. Upgrading: Standard Project Layout, Studio and Admin Console (v0.9.0)
 
-A security fix for apps with a page from `lyncs make:crud` (or the Projects page of `lyncs new --saas`), and for apps whose `.env` has a comment behind a quoted value.
+Studio, the Admin Console, the project layout and `lyn.json` are now the same as in every other Lyn port. Existing projects keep working; [Project structure](project-structure.md#upgrading-an-existing-project) says how to move one to the standard layout. What behaves differently:
 
-- **Pages of `make:crud` made by an older version stay as they are: make them again** (`--force` with the same `--fields`; delete the second migration it writes), or change their list function as below. It read every column of the table, so the browser got them all, also those the page doesn't show, such as a password's hash in a table `users`.
-
-  ```csharp
-  public List<Dict> listNotes() => LynJson.Exact(LynDb.Table("notes").Select("id", "title").OrderBy("id", "DESC").Get());
-  ```
-- **Their Delete button and update function** took ids up to 2147483647 only. For a row with a larger id, Delete asked for row 2147483647. New pages take every id a `long` holds, and say so when a row is gone or the database keeps it.
-- **`APP_ENV="production" # live` in `.env` is production.** The comment used to become part of the value, so the app ran in development, with its error pages and Studio. The same goes for every other quoted value with a comment behind it, and for a comment after a tab.
+- **`lyncs serve`** listens on port 8080 (it was 8085) unless `--port` or `"port"` says another.
+- **`lyncs migrate:rollback`** undoes the last batch: everything the last `migrate` ran. `--step=1` undoes one migration.
+- **`lyncs migrate`** records a migration under its class's whole name (`M20260101_create_notes`), and renames what 0.8 recorded without the `M`. If you go back to 0.8, its `migrate` takes those for new ones and tries to run them again.
+- **`lyn.json`**: a file that isn't a JSON object, or a wrong `"sources"` or `"bootstrap"`, stops the app. Another key with a wrong value is named and ignored.
+- **`lyncs new`** refuses a folder that already has files.
+- **The Admin Console in development** asks for a sign-in when the app has accounts (a `users` table or `LynAuth.RegisterUsers`); it offers the quick sign-in. Without accounts it opens as before.
+- **The console's and Studio's APIs** no longer convert values: a field of the wrong type is a `422`, and `allowWrite` is on only for `true`.
+- **Studio** answers visitors it refuses with `403` (it was `404`), and shows the variables of `.env` only, not the process environment's. Its **Activity** tab has the live hub, the scheduled tasks and the sent mail, which it [keeps in the cache folder](studio-lsp-testing.md#activity-live-events-scheduled-tasks-and-mail) for a day: keep `.lyn-cache/` out of git. `POST /_lyn/studio/api/live/notify` is now `live/send`.
+- **Demos of online components** run only in the system's sandbox. On Linux, install `bubblewrap`; on Windows they don't run.
+- **Hot reload** starts by itself in the browser, as these docs always said.
+- **`APP_KEY`** signs sessions when `LYN_APP_SECRET` isn't set.
+- **`Page.redirect`** and `Page.SanitizeLocalPath` refuse an address with a space or control character in front (`" /home"`); they used to trim it. Trim what comes from a form yourself.
+- **A scheduled task with a cron expression that can't be read** stops no other task any more. It never runs, and `lyncs schedule:run` names it as failed and exits with `1`.
+- **Roles and groups**: `Permissions` refuses the id of a role or group that doesn't exist, and changes everything of one call or nothing. Stored rows that name a role or group that isn't there give nobody anything, and are removed when a new one gets that id.
+- **`<textarea value={...}>`**: the server writes the value as the text of the field, so it shows without JavaScript too (it was an attribute, which browsers ignore). The browser keeps that text, and what a visitor typed before the scripts ran.
+- **Programs lyn-cs starts** (`sqlite3`, `dotnet`, `node`, scheduled commands) are looked for on `PATH` first. A file with such a name in the project's own folder used to be started instead; write `./name` to start that one. `sqlite3` is never taken from the project's folder.
+- **Error details** (message, source code, paths, stack) go only to a visitor [at this computer](studio-lsp-testing.md#who-counts-as-this-computer) in development, on pages and in the JSON of server functions. Someone who opens your development server from elsewhere gets a plain error. Passwords and keys in a message are masked for you too.
+- **Errors name the line of the statement or element** in the `.lyncs` file, also inside markup and in the terminal (`ui/pages/index.lyncs:12: ...`), and several broken files are reported together.
+- **The Admin Console stays closed while its accounts can't be read**: pages answer `403` with the reason, the API `503`. `LYN_ADMIN_PASSWORD`, a `Guard` or `Authenticate` of your own and `RequireLogin = false` go on working.
+- **`custom`, `form`, `action` and `import` panels** never load by themselves in the console, `AutoLoad = "true"` included: they have a button.
+- **OAuth sign-in** refuses a profile without an id (missing, empty, or not a string or number).
+- **An account whose `id` is empty** has no roles or permissions of its own; it could get those of another account.
+- **An environment name Lyn doesn't know is production**: `APP_ENV=staging`, or a typo such as `producton`, used to run with the development tools open. Development is `local`, `development`, `dev`, `test` or `testing`; one line in the terminal names anything else. The same goes for `LYN_ENV`, `ASPNETCORE_ENVIRONMENT` and `DOTNET_ENVIRONMENT`.
+- **A comment behind a quoted value of `.env`** (`APP_ENV="production" # live`) is no longer part of the value. With such a line the app ran in development.
+- **A failed job** says `"The job failed"` to pages in development too (in production it was `"Job failed"`), unless it threw an `HttpError` or `ValidationError`, which are written for visitors.
+- **Pages of `lyncs make:crud`** for an existing table leave out columns that hold secrets or decide who may do what (`password_hash`, `api_key`, `role`, `is_admin` ...), and their functions ask only for the columns the page shows. **Make pages that an older version generated again** (`--force`), or add `.Select("id", "name", ...)` to their queries: they send every column of a row to the browser, a password's hash included, though the page doesn't show it. The old pages also change or delete the wrong row when ids are larger than 9007199254740991, because a browser rounds them; new ones don't.
+- **`<meta name="lyn-permissions">`** is only in pages whose browser code asks for a permission (`isAllowed()`, or `permission=""` on something that changes). It was in every page, which asked the database for it. A script of your own that reads it needs such markup on the page.
+- **`Insert()`** returns `0` when a trigger left the row out; it was the id of another row.
+- **A job whose end couldn't be written** (disk full, folder away for a moment) is written when the folder is there again; it used to run a second time.
+- **Validation**: a line break at the end of a value no longer passes `email`, `url`, `int`, `numeric` or a `regex` that ends in `$`. Trim what comes from a form, or allow it in the expression.
+- **`Execute`, `Update` and `Delete`** on the `sqlite3` driver return how many rows the statement changed, `0` included.
+- **A failing migration's message** begins with the migration's name.
+- **Scheduled tasks**: a time (`DailyAt("noon")`) or time zone that can't be read stops that task, not the app. The task shows its problem in Studio, `schedule:list` and the log.
+- **Live events are numbered by the clock**, so a browser that was connected before a restart gets the ones after it. Don't expect the first event to be number 1.
+- **`<select value={...}>`**: the server marks the option of that value, so the right one shows before the scripts run. `true` as the value of a `<select>` or `<textarea>` is `1`, as in the browser.
+- **What a visitor types before the scripts have run** stays in inputs inside a block that the browser updates, as it did elsewhere.
+- **Headers and cookies**: a character outside ASCII is sent percent-encoded (`/č` as `/%C4%8D`), in redirects and everywhere else. On Kestrel it used to become `?`.
+- **Studio's profiler and error pages hide more**: passwords bound in more forms of SQL, numbers sent under a secret's name, and tokens in an address that is part of another address.
+- **Source files may also end in `.lcs`** ([File extensions](project-structure.md#file-extensions)). A `.lcs` file under a source folder that was ignored before is compiled now.
+- **Two layouts or two 404 pages in one folder, and two page files for one address** (`about.lyncs` and `about/index.lyncs`, or `[id].lyncs` and `[slug].lyncs` side by side) are an error that names both files. Until now one of them was never shown.
+- **`ui:add` and `make:*`** work in an app that has an error in another file.
+- **`lyn.json`**: a key that is almost a setting (`"compnents"`) is named, with the one it may stand for.
 
 ---
 
@@ -339,7 +374,7 @@ That is expected once: tokens from older builds have no purpose and are refused.
 Both `LynAuth.Secret()` and `app.Admin()` intentionally **fail closed** when `LYN_ENV=production` / `--prod` is active. Set a `LYN_APP_SECRET` of at least 32 bytes (for example the output of `openssl rand -hex 32`) and configure `AdminPanel.Config` (`Ability`, `Guard`, `Authenticate`, or `LYN_ADMIN_PASSWORD_HASH`) in your deployment environment variables.
 
 **Keeping `MemoryStore` when scaling to 2+ web servers**
-Each server has its own RAM, so `MemoryStore` and in-memory `LynQueue` are not shared between replicas. Switch to `RedisStore`, `UseRedis`/`UseMercure`, and `S3Disk` before running multiple web nodes behind a load balancer.
+Each server has its own RAM, so `MemoryStore` and in-memory `LynQueue` are not shared between replicas. Switch to `RedisStore` and `S3Disk`, and keep each browser on one server if pages use `live()`, before running multiple web nodes behind a load balancer.
 
 ---
 

@@ -43,9 +43,10 @@ public sealed class FakeAdoConnection : DbConnection
         public override void Rollback() => conn.Log.Add(("ROLLBACK", new()));
     }
 
-    private sealed class FakeCmd(FakeAdoConnection conn) : DbCommand
+    /// <summary>A command with parameters and nothing else: what the test connections share.</summary>
+    public abstract class CommandBase : DbCommand
     {
-        private readonly FakeParams _params = new();
+        protected FakeParams Params { get; } = new();
         [System.Diagnostics.CodeAnalysis.AllowNull]
         public override string CommandText { get; set; } = "";
         public override int CommandTimeout { get; set; }
@@ -53,13 +54,16 @@ public sealed class FakeAdoConnection : DbConnection
         public override bool DesignTimeVisible { get; set; }
         public override UpdateRowSource UpdatedRowSource { get; set; }
         protected override DbConnection? DbConnection { get; set; }
-        protected override DbParameterCollection DbParameterCollection => _params;
+        protected override DbParameterCollection DbParameterCollection => Params;
         protected override DbTransaction? DbTransaction { get; set; }
         public override void Cancel() { }
         public override void Prepare() { }
         protected override DbParameter CreateDbParameter() => new FakeParam();
+    }
 
-        private void Record() => conn.Log.Add((CommandText, _params.Items.Select(p => p.Value is DBNull ? null : p.Value).ToList()));
+    private sealed class FakeCmd(FakeAdoConnection conn) : CommandBase
+    {
+        private void Record() => conn.Log.Add((CommandText, Params.Items.Select(p => p.Value is DBNull ? null : p.Value).ToList()));
         public override int ExecuteNonQuery() { Record(); return 1; }
         public override object? ExecuteScalar() { Record(); return null; }
         protected override DbDataReader ExecuteDbDataReader(CommandBehavior behavior)
@@ -84,7 +88,7 @@ public sealed class FakeAdoConnection : DbConnection
         public override void ResetDbType() { }
     }
 
-    private sealed class FakeParams : DbParameterCollection
+    public sealed class FakeParams : DbParameterCollection
     {
         public readonly List<DbParameter> Items = new();
         public override int Count => Items.Count;

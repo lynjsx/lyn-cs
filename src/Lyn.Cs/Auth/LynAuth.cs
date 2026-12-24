@@ -247,6 +247,28 @@ public static class LynAuth
         return clean;
     }
 
+    /// <summary>As <see cref="Attempt"/>, for the Admin Console's one field: an account by its email in any case, or by its username.</summary>
+    internal static Dictionary<string, object?>? AttemptByEmailOrUsername(string identifier, string password)
+    {
+        var registered = RegisteredUsersRaw();
+        bool Registered(string column) => registered.Any(u => string.Equals(u.GetValueOrDefault(column)?.ToString(), identifier, StringComparison.OrdinalIgnoreCase));
+        var inTable = new List<(string Column, string Value)>();
+        if (LynDb.HasConnection() && LynDb.HasTable(TableName))
+        {
+            var columns = LynDb.Connection().ColumnDetails(TableName).Select(c => c.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            foreach (string column in new[] { "email", "username" }.Where(columns.Contains))
+                foreach (string value in new[] { identifier, identifier.ToLowerInvariant() }.Distinct()) inTable.Add((column, value));
+            foreach (var (column, value) in inTable)
+                if (LynDb.Table(TableName).Where(column, value).Exists()) return Attempt(value, password, column);
+            if (!columns.Contains("email") && !Registered("email") && !Registered("username")) // (Attempt would ask for the column)
+            {
+                DummyVerify(password);
+                return null;
+            }
+        }
+        return Attempt(identifier, password, !Registered("email") && Registered("username") ? "username" : "email");
+    }
+
     private static readonly Lazy<string> DummyHashValue = new(() => HashPassword("lyn-dummy-timing-password"));
 
     /// <summary>Runs a password check against a dummy hash at the default cost (for unknown accounts).</summary>
@@ -306,20 +328,46 @@ public static class LynAuth
             throw new LynErrors.HttpError("Forbidden", 403);
     }
 
+    /// <summary>Whether the app has a table of accounts. A database that doesn't answer is an error, not "no".</summary>
+    internal static bool HasTable() => LynDb.HasConnection() && LynDb.Connection().TableIsThere(TableName);
+
+    /// <summary>The first accounts of the app, without their passwords. Throws when its database can't be read.</summary>
     public static List<Dictionary<string, object?>> ImpersonatableAccounts(int limit = 50)
     {
         int cap = limit <= 0 ? 50 : limit;
         List<Dictionary<string, object?>>? raw = null;
         if (_accountsResolver is not null) raw = _accountsResolver();
-        else if (LynDb.HasConnection() && LynDb.HasTable(TableName))
-        {
-            try { raw = LynDb.Table(TableName).Limit(cap).Get(); } catch { /* ignore */ }
-        }
+        else if (HasTable()) raw = LynDb.Table(TableName).Limit(cap).Get();
         if ((raw is null || raw.Count == 0) && RegisteredUsers.Count > 0)
             raw = RegisteredUsersRaw();
         if (raw is null) return new List<Dictionary<string, object?>>();
         return raw.Take(cap).Select(StripPassword).ToList();
     }
+
+    /// <summary>The accounts with one of these roles (any case), without their passwords: asked for by role, so that customers in front of them don't hide them.</summary>
+    internal static List<Dictionary<string, object?>> AccountsWithRole(IReadOnlyCollection<string> roles, int limit)
+    {
+        var rows = ImpersonatableAccounts(_accountsResolver is null ? limit : int.MaxValue);
+        if (_accountsResolver is null && HasColumn("role"))
+        {
+            var written = roles.SelectMany(r => new[] { r, r.ToUpperInvariant(), char.ToUpperInvariant(r[0]) + r[1..] }).Distinct();
+            rows.AddRange(LynDb.Table(TableName).WhereIn("role", written).Limit(limit).Get().Select(StripPassword));
+        }
+        return rows.Where(a => roles.Contains(a.GetValueOrDefault("role")?.ToString()?.Trim() ?? "", StringComparer.OrdinalIgnoreCase))
+            .DistinctBy(a => Convert.ToString(IdOf(a), System.Globalization.CultureInfo.InvariantCulture)).Take(limit).ToList();
+    }
+
+    /// <summary>The account with this address (any case), however many there are; null when nobody has it.</summary>
+    internal static Dictionary<string, object?>? AccountByEmail(string email)
+    {
+        bool Has(Dictionary<string, object?> a) => string.Equals(a.GetValueOrDefault("email")?.ToString(), email, StringComparison.OrdinalIgnoreCase);
+        if (_accountsResolver is null && HasColumn("email"))
+            foreach (string value in new[] { email, email.ToLowerInvariant() }.Distinct())
+                if (LynDb.Table(TableName).Where("email", value).First() is { } row) return StripPassword(row);
+        return ImpersonatableAccounts(_accountsResolver is null ? 1000 : int.MaxValue).FirstOrDefault(Has);
+    }
+
+    private static bool HasColumn(string name) => HasTable() && LynDb.Connection().ColumnDetails(TableName).Any(c => c.Name == name);
 
     public static Dictionary<string, object?> StripPassword(Dictionary<string, object?>? row)
     {
@@ -346,15 +394,48 @@ public static class LynAuth
         || key.EndsWith("_hash", StringComparison.OrdinalIgnoreCase)
         || key.EndsWith("_secret", StringComparison.OrdinalIgnoreCase);
 
+    /// <summary>
+    /// The id of a user: what is in <see cref="IdColumn"/>, or "id" when the user has no such field. One that has it with nothing
+    /// in it has no id: "id" is something else in that app, and could be another account's.
+    /// </summary>
+    internal static object? IdOf(object user) => Permissions.HasField(user, IdColumn, out object? id) ? id : Permissions.ExtractField(user, "id");
+
+    /// <summary>The account with its id as "id" too, whatever the app calls that column: Lyn's pages look for it there.</summary>
+    internal static Dictionary<string, object?> WithId(Dictionary<string, object?> account) =>
+        IdOf(account) is var id && !Equals(id, account.GetValueOrDefault("id")) ? new(account, StringComparer.Ordinal) { ["id"] = id } : account;
+
+    internal static bool HasAccountsResolver => _accountsResolver is not null;
+
     /// <summary>The stored row of an account, password included; null when there is none.</summary>
-    internal static Dictionary<string, object?>? StoredAccount(string id)
+    internal static Dictionary<string, object?>? StoredAccount(string id) =>
+        AccountRow(id) ?? RegisteredUsersRaw().FirstOrDefault(u => SameId(u, id));
+
+    /// <summary>The account with this id, from the accounts resolver, the users table or the registered users, without its
+    /// password; null when none has it.</summary>
+    internal static Dictionary<string, object?>? FindAccount(string id)
     {
-        if (LynDb.HasConnection() && LynDb.HasTable(TableName))
+        var known = _accountsResolver?.Invoke().FirstOrDefault(u => SameId(u, id)) ?? StoredAccount(id);
+        return known is null ? null : StripPassword(known);
+    }
+
+    // As texts: "7x" is no account 7, which MySQL takes it for
+    internal static bool SameId(Dictionary<string, object?> row, string id) =>
+        id.Length > 0 && string.Equals(Convert.ToString(row.GetValueOrDefault(IdColumn), System.Globalization.CultureInfo.InvariantCulture), id, StringComparison.Ordinal);
+
+    private static Dictionary<string, object?>? AccountRow(string id)
+    {
+        if (id.Length == 0 || !LynDb.HasConnection() || !LynDb.HasTable(TableName)) return null;
+        // PostgreSQL compares a number column with numbers only, a text column with texts and a uuid column with uuids
+        bool number = long.TryParse(id, out long n) && n.ToString(System.Globalization.CultureInfo.InvariantCulture) == id;
+        foreach (object key in number ? new object[] { n, id } : Guid.TryParseExact(id, "D", out var guid) ? new object[] { guid, id } : new object[] { id })
         {
-            var row = LynDb.Table(TableName).Where(IdColumn, id).First();
-            if (row is not null) return row;
+            try
+            {
+                if (LynDb.Table(TableName).Where(IdColumn, key).First() is { } row && SameId(row, id)) return row;
+            }
+            catch (System.Data.Common.DbException) { /* the other type */ }
         }
-        return RegisteredUsersRaw().FirstOrDefault(u => string.Equals(u.GetValueOrDefault(IdColumn)?.ToString(), id, StringComparison.Ordinal));
+        return null;
     }
 
     /// <summary>Changes when the account's password does; says nothing about it without the app secret.</summary>
@@ -364,27 +445,33 @@ public static class LynAuth
         return HmacHex("password-fingerprint:" + stored, Secret())[..32];
     }
 
+    /// <summary>Whether a key to sign with is configured: SetSecret, LYN_APP_SECRET or APP_KEY.</summary>
+    internal static bool HasSecret() => !string.IsNullOrEmpty(_secret) || !string.IsNullOrEmpty(LynEnv.Get("LYN_APP_SECRET")) || !string.IsNullOrEmpty(LynEnv.Get("APP_KEY"));
+
     public static string Secret()
     {
         string? s = _secret;
-        if (string.IsNullOrEmpty(s)) s = LynEnv.Get("LYN_APP_SECRET");
+        string name = "LYN_APP_SECRET";
+        if (string.IsNullOrEmpty(s)) s = LynEnv.Get(name);
+        // The name of lyn new's .env, the same in every Lyn port
+        if (string.IsNullOrEmpty(s)) s = LynEnv.Get(name = "APP_KEY");
         if (!string.IsNullOrEmpty(s))
         {
             if (Encoding.UTF8.GetByteCount(s) < 32)
             {
                 // A short key can be guessed offline from any signed token: refuse it where it matters
                 if (LynConfig.IsProductionEnv())
-                    throw new InvalidOperationException("LYN_APP_SECRET must be at least 32 bytes in production: refusing to sign or verify with a short key");
+                    throw new InvalidOperationException($"{name} must be at least 32 bytes in production: refusing to sign or verify with a short key");
                 if (!_warnedShort)
                 {
                     _warnedShort = true;
-                    Console.Error.WriteLine("[lyn] WARNING: LYN_APP_SECRET is shorter than 32 bytes; use a long random value.");
+                    Console.Error.WriteLine($"[lyn] WARNING: {name} is shorter than 32 bytes; use a long random value.");
                 }
             }
             return s;
         }
         if (LynConfig.IsProductionEnv())
-            throw new InvalidOperationException("LYN_APP_SECRET must be set in production: refusing to sign or verify sessions without it");
+            throw new InvalidOperationException("LYN_APP_SECRET (or APP_KEY) must be set in production: refusing to sign or verify sessions without it");
 
         lock (SecretLock)
         {
@@ -392,7 +479,7 @@ public static class LynAuth
             if (!_warnedDefault)
             {
                 _warnedDefault = true;
-                Console.Error.WriteLine("[lyn] WARNING: LYN_APP_SECRET is not set; using a random per-process key (sessions end on restart).");
+                Console.Error.WriteLine("[lyn] WARNING: neither LYN_APP_SECRET nor APP_KEY is set; using a random per-process key (sessions end on restart).");
             }
             return _devSecret;
         }
@@ -573,7 +660,7 @@ public static class LynAuth
 
     private static bool IsUserRevoked(Dictionary<string, object?> claims)
     {
-        string? uid = (claims.GetValueOrDefault(IdColumn) ?? claims.GetValueOrDefault("id"))?.ToString()?.Trim();
+        string? uid = IdOf(claims)?.ToString()?.Trim();
         if (string.IsNullOrEmpty(uid)) return false;
         long at = MemUserRevocations.GetValueOrDefault(uid);
         if (_tokenRevocations is IUserTokenRevocations store) at = Math.Max(at, store.UserRevokedAt(uid));
@@ -712,13 +799,22 @@ public static class LynAuth
         catch (Exception) { throw new InvalidOperationException("OAuth user profile response was not valid JSON"); }
 
         var (email, unverified) = OAuthEmails(provider, raw, access);
-        string id = Convert.ToString(raw.GetValueOrDefault("sub") ?? raw.GetValueOrDefault("id"), System.Globalization.CultureInfo.InvariantCulture) ?? "";
+        string id = OAuthId(raw.GetValueOrDefault("sub") ?? raw.GetValueOrDefault("id"));
         string? name = FirstString(raw, "name", "displayName", "global_name", "username", "login");
         string? avatar = provider.Name == "discord" && raw.GetValueOrDefault("avatar") is string av && av.Length > 0 && id.Length > 0
             ? $"https://cdn.discordapp.com/avatars/{id}/{av}.png"
             : FirstString(raw, "avatar_url", "picture", "avatar");
         return new OAuthUser(provider.Name, id, email, unverified, name, avatar, access, refresh, expiresIn, raw);
     }
+
+    /// <summary>The app knows the person by it: with anything else than a text or a whole number, two people could be one.</summary>
+    internal static string OAuthId(object? id) => id switch
+    {
+        string text when text.Trim().Length > 0 => text,
+        int or long or ulong or System.Numerics.BigInteger => Convert.ToString(id, System.Globalization.CultureInfo.InvariantCulture)!,
+        decimal n when n == decimal.Truncate(n) => n.ToString("0", System.Globalization.CultureInfo.InvariantCulture),
+        _ => throw new InvalidOperationException("OAuth user profile has no id: sign-in refused")
+    };
 
     private static void ThrowOnProviderError(Lyn.Http.LynRequest req)
     {

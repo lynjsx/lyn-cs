@@ -1,9 +1,14 @@
 {
-  "title": "TaskBoard — Lyn C# Showcase",
-  "ui": "ui",
+  "name": "TaskBoard",
+  "sources": {
+    "ui": ""
+  },
+  "pages": "ui/pages",
+  "components": "ui/components",
+  "extension": "lyncs",
   "public": "public",
   "cache": ".lyn-cache",
   "navigation": "spa",
-  "dev": true,
-  "studio": true
+  "migrations": "database/migrations",
+  "port": 8080
 }

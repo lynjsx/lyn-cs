@@ -1,15 +1,18 @@
 #!/usr/bin/env bash
 # Runs the full test suite with coverlet and reports the line coverage of the library (src/Lyn.Cs). Fails when it is
-# under MIN_LINE. CI runs it on every push.
+# under MIN_LINE, or when that of Studio, the Admin Console and the project format is under MIN_TOOLS. CI runs it on
+# every push.
 #
 #   bin/coverage           tests, report (coverage/coverage.cobertura.xml) and check
 #
 # coverlet.console is a tool for this script only, pinned in .config/dotnet-tools.json (dotnet tool restore); it is no
-# dependency of Lyn C#. The minimum is just under what the tests reach: when a change brings it down, test the new code;
+# dependency of Lyn C#. Each minimum is just under what the tests reach: when a change brings it down, test the new code;
 # raise it when the number goes up.
 set -euo pipefail
 
-MIN_LINE=83 # the whole library, in percent of lines
+MIN_LINE=92.5 # the whole library, in percent of lines
+MIN_TOOLS=97.2 # Studio, the schedule, the Admin Console, lyn.json and lyncs new, the UI kit and its generator (TOOLS below)
+TOOLS='^(Studio/|Admin/|Ui/|LynStudio|LynConfig|AdminMetadata|Permissions|LynProject|Cli/AppScaffold|Db/LynDb\.Studio|Http/LocalVisitor|Schedule/)'
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
@@ -27,3 +30,21 @@ dotnet coverlet "$DLL" --target dotnet --targetargs "$DLL" \
   --include '[Lyn.Cs]*' --exclude-by-file '**/obj/**' \
   --format cobertura --output "$OUT/coverage.cobertura.xml" \
   --threshold "$MIN_LINE" --threshold-type line --threshold-stat total
+
+python3 - "$OUT/coverage.cobertura.xml" "$TOOLS" "$MIN_TOOLS" <<'PY'
+import re, sys, xml.etree.ElementTree as xml
+report, tools, minimum = sys.argv[1], re.compile(sys.argv[2]), float(sys.argv[3])
+files = {}
+for c in xml.parse(report).iter("class"):
+    name = re.sub(r".*src/Lyn\.Cs/", "", c.get("filename").replace("\\", "/"))
+    if not tools.match(name): continue
+    for line in c.iter("line"):
+        lines = files.setdefault(name, {})
+        lines[line.get("number")] = lines.get(line.get("number"), False) or line.get("hits") != "0"
+covered, total = sum(sum(f.values()) for f in files.values()), sum(len(f) for f in files.values())
+print("Studio, Admin Console and project format:")
+for name, f in sorted(files.items()): print(f"  {100 * sum(f.values()) / len(f):6.2f}%  {name}")
+percent = 100 * covered / total
+print(f"  {percent:6.2f}%  together ({covered} of {total} lines; at least {minimum:g}%)")
+sys.exit(percent < minimum)
+PY

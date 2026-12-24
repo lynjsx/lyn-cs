@@ -56,11 +56,22 @@ public static class LocalVisitorTests
         new[] { "Host", "localhost", "Forwarded", "for=127.0.0.1, for=\"[2001:db8::7]:4711\";proto=https" },
         new[] { "Host", "localhost", "Forwarded", "For=203.0.113.9;Proto=https" },
         new[] { "Host", "localhost", "Forwarded", "for=_hidden" },
+        new[] { "Host", "localhost", "Forwarded", "for=127.0.0.1;host=" + Name },
+        new[] { "Host", "localhost", "Forwarded", "for=127.0.0.1;Host = \"" + Name + ":443\";proto=https" },
+        new[] { "Host", "localhost", "Forwarded", "for=127.0.0.1;host=localhost, for=127.0.0.1;host=localhost@" + Name },
         new[] { "Host", "localhost", "Forwarded", "for=\"127.0.0.1:, for=\"203.0.113.9:4711\";host=\"localhost:8085\"" },
         new[] { "Host", "localhost", "Forwarded", "for=\"127.0.0.1:, for=203.0.113.9" },
         new[] { "Host", "localhost", "Forwarded", "for=127.0.0.1 for=203.0.113.9;proto=https" },
         new[] { "Host", "localhost", "Forwarded", "for=\"127.0.0.1\"203.0.113.9" },
         new[] { "Host", "localhost", "Forwarded", "proto=https" },
+        // The proxy's own part, behind something of the visitor's that isn't a pair
+        new[] { "Host", "localhost", "Forwarded", "for=127.0.0.1;proto=https for=203.0.113.9" },
+        new[] { "Host", "localhost", "Forwarded", "for=127.0.0.1;proto=\"https, for=203.0.113.9" },
+        new[] { "Host", "localhost", "Forwarded", "for=127.0.0.1;x, for=127.0.0.1" },
+        new[] { "Host", "localhost", "Forwarded", "for=127.0.0.1;by=\"a\\\", for=203.0.113.9;proto=\"" },
+        new[] { "Host", "localhost", "Forwarded", "for=127.0.0.1;for=" },
+        new[] { "Host", "localhost", "Forwarded", "for=127.0.0.1;for=\"\"" },
+        new[] { "Host", "localhost", "Forwarded", "for=127.0.0.1;host=\"[::1].evil.example\"" },
         new[] { "Host", "localhost", "X-Forwarded-Host", Name },
         new[] { "Host", "localhost", "X-Forwarded-Host", "localhost, " + Name },
         // Left by ASP.NET Core's forwarded-headers middleware, which has replaced the address and the Host
@@ -76,6 +87,7 @@ public static class LocalVisitorTests
         new[] { "Host", "app.localhost" },
         // Behind a proxy on this computer that says so
         new[] { "Host", "localhost:8085", "X-Forwarded-For", "127.0.0.1", "X-Forwarded-Host", "localhost:8085", "X-Forwarded-Proto", "http" },
+        new[] { "Host", "localhost:8085", "Forwarded", "for=127.0.0.1;host=\"localhost:8085\";proto=http" },
         new[] { "Host", "localhost", "Forwarded", "for=\"[::1]:4711\";proto=http", "X-Real-IP", "::1", "Via", "1.1 Caddy" },
         new[] { "Host", "localhost", "Forwarded", "proto=http ; for = \"127.0.0.1\" , For=127.0.0.1 ;by=\"203.0.113.1\"" },
         new[] { "Host", "localhost", "X-Forwarded-For", "127.0.0.1, , ::1, ::ffff:127.0.0.1", "X-Forwarded-Host", " , localhost" },
@@ -112,7 +124,7 @@ public static class LocalVisitorTests
     private static bool Offered(LynApp app, string[] headers)
     {
         string page = app.Handle(Request("/_lyn/admin/login", null, "127.0.0.1", headers)).Body();
-        return page.Contains("maya@example.com") || page.Contains("Quick Admin Sign-In");
+        return page.Contains("maya@example.com");
     }
 
     private static void Refused(LynApp app, string[] headers, string why)
@@ -206,10 +218,10 @@ public static class LocalVisitorTests
                 var to = NewApp(c => { if (allowed) c.StudioHosts = new List<string> { Name, "myapp.test" }; });
                 foreach (var headers in Tunnels)
                 {
-                    foreach (string path in new[] { Studio, StudioPage, Hmr }) AssertEqual(404, Status(to, path, headers), $"{path} for {Said(headers)}");
-                    AssertEqual(401, Status(to, Schema, headers), "the console for " + Said(headers));
-                    AssertEqual(302, Status(to, ConsolePage, headers), "the console's page for " + Said(headers));
-                    AssertEqual(404, to.Handle(Request("/_lyn/studio/api/env/reveal", "{\"key\":\"LYN_APP_SECRET\"}", "127.0.0.1", headers)).Status, "secrets for " + Said(headers));
+                    AssertEqual(404, Status(to, Hmr, headers), "hot reload for " + Said(headers));
+                    foreach (string path in new[] { Studio, StudioPage, Schema, ConsolePage, ConsolePage + "/login" })
+                        AssertEqual(403, Status(to, path, headers), $"{path} for {Said(headers)}");
+                    AssertEqual(403, to.Handle(Request("/_lyn/studio/api/env/reveal", "{\"key\":\"LYN_APP_SECRET\"}", "127.0.0.1", headers)).Status, "secrets for " + Said(headers));
                 }
                 if (allowed)
                     foreach (string path in new[] { Studio, Hmr, Schema })
@@ -243,10 +255,10 @@ public static class LocalVisitorTests
             {
                 string[] headers = { "Host", "localhost", "X-Forwarded-For", claimed, "X-Real-IP", "127.0.0.1" };
                 var req = Request(Studio, null, "192.168.1.20", headers);
-                AssertEqual(404, app.Handle(req).Status, "Studio for a trusted proxy that writes " + claimed);
+                AssertEqual(403, app.Handle(req).Status, "Studio for a trusted proxy that writes " + claimed);
                 AssertTrue(LynApp.IsLoopback(req.ClientIp) && req.RemoteAddr == "192.168.1.20", "(the client's address does come from the header)");
                 AssertEqual(404, app.Handle(Request(Hmr, null, "192.168.1.20", headers)).Status, "hot reload");
-                AssertEqual(401, app.Handle(Request(Schema, null, "192.168.1.20", headers)).Status, "the console");
+                AssertEqual(403, app.Handle(Request(Schema, null, "192.168.1.20", headers)).Status, "the console");
                 AssertEqual(403, app.Handle(Request(DevLogin, "{\"id\":\"1\"}", "192.168.1.20", headers)).Status, "quick sign-in");
             }
             AssertEqual(200, Status(app, Studio, "Host", "localhost", "X-Forwarded-For", "127.0.0.1:4711"), "a local proxy that is trusted and sends a port");
@@ -254,8 +266,8 @@ public static class LocalVisitorTests
             // Middleware that puts what a header of its own says in RemoteAddr
             var own = NewApp();
             own.Use((req, next) => { if (req.Header("x-visitor") is { } v) req.RemoteAddr = v; return next(req); });
-            AssertEqual(404, own.Handle(Request(Studio, null, "192.168.1.20", "Host", "localhost", "X-Visitor", "127.0.0.1")).Status, "claimed by someone on the network");
-            AssertEqual(404, own.Handle(Request(Studio, null, "127.0.0.1", "Host", "localhost", "X-Visitor", "203.0.113.9")).Status, "said by a proxy here");
+            AssertEqual(403, own.Handle(Request(Studio, null, "192.168.1.20", "Host", "localhost", "X-Visitor", "127.0.0.1")).Status, "claimed by someone on the network");
+            AssertEqual(403, own.Handle(Request(Studio, null, "127.0.0.1", "Host", "localhost", "X-Visitor", "203.0.113.9")).Status, "said by a proxy here");
             AssertEqual(200, own.Handle(Request(Studio, null, "127.0.0.1", "Host", "localhost")).Status);
         });
 
@@ -265,9 +277,9 @@ public static class LocalVisitorTests
             AssertEqual("unknown", Request("/", null, null, Here[0]).RemoteAddr);
             foreach (string? peer in new[] { null, "", "unknown" })
             {
-                AssertEqual(404, app.Handle(Request(Studio, null, peer, Here[0])).Status, $"Studio for '{peer}'");
+                AssertEqual(403, app.Handle(Request(Studio, null, peer, Here[0])).Status, $"Studio for '{peer}'");
                 AssertEqual(404, app.Handle(Request(Hmr, null, peer, Here[0])).Status, $"hot reload for '{peer}'");
-                AssertEqual(401, app.Handle(Request(Schema, null, peer, Here[0])).Status, $"the console for '{peer}'");
+                AssertEqual(403, app.Handle(Request(Schema, null, peer, Here[0])).Status, $"the console for '{peer}'");
                 AssertEqual(200, app.Handle(Request("/", null, peer, Here[0])).Status, $"the app for '{peer}'");
             }
         });
@@ -299,7 +311,9 @@ public static class LocalVisitorTests
                 AssertEqual(401, Status(app, Schema, Here[0]), key + " is asked for, also in the console every app has in development");
                 foreach (bool? login in new bool?[] { null, false })
                     AssertEqual(login is null ? 401 : 200, Status(NewApp().Admin(new AdminPanel.Config { AllowLoopbackDev = true, RequireLogin = login }), Schema, Here[0]), $"{key} with RequireLogin = {login}");
-                // The password itself works through the tunnel
+                // The password itself works through the tunnel, once its name is allowed: any other name may be another site's
+                AssertEqual(403, app.Handle(Request(Login, "{\"email\":\"admin\",\"password\":\"supersecret\"}", "127.0.0.1", Tunnels[0])).Status, key + " under a name that isn't allowed");
+                LynEnv.Set("LYN_ADMIN_HOSTS", Name);
                 AdminPanel.ClearRateLimits();
                 var res = app.Handle(Request(Login, "{\"email\":\"admin\",\"password\":\"supersecret\"}", "127.0.0.1", Tunnels[0]));
                 AssertEqual(200, Status(app, Schema, Tunnels[0].Concat(new[] { "Cookie", CookieOf(res) }).ToArray()), key + " through a tunnel");
@@ -324,10 +338,10 @@ public static class LocalVisitorTests
             foreach (var headers in Tunnels)
             {
                 string[] with = headers.Concat(new[] { "Cookie", cookie }).ToArray();
-                AssertEqual(401, Status(app, Schema, with), "its cookie used elsewhere: " + Said(headers));
+                AssertEqual(403, Status(app, Schema, with), "its cookie used elsewhere: " + Said(headers));
                 AssertTrue(app.AdminPanel.ResolveAdminSessionUser(Request("/", null, "127.0.0.1", with)) is null, "nor is it anybody in the app: " + Said(headers));
             }
-            AssertEqual(401, app.Handle(Request(Schema, null, "192.168.1.20", "Host", "localhost", "Cookie", cookie)).Status, "from the network");
+            AssertEqual(403, app.Handle(Request(Schema, null, "192.168.1.20", "Host", "localhost", "Cookie", cookie)).Status, "from the network");
 
             string[] here = { "Host", "localhost", "Cookie", cookie };
             LynEnv.Set("LYN_ADMIN_PASSWORD", "supersecret");
@@ -343,9 +357,13 @@ public static class LocalVisitorTests
                 AssertTrue(app.AdminPanel.ResolveAdminSessionUser(Request("/", null, "127.0.0.1", "Host", "localhost", "Cookie", old)) is null, "an older session, marked " + madeBy);
             }
 
-            // Signed in with the account's password, the same administrator may be anywhere
+            // Signed in with the account's password, the same administrator may be anywhere once the app says who may come in
             string signedIn = CookieOf(app.Handle(Request(Login, "{\"email\":\"maya@example.com\",\"password\":\"right\"}", "127.0.0.1", Here[0])));
-            AssertEqual(200, Status(app, Schema, Tunnels[0].Concat(new[] { "Cookie", signedIn }).ToArray()), "a password's session through a tunnel");
+            string[] away = Tunnels[0].Concat(new[] { "Cookie", signedIn }).ToArray();
+            AssertEqual(200, Status(app, Schema, "Host", "localhost", "Cookie", signedIn), "a password's session");
+            AssertEqual(403, Status(app, Schema, away), "a password's session through a tunnel, with nothing configured");
+            LynAuth.DefineGate("console", _ => true);
+            AssertEqual(200, Status(app.Admin("console"), Schema, away), "and with an ability");
         });
 
         Case("an authenticator's user can't choose the mark of its session", () =>
@@ -385,16 +403,17 @@ public static class LocalVisitorTests
 
     private static void ToolsClosed(IPAddress to, int port, string line, string why)
     {
-        AssertEqual(404, Raw(to, port, "GET " + Studio, null, line), $"Studio {why}: {line}");
+        AssertEqual(403, Raw(to, port, "GET " + Studio, null, line), $"Studio {why}: {line}");
         AssertEqual(404, Raw(to, port, "GET " + Hmr, null, line), $"hot reload {why}: {line}");
-        AssertEqual(401, Raw(to, port, "GET " + Schema, null, line), $"the console {why}: {line}");
+        AssertEqual(403, Raw(to, port, "GET " + Schema, null, line), $"the console {why}: {line}");
         AssertEqual(403, Raw(to, port, "POST " + DevLogin, "{}", line), $"quick sign-in {why}: {line}");
     }
 
     private static void ToolsOpen(IPAddress to, int port, params string[] lines)
     {
         foreach (string path in new[] { Studio, Hmr, Schema }) AssertEqual(200, Raw(to, port, "GET " + path, null, lines), $"{path} for the developer {Said(lines)}");
-        AssertEqual(200, Raw(to, port, "POST " + DevLogin, "{}", lines), "quick sign-in for the developer " + Said(lines));
+        // (no account named: 422, after everything that would refuse the visitor)
+        AssertEqual(422, Raw(to, port, "POST " + DevLogin, "{}", lines), "quick sign-in for the developer " + Said(lines));
     }
 
     private static IPAddress? LanAddress() => NetworkInterface.GetAllNetworkInterfaces()
@@ -509,7 +528,7 @@ public static class LocalVisitorTests
                     using var s = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
                     s.Connect(new UnixDomainSocketEndPoint(sock));
                     s.Send(Encoding.ASCII.GetBytes($"GET {Studio} HTTP/1.1\r\nHost: localhost\r\nX-Visitor: {claim}\r\nConnection: close\r\n\r\n"));
-                    AssertContains(new StreamReader(new NetworkStream(s)).ReadLine() ?? "", " 404 ", "X-Visitor: " + claim);
+                    AssertContains(new StreamReader(new NetworkStream(s)).ReadLine() ?? "", " 403 ", "X-Visitor: " + claim);
                 }
             });
         });

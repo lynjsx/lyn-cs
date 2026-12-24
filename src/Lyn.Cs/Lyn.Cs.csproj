@@ -7,7 +7,7 @@
     <RootNamespace>Lyn</RootNamespace>
     <AssemblyName>Lyn.Cs</AssemblyName>
     <PackageId>Lyn.Cs</PackageId>
-    <Version>0.8.3</Version>
+    <Version>0.9.0</Version>
     <Authors>LynJSX Contributors</Authors>
     <Description>Zero-dependency full-stack JSX-in-C# (.lyncs) reactive web framework for .NET with SSR, zero-JS static components, direct server RPCs, live() realtime subscriptions, Admin Console, Granular RBAC, Lyn Studio, and LSP 3.17.</Description>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
@@ -23,8 +23,9 @@
 
   <ItemGroup>
     <EmbeddedResource Include="..\..\runtime\dist\*.*" LogicalName="Lyn.Runtime.Dist.%(Filename)%(Extension)" />
-    <EmbeddedResource Include="Admin\Resources\*.*" LogicalName="Lyn.Admin.Resources.%(Filename)%(Extension)" />
-    <EmbeddedResource Include="Studio\Resources\*.*" LogicalName="Lyn.Studio.Resources.%(Filename)%(Extension)" />
+    <!-- Studio and Admin pages: the same files in every Lyn port, never edited here (see Studio/SharedUi.cs) -->
+    <EmbeddedResource Include="Studio\Resources\ui\*.*" LogicalName="Lyn.Studio.Ui.%(Filename)%(Extension)" />
+    <EmbeddedResource Include="Studio\Resources\admin-docs.json" LogicalName="Lyn.Studio.admin-docs.json" />
     <EmbeddedResource Include="Ui\Components\*.lyncs" LogicalName="Lyn.Ui.Components.%(Filename)%(Extension)" />
   </ItemGroup>
 </Project>

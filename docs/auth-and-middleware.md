@@ -115,11 +115,11 @@ A token with an audience is accepted only when you ask for that audience (and on
 
 Startup code (session middleware, users, gates, `LiveHub.Allow`, storage disks, `LynDb.Connect`) runs in one of two places:
 
-- **Under `lyncs serve`**: put it in a class `LynStartup` in your project's `src/` folder, with a `public static void Configure(LynApp app)`. `lyncs serve` compiles `src/**/*.cs` with your `.lyncs` files and calls `Configure` once, before the first request (it prints `Startup: Configure(app) ran`). To use another class, name it in `lyn.json`: `"bootstrap": "MyStartup"`. Hot reload keeps what it set up: restart `serve` after changing it. Studio and hot reload keep working.
+- **Under `lyncs serve`**: put it in a class `LynStartup` in your project's `app/` folder, with a `public static void Configure(LynApp app)`. `lyncs serve` compiles `app/**/*.cs` with your `.lyncs` files and calls `Configure` once, before the first request (it prints `Startup: Configure(app) ran`). To use another class, name it in `lyn.json`: `"bootstrap": "app/MyStartup.cs"`. Hot reload keeps what it set up: restart `serve` after changing it. Studio and hot reload keep working.
 - **In your own host** (`Program.cs` with `LynApp.FromDir(...)` and `DevServer`, or [ASP.NET Core](aspnetcore.md)): write the same lines after creating the app, or call `app.RunStartup()` to run the `LynStartup` class.
 
 ```csharp
-// src/LynStartup.cs: run by `lyncs serve` (tested in tests/Lyn.Cs.Tests/DocChallengeTests.cs)
+// app/LynStartup.cs: run by `lyncs serve` (tested in tests/Lyn.Cs.Tests/DocChallengeTests.cs)
 using System.Collections.Generic;
 using Lyn.Auth;
 using Lyn.Http;

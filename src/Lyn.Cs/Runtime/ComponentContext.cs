@@ -65,7 +65,12 @@ public sealed class ComponentContext
         ContextStore = contextStore ?? new ContextStore();
         LiveHub = liveHub ?? LiveHub.Global;
         User = user;
+        LiveFrom = LiveHub.Cursor;
     }
+
+    /// <summary>The number of the newest event when the page began: the browser asks for those after it, so one that came while
+    /// the page read its values isn't lost.</summary>
+    internal long LiveFrom { get; }
 
     public string NextIslandId() => "i" + (++_islandSeq);
 

@@ -47,7 +47,7 @@ That's the whole model:
 
 ## Quickstart
 
-Requires **.NET 10/11 SDK** (zero external NuGet packages; Node.js is only needed if you want to run the offline headless DOM E2E tests or rebuild `runtime/dist/*`).
+Requires the **.NET 11 SDK** (zero external NuGet packages; Node.js is only needed if you want to run the offline headless DOM E2E tests or rebuild `runtime/dist/*`).
 
 ```bash
 # Build the CLI once (0 external NuGet packages)
@@ -87,7 +87,7 @@ Try any of the included standard showcase apps right now (each ships with **Lyn 
 - **Collectible Hot Reload & LSP 3.17 (`lyncs lsp`)**: `.lyncs` edits recompile via Roslyn into a fresh collectible `AssemblyLoadContext` and hot-swap in open browsers while preserving state; `lyncs lsp` provides diagnostics, completions, hover, symbols, and go-to-definition for VS Code, Rider, Neovim, Zed, and Helix.
 
 ### Realtime, Queues, Scheduler & Microservices
-- **Scale-Out Realtime `live()` Subscriptions**: write `var tasks = live(listTasks());` or `var tasks = live("tasks", listTasks());` — Lyn auto-tracks queried DB tables & row IDs during SSR, enforces deny-by-default `LiveHub.Allow()` / `LiveHub.Channel()` authorization, serves ETag `304` + native SSE (`/_lyn/live?stream=1`), and scales across nodes via pure-C# TCP **Redis** (`RedisLiveTransport`) or HTTP JWT **Mercure** (`MercureLiveTransport`).
+- **Realtime `live()` Subscriptions**: write `var tasks = live(listTasks());` or `var tasks = live("tasks", listTasks());` — Lyn auto-tracks queried DB tables & row IDs during SSR, enforces deny-by-default `LiveHub.Allow()` / `LiveHub.Channel()` authorization, serves ETag `304` + native SSE (`/_lyn/live?stream=1`), and passes events on to other programs through **Redis** (`RedisLiveTransport`) or **Mercure** (`MercureLiveTransport`). Browsers get the events of the server process they are connected to.
 - **Durable Job Queue & Live Progress**: disk-durable `LynQueue` (`dispatch()`, `Register()`, `Work()`, priority, delayed jobs, `uniqueKey` dedupe, exponential retries, dead-letter `Failed()`/`Retry()`, live progress via `job.Progress()` + `jobProgress(id)` over `LiveHub`, and `lyncs queue:work|status|failed|retry`).
 - **Scheduled Cron Runner**: `LynSchedule` with 5-field cron expressions (`*`, `*/n`, `a-b`, `a,b`), atomic overlap locks, and `lyncs schedule:list|run|work`.
 - **Microservices `--split` Mode**: annotate functions with `[Service("billing")]`, inspect split topologies via `lyncs split:plan`, run isolated workers (`LYN_SERVICE=billing lyncs serve --service`), or route cross-service RPCs over `LynService` with `X-Lyn-Service-Sig-V3` HMAC signing (method, path, timestamp and body) + replay protection and round-robin failover.
@@ -97,14 +97,14 @@ Try any of the included standard showcase apps right now (each ships with **Lyn 
 - **Caching, Uploads, Storage & Mail**: `LynCache` (`MemoryStore`, `FileStore`, pure-C# TCP RESP2 `RedisStore`), `UploadedFile` with magic-byte MIME sniffing, traversal-safe `LocalDisk` + HMAC signed `TemporaryUrl`, pure-C# AWS SigV4 `S3Disk` (S3/R2/MinIO), and `LynMail` (pure-C# TCP `SmtpDriver` with STARTTLS/SSL + `HttpApiDriver` for Resend/Postmark + `.lyncs` component HTML emails + `Fake()`).
 - **Auth, OAuth 2.0 PKCE, Validation & Middleware**: `LynAuth` (PBKDF2-HMAC-SHA256 600k iterations + `NeedsRehash`, HMAC sessions with expiry, revocable Bearer tokens + `FileTokenRevocations`, tokens bound to one purpose (`SignToken`/`VerifyToken`), CSRF, Gates, OAuth 2.0 PKCE `S256` for GitHub/Google/Discord/Microsoft), `Validator.Validate()` (HTTP `422`), `[Auth]`, `[RateLimit]`, `[Middleware]`, `CorsMiddleware`, and `SecurityHeadersMiddleware`.
 - **Application Admin Console (`/_lyn/admin`) & Granular RBAC**: enable `app.Admin(...)` (fail-closed in production without an auth guard) to auto-discover `[Admin]` endpoints/RPCs and `AdminGroups`/`AdminRegistry` handlers into grouped tabbed workspaces with 9 renderers (`table`, `stats`, `chart`, `log`, `detail`, `form`, `import` CSV, `action`, `custom`), built-in Login + Localhost Quick Sign-In, interactive CSV Import/Export, and **Granular RBAC Permission Objects** auto-discovered from `<div permission="key">`, `[Permission("key")]`, `isAllowed("key")`, and `Permissions.Define(...)` — with Roles, User Groups, wildcards (`*`, `tasks.*`, `a|b`), SSR stripping (never leaks `permission=` to HTML), and `<meta name="lyn-permissions">` hydration.
-- **Lyn Studio (`/_lyn/studio`) & Dev Error Page**: dev dashboard only for you, at this computer, with Overview, Routes, RPC Playground, a component graph (props, what renders what, and who reads or writes each context), Impersonation, RBAC/Permissions Inspector, Queue Monitor, and `.lyncs`-line-mapped error overlays.
+- **Lyn Studio (`/_lyn/studio`) & Dev Error Page**: dev dashboard only for you, at this computer, with Overview, Routes, RPC Playground, a component graph (props, what renders what, and who reads or writes each context), impersonation, a database browser with SQL runner and migrations, queue and cache, live events, scheduled tasks with Run now, the mail the app sent, a request profiler, a UI kit with components from GitHub (their demos run only in the system's sandbox), a CRUD generator, and `.lyncs`-line-mapped error overlays.
 - **Testing & ASP.NET Core / Razor Integration**: `LynAppTester` (`ActingAs`, `Rpc`, `PostMultipart`, fluent assertions), `BrowserSession` (offline headless Node.js DOM hydration + DnD + zero-error assertions), and `AspNetCoreAdapter` (embed `.lyncs` islands into existing ASP.NET Core Minimal APIs, MVC, or Razor Pages with `@Html.Raw(lyn.Render("TaskBoard"))`).
 
 ---
 
 ## Test Suite Verification
 
-Run all **255 tests (5,059 assertions)** — including the security hardening suite, in-process Roslyn compilation, security checks, all 10 backend batteries, Admin/RBAC, LSP 3.17, UI Kit browser hydration, all 4 standard demo apps (`site`, `coop`, `roster`, `kanban`), and live `DevServer` + Node.js E2E Drag-and-Drop:
+Run the whole suite (`bin/coverage` also measures and checks its line coverage) — including the security hardening suite, in-process Roslyn compilation, security checks, all 10 backend batteries, Admin/RBAC, LSP 3.17, UI Kit browser hydration, all 4 standard demo apps (`site`, `coop`, `roster`, `kanban`), and live `DevServer` + Node.js E2E Drag-and-Drop:
 
 ```bash
 dotnet run --project tests/Lyn.Cs.Tests/Lyn.Cs.Tests.csproj -c Release
@@ -117,6 +117,7 @@ dotnet run --project tests/Lyn.Cs.Tests/Lyn.Cs.Tests.csproj -c Release
 Read the full guides in [`docs/`](docs/README.md):
 
 - [Getting Started](docs/getting-started.md)
+- [Project Structure & `lyn.json`](docs/project-structure.md)
 - [Common Snippets & Cookbook](docs/snippets.md)
 - [CLI & Scaffolding (`lyncs`)](docs/cli.md)
 - [Components, State & Server Functions](docs/components.md)
@@ -140,6 +141,8 @@ Read the full guides in [`docs/`](docs/README.md):
 - [Editor Setup (`lyncs lsp`)](docs/editors.md)
 - [Limits & Trade-offs](docs/limits.md)
 
-**Upgrading an existing app?** Read [Upgrading to v0.1.0](docs/limits.md#9-upgrading-to-v010-security-hardening): every user signs in again once, `Page.redirect` stays on your site, JSON bodies are capped at 1 MiB, and service-only nodes need V3 signatures (upgrade callers first). To report a vulnerability, see [SECURITY.md](SECURITY.md).
+**Upgrading from 0.8?** Projects keep working; [Project structure](docs/project-structure.md#upgrading-an-existing-project) says how to move to the standard layout, and what `lyncs serve` and `migrate:rollback` do differently.
+
+**Upgrading from before 0.1.0?** Read [Upgrading to v0.1.0](docs/limits.md#9-upgrading-to-v010-security-hardening): every user signs in again once, `Page.redirect` stays on your site, JSON bodies are capped at 1 MiB, and service-only nodes need V3 signatures (upgrade callers first). To report a vulnerability, see [SECURITY.md](SECURITY.md).
 
 Lyn C# is MIT licensed.

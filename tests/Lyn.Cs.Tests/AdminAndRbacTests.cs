@@ -74,7 +74,7 @@ public LynNode Dashboard() {
                     finally { LynConfig.ResetProduction(); }
                 });
 
-                Test("Granular RBAC auto-discovery, Roles, User Groups, Wildcards, SSR stripping & <meta name='lyn-permissions'>", () =>
+                Test("Granular RBAC auto-discovery, Roles, User Groups, Wildcards, SSR stripping", () =>
                 {
                     var catalog = Permissions.DiscoverInProject(project);
                     var keys = catalog.Select(c => c["key"]?.ToString()).ToList();
@@ -95,13 +95,12 @@ public LynNode Dashboard() {
                     AssertTrue(LynAuth.Can("tasks.delete", bob), "LynAuth.Can must delegate to Permissions");
 
                     // SSR as Bob: sees Delete All & Revenue, NOT Export Ready, and NO permission= attribute leaks!
-                    var resBob = tester.ActingAs(bob).Get("/").AssertOk()
+                    tester.ActingAs(bob).Get("/").AssertOk()
                         .AssertSee("Delete All")
                         .AssertSee("Revenue: $99k")
                         .AssertDontSee("Export Ready")
                         .AssertDontSee("permission=\"tasks.delete\"")
-                        .AssertSee("name=\"lyn-permissions\"");
-                    AssertContains(resBob.Body, "tasks.*");
+                        .AssertDontSee("lyn-permissions"); // no browser code asks: the list stays here (RequestWorkTests)
 
                     // SSR as guest: BillingPanel renders Fallback UpgradeNotice and Delete All is omitted
                     tester.ActingAs(null).Get("/").AssertOk()
@@ -112,12 +111,21 @@ public LynNode Dashboard() {
 
                 Test("Admin Console API: schema discovery, invoke, RBAC CRUD, Login & Dev Quick Sign-In", () =>
                 {
+                    // The app has accounts, so its console asks who is there; at localhost the developer picks one
+                    AssertEqual(401, tester.AdminGet("/api/schema").Status);
+                    var here = new Dictionary<string, string> { ["Host"] = "localhost:8085", ["X-Lyn-Admin"] = "1" };
+                    tester.Get("/_lyn/admin/login", here).AssertOk().AssertSee("alice@acme.test").AssertDontSee("bob@acme.test");
+                    var devLogin = tester.PostJson("/_lyn/admin/api/dev-login", new Dictionary<string, object?> { ["id"] = "1" }, here).AssertOk();
+                    AssertEqual("Alice Admin", ((Dictionary<string, object?>)devLogin.Json()["user"]!)["name"]);
+                    var signedIn = tester.AdminPost("/api/login", new Dictionary<string, object?> { ["email"] = "alice@acme.test", ["password"] = "adminpass" }).AssertOk();
+                    tester.WithCookie(AdminPanel.SessionCookie, HardeningRound2Tests.AdminCookie(signedIn));
+
                     // Missing X-Lyn-Admin header -> 403
                     tester.Get("/_lyn/admin/api/schema").AssertStatus(403);
 
                     // Schema lists both [Admin] and convention /api/admin/users
                     var schema = tester.AdminGet("/api/schema").AssertOk().Json();
-                    AssertEqual("lyn-cs", schema["framework"]);
+                    AssertEqual("lyn-cs", ((Dictionary<string, object?>)schema["framework"]!)["id"]);
                     var items = schema["items"] as List<object?>;
                     AssertTrue(items!.Count >= 2, $"Expected >=2 admin items, got {items.Count}");
 
@@ -130,17 +138,13 @@ public LynNode Dashboard() {
 
                     // RBAC API state & inspect
                     var rbac = tester.AdminGet("/api/rbac").AssertOk().Json();
-                    AssertEqual("database", rbac["storageMode"]);
+                    AssertEqual(true, rbac["dbAvailable"]);
                     var inspect = tester.AdminGet("/api/rbac/inspect?userId=2&check=tasks.delete").AssertOk().Json();
                     var chk = inspect["check"] as Dictionary<string, object?>;
                     AssertEqual(true, chk!["allowed"]);
 
-                    // Built-in login & localhost dev quick sign-in
-                    var here = new Dictionary<string, string> { ["Host"] = "localhost:8085", ["X-Lyn-Admin"] = "1" };
-                    tester.Get("/_lyn/admin/login", here).AssertOk().AssertSee("Quick Admin Sign-In");
-                    var devLogin = tester.PostJson("/_lyn/admin/api/dev-login", new Dictionary<string, object?> { ["userId"] = "1" }, here).AssertOk().Json();
-                    AssertEqual(true, devLogin["ok"]);
                     tester.AdminPost("/api/logout", new Dictionary<string, object?>()).AssertOk();
+                    AssertEqual(401, tester.AdminGet("/api/schema").Status, "signed out, also with a copy of the cookie");
                 });
             }
             finally

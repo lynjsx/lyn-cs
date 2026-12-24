@@ -48,6 +48,9 @@ public sealed class ContextStore
         _strictMode = false;
     }
 
+    /// <summary>A copy of everything in the store, for Studio's profiler.</summary>
+    internal Dictionary<string, object?> All() => new(_values, StringComparer.Ordinal);
+
     public bool Has(string key) => _values.ContainsKey(key);
 
     public object? Get(string key, object? fallback = null)

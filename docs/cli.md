@@ -28,7 +28,7 @@ To inspect your installed version or print help:
 
 ```bash
 ./bin/lyncs version
-# lyn-cs 0.8.3 (.NET 11.0.0)
+# lyn-cs 0.9.0 (.NET 11.0.0)
 
 ./bin/lyncs help
 ```
@@ -39,32 +39,34 @@ To inspect your installed version or print help:
 
 | Command | Alias | Purpose |
 | --- | --- | --- |
-| `lyncs new <dir>` | — | Scaffold a new project (`default`, `--minimal`, `--api`, `--saas`), including a `.gitignore` |
+| `lyncs new <dir>` | — | Scaffold a new project (`default`, `--minimal`, `--api`, `--saas`), including a `.gitignore`. `--ext=lcs`: with `.lcs` source files |
 | `lyncs serve [dir]` | `dev` | Start standalone HTTP server with hot reload, Studio, and optional Admin |
-| `lyncs check [dir]` | — | Parse, analyze, and Roslyn-compile every `.lyncs` file (`text`, `json`, `github`) |
+| `lyncs check [dir]` | — | Parse, analyze, and Roslyn-compile every `.lyncs` and `.lcs` file (`text`, `json`, `github`) |
 | `lyncs list [dir]` | `routes` | List discovered pages, `[Route]` endpoints, and server RPCs (`--json`) |
 | `lyncs compile <file>` | — | Print generated C# class (default) or tree-shaken ES2020 JS (`--js`) |
 | `lyncs cache [dir]` | — | Pre-compile all `.lyncs` files into `.lyn-cache` |
 | `lyncs clear [dir]` | — | Delete `.lyn-cache` |
-| `lyncs make:component <Name>` | `make` | Scaffold `ui/components/<Name>.lyncs` |
-| `lyncs make:page <Name>` | — | Scaffold `ui/pages/<name>.lyncs` |
-| `lyncs make:crud <name> [dir]` | — | A migration plus a working list/create/delete page (`--fields=title:string,done:bool`, `--auth`, `--force`) |
-| `lyncs make:model <Name> [dir]` | — | `src/Models/<Name>.cs` with a fillable `LynDb.Model` (`--fields=...`, `--migration`) |
-| `lyncs make:migration <name> [dir]` | — | `src/Migrations/M<timestamp>_<name>.cs` (`create_notes_table` writes a `Schema.Create`) |
-| `lyncs make:job <Name> [dir]` | — | `src/Jobs/<Name>Job.cs` with a `LynQueue.Define` handler |
+| `lyncs make:component <Name> [dir]` | `make` | Scaffold `ui/components/<Name>.lyncs` |
+| `lyncs make:page <path> [dir]` | — | Scaffold a page: `about`, `users/[id]`, `blog/[...slug]` |
+| `lyncs make:crud <name> [dir]` | — | A working page to search, sort, add, edit and delete rows, plus the table's migration when it needs one (`--fields=title:string,done:bool`, `--virtual`, `--auth`, `--force`) |
+| `lyncs make:model <Name> [dir]` | — | `app/Models/<Name>.cs` with a fillable `LynDb.Model` (`--fields=...`, `--migration`) |
+| `lyncs make:migration <name> [dir]` | — | `database/migrations/M<timestamp>_<name>.cs` (`create_notes_table` writes a `Schema.Create`, `add_due_to_tasks` an `ALTER TABLE`) |
+| `lyncs make:job <Name> [dir]` | — | `app/Jobs/<Name>Job.cs` with a `LynQueue.Define` handler |
 | `lyncs migrate [dir]` | — | Load the app and run pending migrations |
-| `lyncs migrate:rollback [dir]` | — | Undo the last migration (`--step=N`) |
+| `lyncs migrate:rollback [dir]` | — | Undo the last batch: everything the last `migrate` ran (`--step=N`: the last N migrations) |
 | `lyncs migrate:status [dir]` | — | List migrations as `applied` or `pending` |
 | `lyncs ui:list` | — | List built-in UI Kit components |
 | `lyncs ui:add <Name> [dir]` | — | Copy a UI Kit component into `ui/components/` (`--force`) |
-| `lyncs ui:export [out] [dir]` | — | Export `ui/components/*.lyncs` into a portable JSON bundle |
-| `lyncs ui:install <file> [dir]` | — | Install a JSON component bundle into `ui/components/` (`--force`) |
+| `lyncs ui:add <owner/repo>:<path> [dir]` | — | Install a component from a GitHub repository, pinned to its commit in `lyn-ui.lock.json` (`--branch=main`, `--force`) |
+| `lyncs ui:export <Component or file> [dir]` | — | Export one component as `dist/ui/<name>.lyn-ui.json` (`--out`, `--name`, `--version`, `--author`, `--description`, `--tags`) |
+| `lyncs ui:export <bundle.json> [dir]` | — | Export all of `ui/components/*.lyncs` into one bundle |
+| `lyncs ui:install <bundle.json> [dir]` | — | Install the components of either bundle into `ui/components/` (`--force`) |
 | `lyncs queue:work [dir]` | — | Load the app and work its queue until Ctrl+C (`--stop-when-empty`, `--once`, `--sleep=ms`, `--max-jobs=N`, `--lease=s`) |
 | `lyncs queue:status [dir]` | — | Print JSON queue statistics (`queued`, `running`, `completed`, `failed`) |
 | `lyncs queue:failed [dir]` | — | Print JSON list of dead-letter failed jobs |
 | `lyncs queue:retry <id or all> [dir]` | — | Re-queue one failed job or all failed jobs (`--force`: one left running) |
 | `lyncs schedule:list [dir]` | — | Print the app's 5-field cron tasks |
-| `lyncs schedule:run [dir]` | — | Execute the app's cron tasks due in the current minute (exits `1` if a task failed) |
+| `lyncs schedule:run [dir]` | — | Execute the app's cron tasks due in the current minute (exits `1` if a task failed, or its cron expression can't be read) |
 | `lyncs schedule:work [dir]` | — | Run due tasks every minute in the foreground (`--once`) |
 | `lyncs split:plan [dir]` | — | Print JSON topology of `[Service("...")]` RPC groups |
 | `lyncs lsp` | — | Start built-in LSP 3.17 server over stdio |
@@ -75,20 +77,21 @@ To inspect your installed version or print help:
 
 ## Project Scaffolding & Code Generation
 
-### `lyncs new <app-name> [preset]`
+### `lyncs new <app-name> [preset] [--ext=lyncs|lcs]`
 
-Creates a ready-to-run project directory containing `lyn.json`, `public/style.css`, `ui/pages/`, `ui/api/`, and a `.gitignore` that keeps `.env` files, keys (`*.pem`, `*.key`), SQLite databases, `.lyn-cache/`, `storage/`, `bin/` and `obj/` out of Git (an existing `.gitignore` is left alone):
+Creates a ready-to-run project in the [standard layout](project-structure.md): `lyn.json`, `.env` with a random `APP_KEY`, `app/LynStartup.cs`, `ui/pages/`, `ui/components/`, `database/migrations/`, `public/style.css`, and a `.gitignore` that keeps `.env` files, keys (`*.pem`, `*.key`), SQLite databases, `.lyn-cache/`, `storage/`, `bin/` and `obj/` out of Git. A folder that already has files (other than `.git`) is refused:
 
 ```bash
 ./bin/lyncs new my-app           # Full-stack starter (layout + interactive index)
 ./bin/lyncs new tiny-app --minimal
-./bin/lyncs new my-api --api     # JSON API starter with GET /api/ping
-./bin/lyncs new my-saas --saas   # + SQLite in src/LynStartup.cs, /projects CRUD page and its migration (run lyncs migrate)
+./bin/lyncs new my-api --api     # JSON API starter: GET /api/ping, and /api/items with its table
+./bin/lyncs new my-saas --saas   # + a /projects CRUD page and its migration (run lyncs migrate)
 ```
 
 ### `lyncs make:component` and `lyncs make:page`
 
-Generate a clean `.lyncs` component or page boilerplate quickly:
+Generate a clean component or page boilerplate quickly. The files end in `.lyncs`, or in `.lcs` when lyn.json says
+`"extension": "lcs"` ([both are source files](project-structure.md#file-extensions)):
 
 ```bash
 # Creates ui/components/UserBadge.lyncs with public LynNode UserBadge()
@@ -104,18 +107,24 @@ Generate a clean `.lyncs` component or page boilerplate quickly:
 ### `lyncs make:crud`, `make:model`, `make:migration`, `make:job` and `migrate`
 
 ```bash
-./bin/lyncs make:crud notes --fields=title:string,done:bool,qty:int   # page at /notes + migration
+./bin/lyncs make:crud notes --fields=title:string,done:bool,qty:int   # page at /notes, and the migration of its table
 ./bin/lyncs make:model Task --fields=title:string,priority:int --migration
 ./bin/lyncs make:migration add_index_to_tasks
 ./bin/lyncs make:job SendDigest      # then add SendDigestJob.Define(); to LynStartup.Configure
-./bin/lyncs migrate                  # Migrated: 20261218093000_create_notes, ...
+./bin/lyncs migrate                  # Migrated: M20261218093000_create_notes, ...
 ./bin/lyncs migrate:status           # [applied] / [pending] per migration
-./bin/lyncs migrate:rollback --step=1
+./bin/lyncs migrate:rollback         # everything the last migrate ran; --step=1 for one
 ```
 
-Migrations are classes implementing `LynDb.IMigration` under `src/`, run in class-name order; `migrate` loads the app, so it uses the connection `LynStartup.Configure` opens.
+Migrations are classes implementing `LynDb.IMigration` in `database/migrations/` (`"migrations"` in `lyn.json`) or anywhere in `app/`, run in class-name order, each in a transaction. `migrate` loads the app, so it uses the connection `LynStartup.Configure` opens, or else `lyn.json`'s `"database"`.
 
-The functions of a `make:crud` page ask the database only for `id` and the fields you named, because everything they return can be read in the browser. When you add a column to the page, add it to the `.Select(...)` of its list function too. Whole numbers past 9007199254740991, which a browser would round, are texts in the page (`LynJson.Exact`), so that a row with such an id is found again. Pages made before v0.8.2 don't do this: see [Upgrading](limits.md#14-upgrading-generated-pages-and-env-comments-v082).
+The generators write into the folders `lyn.json` names and never over a file that is there; `--force` allows it. `make:crud` on a table that exists uses the table as it is, and writes no migration.
+
+A page made from an existing table leaves out the columns that hold secrets by their names (`password_hash`, `api_key`, `remember_token`, `salt` ...) and those that decide who may do what (`role`, `is_admin`, `permissions` ...). A comment in the page names them, and says which ones a new row needs. Its functions ask the database only for the columns the page shows. To show such a column all the same, name the columns yourself with `--fields`.
+
+Whole numbers past 9007199254740991, which a browser would round, are texts in the page: an id like that is still the row's own, and a form saves them as they were. When the database keeps a row or leaves one out, the page says so.
+
+The functions of a `make:crud` page ask the database only for `id` and the fields you named, because everything they return can be read in the browser. When you add a column to the page, add it to the `.Select(...)` of its list function too. Whole numbers past 9007199254740991, which a browser would round, are texts in the page (`LynJson.Exact`), so that a row with such an id is found again. Pages made before v0.8.2 don't do this: make them again with `--force`.
 
 ---
 
@@ -129,8 +138,8 @@ Starts `Lyn.Http.DevServer` (zero-dependency HTTP/1.1 + SSE server built on `Tcp
 | --- | --- | --- |
 | `[dir]` or `--dir <path>` | `.` | Project root containing `lyn.json` |
 | `--host <ip>` | `127.0.0.1` | Bind IP address (use `0.0.0.0` inside containers). Others can then open the app; Studio, hot reload and the Admin Console without a sign-in stay [on this computer](studio-lsp-testing.md#who-counts-as-this-computer) |
-| `--port <num>` | `8085` | HTTP port number |
-| `--prod` | `false` | Marks environment production (disables hot reload and Studio; requires a `LYN_APP_SECRET` of at least 32 bytes and fail-closed Admin) |
+| `--port <num>` | `"port"` in `lyn.json`, or `8080` | HTTP port number. A port that is taken is an error that names it |
+| `--prod` | `false` | Marks environment production (disables hot reload and Studio; requires an `APP_KEY` or `LYN_APP_SECRET` of at least 32 bytes and fail-closed Admin) |
 | `--admin` | `false` | Forces `/_lyn/admin` enabled (also enabled automatically in dev when `[Admin]` routes exist) |
 | `--service` | `false` | Service-only microservice node; requires `LYN_SERVICE_SECRET` to verify signed calls |
 | `--worker` | `false` | Also work the queue and run due scheduled tasks in this process |
@@ -146,23 +155,23 @@ Example:
 Expected output:
 
 ```text
-Lyn C# 0.8.3 serving /path/to/lyn-cs/examples/taskboard (.NET 11.0.0)
+Lyn C# 0.9.0 serving /path/to/lyn-cs/examples/taskboard (.NET 11.0.0)
   App:           http://127.0.0.1:8080/
   Studio:        http://127.0.0.1:8080/_lyn/studio (loopback clients only)
   Lyn Admin UI:  http://127.0.0.1:8080/_lyn/admin
   Health:        http://127.0.0.1:8080/_lyn/health
 ```
 
-When the project's `src/` folder has a startup class (`LynStartup` with `public static void Configure(LynApp app)`, or the class `"bootstrap"` names in `lyn.json`), `serve` runs it before the first request and prints `Startup: Configure(app) ran`; see [Startup Setup](auth-and-middleware.md#startup-setup-programcs-or-startup-hook).
+When the project's `app/` folder has a startup class (`LynStartup` with `public static void Configure(LynApp app)`, or the class `"bootstrap"` names in `lyn.json`), `serve` runs it before the first request and prints `Startup: Configure(app) ran`; see [Startup Setup](auth-and-middleware.md#startup-setup-programcs-or-startup-hook).
 
 ### `lyncs check [dir] [--format text|json|github]`
 
-Runs the complete compiler pipeline across every `.lyncs` file (and `src/*.cs`): JSX parser -> Analyzer -> security checks (`onclick`, `srcdoc`, private RPC calls) -> browser compilation (code that can't run in the browser, calls to server functions of other files) -> cross-file component verification -> in-process Roslyn compilation. Exits `0` on success and `1` on any diagnostic. Errors inside JSX name the line of the element or `{expression}` they are in.
+Runs the complete compiler pipeline across every `.lyncs` file (and the `.cs` files of `app/` and the migrations): JSX parser -> Analyzer -> security checks (`onclick`, `srcdoc`, private RPC calls) -> browser compilation (code that can't run in the browser, calls to server functions of other files) -> cross-file component verification -> in-process Roslyn compilation. Exits `0` on success and `1` on any diagnostic. Errors inside JSX name the line of the element or `{expression}` they are in.
 
 ```bash
 # Human-readable terminal output (default)
 ./bin/lyncs check my-app
-# OK: 4 .lyncs files compiled cleanly (4 components, 3 pages, 1 endpoints)
+# OK: 4 source files compiled cleanly (4 components, 3 pages, 1 endpoints)
 
 # Machine-readable JSON for editor plugins or scripts
 ./bin/lyncs check my-app --format json
@@ -185,7 +194,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: "10.0.x"
+          dotnet-version: "11.0.x"
       - run: dotnet build src/Lyn.Cs.Cli/Lyn.Cs.Cli.csproj -c Release
       - run: ./bin/lyncs check ./my-app --format github
 ```
@@ -214,7 +223,9 @@ Inspects exactly what the compiler generates for a single `.lyncs` file — grea
 ### `lyncs cache [dir]` and `lyncs clear [dir]`
 
 - `cache` compiles every `.lyncs` file and writes generated `.cs` files into `Config.CacheDir` (`.lyn-cache` by default).
-- `clear` deletes the `.lyn-cache` directory cleanly.
+- `clear` deletes the `.lyn-cache` directory cleanly. It refuses when `"cache"` names a folder that holds the app.
+
+`check` and `cache` also fail when a key of `lyn.json` has a value of the wrong type, and name it.
 
 ---
 
@@ -232,11 +243,15 @@ See [Pre-Built UI Components](ui-components.md) for full prop references.
 # Overwrite an existing component file
 ./bin/lyncs ui:add DataTable my-app --force
 
-# Package all ui/components/*.lyncs into a shareable JSON bundle
+# Install one from a GitHub repository; lyn-ui.lock.json records the commit
+./bin/lyncs ui:add acme/ui:components/Card.lyncs my-app
+
+# Package a component as Badge.lyn-ui.json to share it, or all of them as one bundle
+./bin/lyncs ui:export Badge my-app --author="Ada" --version=1.0.0 --out=Badge.lyn-ui.json
 ./bin/lyncs ui:export team-kit.json my-app
 
-# Install a JSON bundle into another project
-./bin/lyncs ui:install team-kit.json other-app
+# Install a bundle into another project
+./bin/lyncs ui:install Badge.lyn-ui.json other-app
 ```
 
 ---
@@ -273,8 +288,8 @@ See [Pre-Built UI Components](ui-components.md) for full prop references.
 **`A service node (--service / "service_only": true) needs LYN_SERVICE_SECRET`**
 Service-only nodes refuse to start without a shared HMAC secret so nobody on your network can spoof internal service RPCs. Set `LYN_SERVICE_SECRET` in your environment or `.env` before running `lyncs serve --service`.
 
-**`WARNING: LYN_APP_SECRET is not set` when using `--prod`**
-In production mode (`--prod`), `LynAuth` refuses to sign or verify session cookies with a temporary dev key, or with a `LYN_APP_SECRET` shorter than 32 bytes. Generate one with `openssl rand -hex 32` and export `LYN_APP_SECRET`.
+**`WARNING: neither APP_KEY nor LYN_APP_SECRET is set` when using `--prod`**
+In production mode (`--prod`), `LynAuth` refuses to sign or verify session cookies with a temporary dev key, or with one shorter than 32 bytes. Generate one with `openssl rand -hex 32` and set `APP_KEY` in `.env` (or export `LYN_APP_SECRET`).
 
 **`Unknown command` typo**
 Notice that `queue:*`, `schedule:*`, `split:*`, `ui:*`, and `make:*` use a colon (`:`) separator. Run `./bin/lyncs help` anytime to see the full list.

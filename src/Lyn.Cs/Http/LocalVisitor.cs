@@ -25,11 +25,10 @@ internal static class LocalVisitor
     };
     // Also names that end like these (X-Original-Forwarded-For, Fastly-Client-IP), and Cloudflare's CF-Connecting-IPv6
     private static readonly Regex NamesAnAddress = new(@"^(?:.*-)?(?:forwarded-for|real-ip|connecting-ip(?:v6)?|client-ip)\z", RegexOptions.CultureInvariant);
-    // The for= values of a Forwarded header (RFC 7239), each up to the next separator: what follows an address belongs
-    // to it, and makes it one that can't be read
-    private static readonly Regex ForwardedFor = new(@"(?:^|[;,])\s*for\s*=\s*((?:""[^""]*"")?[^;,]*)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    // The next name=value of a Forwarded header (RFC 7239), the value in quotes or without, up to a separator or the end
+    private static readonly Regex ForwardedPair = new(@"\G[ \t;,]*(?:([\w!#$%&'*+.^`|~-]+)[ \t]*=[ \t]*(""[^""\\]*""|[^\s;,""\\]+)[ \t]*(?=[;,]|\z)|\z)", RegexOptions.CultureInvariant);
     // 192.0.2.1:4711, [2001:db8::1]:4711 or localhost, the port optional
-    private static readonly Regex WithPort = new(@"^(?:\[([^\[\]]+)\]|([^:\[\]]+))(?::[0-9]+)?\z", RegexOptions.CultureInvariant);
+    private static readonly Regex WithPort = new(@"^(?:\[([^\[\]]*:[^\[\]]*)\]|([^:\[\]]+))(?::[0-9]+)?\z", RegexOptions.CultureInvariant);
     private const string Byte = "(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])";
     // Addresses written in full: no 127.1, octal, hex, /8 or %zone, which .NET would accept
     private static readonly Regex Ipv4 = new($@"^{Byte}(?:\.{Byte}){{3}}\z", RegexOptions.CultureInvariant);
@@ -57,14 +56,11 @@ internal static class LocalVisitor
         switch (name)
         {
             case "forwarded":
-                // Without any for= a proxy doesn't say for whom it asks
-                var hops = ForwardedFor.Matches(value);
-                return hops.Count == 0 || !hops.All(m => IsLocalHop(m.Groups[1].Value));
+                return IsForwardedElsewhere(value, host);
             // A tunnel that asks for localhost here tells the name the visitor used. ASP.NET Core's forwarded-headers
             // middleware keeps the name asked for as X-Original-Host when it puts another one in Host
             case "x-forwarded-host" or "x-original-host":
-                return value.Split(',').Select(n => n.Trim(' ', '\t', '"'))
-                    .Any(n => n.Length > 0 && !IsLocalHost(n) && HostName(n) != HostName(host));
+                return value.Split(',').Any(n => IsAnotherHost(n, host));
             // That middleware has put an address from X-Forwarded-For in place of the one that connected, and may have
             // removed the visitor's from the list: nobody can say who is asking
             case "x-original-for":
@@ -74,12 +70,52 @@ internal static class LocalVisitor
         }
     }
 
+    /// <summary>
+    /// Whether a Forwarded header names an address or a host elsewhere, or isn't name=value pairs from end to end: a visitor
+    /// sends its first part and the proxy adds the rest, so "for=127.0.0.1 x", a quote left open or one behind a backslash could hide the proxy's.
+    /// Without any for= a proxy doesn't say for whom it asks.
+    /// </summary>
+    private static bool IsForwardedElsewhere(string value, string? host)
+    {
+        bool said = false;
+        for (int at = 0; at < value.Length;)
+        {
+            var m = ForwardedPair.Match(value, at);
+            if (!m.Success) return true;
+            at = m.Index + m.Length;
+            string given = Unquoted(m.Groups[2].Value);
+            switch (m.Groups[1].Value.ToLowerInvariant())
+            {
+                case "for":
+                    if (given.Length == 0 || !IsLocalHop(given)) return true;
+                    said = true;
+                    break;
+                case "host":
+                    if (IsAnotherHost(given, host)) return true;
+                    break;
+            }
+        }
+        return !said;
+    }
+
+    private static bool IsAnotherHost(string name, string? host)
+    {
+        string n = Unquoted(name);
+        return n.Length > 0 && !IsLocalHost(n) && HostName(n) != HostName(host);
+    }
+
+    // Without the white space around it and one pair of quotes. A quote without its other half stays: that is no address
+    private static string Unquoted(string value)
+    {
+        string v = value.Trim();
+        return v.Length > 1 && v.StartsWith('"') && v.EndsWith('"') ? v[1..^1].Trim() : v;
+    }
+
     // One hop: an address, maybe with a port, maybe in quotes. Anything else ("unknown", two addresses) is remote: a quote
     // the visitor left open can swallow what the proxy added. An empty one says nothing
     private static bool IsLocalHop(string hop)
     {
-        string h = hop.Trim();
-        if (h.Length > 1 && h.StartsWith('"') && h.EndsWith('"')) h = h[1..^1].Trim();
+        string h = Unquoted(hop);
         return h.Length == 0 || IsLoopback(WithoutPort(h));
     }
 
@@ -93,7 +129,7 @@ internal static class LocalVisitor
     public static bool IsLoopback(string? address)
     {
         string a = (address ?? "").Trim().ToLowerInvariant();
-        if (a.StartsWith('[') && a.EndsWith(']')) a = a[1..^1];
+        if (a.StartsWith('[') && a.EndsWith(']') && a.Contains(':')) a = a[1..^1]; // ([localhost] is no name)
         if (a == "localhost") return true;
         if (!(Ipv4.IsMatch(a) || Ipv6.IsMatch(a)) || !IPAddress.TryParse(a, out var ip)) return false;
         if (ip.IsIPv4MappedToIPv6) ip = ip.MapToIPv4();

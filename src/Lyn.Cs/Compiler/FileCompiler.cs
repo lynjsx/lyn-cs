@@ -84,7 +84,7 @@ public static class FileCompiler
     /// The public server functions of these files: RPC names are global, so browser code in one file can call a
     /// function of another. A file that doesn't parse is left out (compiling it reports the error).
     /// </summary>
-    public static HashSet<string> ProjectServerFunctions(IEnumerable<string> paths)
+    public static HashSet<string> ProjectServerFunctions(IEnumerable<string> paths, Func<string, string>? read = null)
     {
         var names = new HashSet<string>(StringComparer.Ordinal);
         foreach (string p in paths)
@@ -92,7 +92,7 @@ public static class FileCompiler
             try
             {
                 string abs = Path.GetFullPath(p);
-                names.UnionWith(JsEmitter.RpcFunctions(new Analyzer(File.ReadAllText(abs, Encoding.UTF8), abs).Analyze()));
+                names.UnionWith(JsEmitter.RpcFunctions(new Analyzer(read is null ? File.ReadAllText(abs, Encoding.UTF8) : read(abs), abs).Analyze()));
             }
             catch (LynErrors.CompileError) { /* reported when the file compiles */ }
         }
@@ -131,18 +131,18 @@ public static class FileCompiler
     }
 
     /// <summary>
-    /// The public server functions of the project a file is in (the .lyncs files under the nearest ui/ folder above
-    /// it), for compiling one file on its own (lyncs compile, the language server).
+    /// The public server functions of the project a file is in (the sources of the nearest lyn.json above it, else the
+    /// source files of the nearest ui/ folder), for compiling one file on its own (lyncs compile, the language server).
     /// </summary>
     public static HashSet<string> ProjectServerFunctionsAround(string file)
     {
         try
         {
-            for (string? dir = Path.GetDirectoryName(Path.GetFullPath(file)); dir is not null; dir = Path.GetDirectoryName(dir))
-            {
-                if (Path.GetFileName(dir).Equals("ui", StringComparison.OrdinalIgnoreCase))
-                    return ProjectServerFunctions(Directory.EnumerateFiles(dir, "*.lyncs", SearchOption.AllDirectories));
-            }
+            var above = new List<string>();
+            for (string? dir = Path.GetDirectoryName(Path.GetFullPath(file)); dir is not null; dir = Path.GetDirectoryName(dir)) above.Add(dir);
+            if (above.Find(d => File.Exists(Path.Combine(d, "lyn.json"))) is { } root) return ProjectServerFunctions(LynConfig.ForEditor(root).SourceFiles());
+            if (above.Find(d => Path.GetFileName(d).Equals("ui", StringComparison.OrdinalIgnoreCase)) is { } ui)
+                return ProjectServerFunctions(SourceFile.In(ui));
         }
         catch (IOException) { }
         catch (UnauthorizedAccessException) { }

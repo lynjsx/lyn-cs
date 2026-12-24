@@ -20,7 +20,7 @@ public sealed class DevServer : IDisposable
     public int Port { get; private set; }
     public string BaseUrl => $"http://{(_host == "0.0.0.0" ? "127.0.0.1" : _host)}:{Port}";
 
-    public DevServer(LynApp app, string host = "127.0.0.1", int port = 8085)
+    public DevServer(LynApp app, string host = "127.0.0.1", int port = LynConfig.DefaultPort)
     {
         _app = app;
         _host = string.IsNullOrWhiteSpace(host) ? "127.0.0.1" : host.Trim();
@@ -35,6 +35,7 @@ public sealed class DevServer : IDisposable
         _listener.Start();
         Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
         _cts = new CancellationTokenSource();
+        _app.ServerStarts();
         // Without the caller's context: someone signed in with LynAuth.Login at startup isn't every visitor's user
         using (ExecutionContext.SuppressFlow())
             _acceptLoop = Task.Run(() => AcceptLoopAsync(_cts.Token));

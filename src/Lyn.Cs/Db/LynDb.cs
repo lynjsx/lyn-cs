@@ -16,10 +16,12 @@ namespace Lyn.Db;
 /// (SQL Server, PostgreSQL, MySQL, SQLite), lazy registration, transactions with savepoints,
 /// fluent Query Builder, Schema Builder, Migrator, and ActiveRecord LynModel ORM with LiveHub auto-notify.
 /// </summary>
-public static class LynDb
+public static partial class LynDb
 {
     private static readonly ConcurrentDictionary<string, Func<Conn>> Factories = new(StringComparer.Ordinal);
     private static readonly ConcurrentDictionary<string, Conn> Connections = new(StringComparer.Ordinal);
+    private static readonly ConcurrentDictionary<string, object> Opening = new(StringComparer.Ordinal);
+    private static readonly ConcurrentDictionary<string, SqlDialect> Dialects = new(StringComparer.Ordinal);
     private static readonly Regex IdentRe = new(@"^[A-Za-z_][A-Za-z0-9_]{0,127}\z", RegexOptions.Compiled);
     private static readonly HashSet<string> AllowedOps = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -29,8 +31,16 @@ public static class LynDb
     public static void Register(Func<Conn> factory, string name = "default")
     {
         Factories[name] = factory;
+        Dialects.TryRemove(name, out _);
         Connections.TryRemove(name, out _);
         DatabaseChanged();
+    }
+
+    /// <summary>As the other one, and tells Lyn Studio which database it is before it is opened.</summary>
+    public static void Register(Func<Conn> factory, string name, SqlDialect dialect)
+    {
+        Register(factory, name);
+        Dialects[name] = dialect;
     }
 
     public static Conn Connect(string sqlitePath, string name = "default", bool wal = false)
@@ -69,11 +79,16 @@ public static class LynDb
     public static Conn Connection(string name = "default")
     {
         if (Connections.TryGetValue(name, out var c)) return c;
-        if (Factories.TryGetValue(name, out var f))
+        // One request opens it, and the others wait for that: two at once would each have a connection of their own
+        lock (Opening.GetOrAdd(name, _ => new object()))
         {
-            c = f();
-            Connections[name] = c;
-            return c;
+            if (Connections.TryGetValue(name, out c)) return c;
+            if (Factories.TryGetValue(name, out var f))
+            {
+                c = f() ?? throw new InvalidOperationException($"The LynDb connection '{name}' wasn't opened: its factory returned null");
+                if (ReferenceEquals(Factories.GetValueOrDefault(name), f)) Connections[name] = c; // (registered anew meanwhile)
+                return c;
+            }
         }
         throw new InvalidOperationException($"No LynDb connection registered for '{name}'");
     }
@@ -99,6 +114,7 @@ public static class LynDb
     public static void Reset()
     {
         Factories.Clear();
+        Dialects.Clear();
         Connections.Clear();
         DatabaseChanged();
     }
@@ -110,7 +126,7 @@ public static class LynDb
         return $"\"{name}\"";
     }
 
-    public sealed class Conn
+    public sealed partial class Conn
     {
         private static bool? _sqliteSafeSupported;
         private static readonly Regex TxControlRe = new(@"^\s*(BEGIN|COMMIT|END|ROLLBACK)\b(?!\s+TO\b)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
@@ -385,6 +401,11 @@ public static class LynDb
         {
             var ctl = TxControlRe.Match(sql);
             if (ctl.Success) return ExecuteTxControl(ctl.Groups[1].Value.ToUpperInvariant(), sql);
+            return Recorded(this, sql, parameters, () => ExecuteNow(sql, parameters));
+        }
+
+        private int ExecuteNow(string sql, IReadOnlyList<object?>? parameters)
+        {
             if (_ado is not null)
             {
                 return WithAdo(() =>
@@ -394,22 +415,25 @@ public static class LynDb
                 });
             }
             EnsureWal();
-            RunSqliteCli(BindForCli(sql, parameters), sql, false);
-            return 1;
+            // Only these set changes(): after another statement it still says what the one before changed
+            if (!WritesRowsRe.IsMatch(sql))
+            {
+                RunSqliteCli(BindForCli(sql, parameters), sql, false);
+                return 0;
+            }
+            string raw = RunSqliteCli(BindForCli(sql, parameters) + "\n;\nSELECT changes() AS lyn_changes;", sql, true).Trim();
+            return (int)Math.Min(int.MaxValue, ChangesIn(raw));
         }
 
-        public List<Dictionary<string, object?>> QueryRows(string sql, IReadOnlyList<object?>? parameters = null)
+        public List<Dictionary<string, object?>> QueryRows(string sql, IReadOnlyList<object?>? parameters = null) =>
+            Recorded(this, sql, parameters, () => QueryNow(sql, parameters));
+
+        private List<Dictionary<string, object?>> QueryNow(string sql, IReadOnlyList<object?>? parameters)
         {
             if (_ado is not null) return WithAdo(() => AdoRows(sql, parameters));
 
             EnsureWal();
-            string raw = RunSqliteCli(BindForCli(sql, parameters), sql, true).Trim();
-            if (raw.Length == 0) return new List<Dictionary<string, object?>>();
-            var arr = LynJson.ParseArray(raw);
-            var outList = new List<Dictionary<string, object?>>();
-            foreach (var item in arr)
-                if (item is Dictionary<string, object?> d) outList.Add(d);
-            return outList;
+            return JsonRows(RunSqliteCli(BindForCli(sql, parameters), sql, true).Trim());
         }
 
         private List<Dictionary<string, object?>> AdoRows(string sql, IReadOnlyList<object?>? parameters)
@@ -418,12 +442,7 @@ public static class LynDb
             using var reader = cmd.ExecuteReader();
             var rows = new List<Dictionary<string, object?>>();
             while (reader.Read())
-            {
-                var row = new Dictionary<string, object?>(StringComparer.Ordinal);
-                for (int i = 0; i < reader.FieldCount; i++)
-                    row[reader.GetName(i)] = reader.IsDBNull(i) ? null : reader.GetValue(i);
-                rows.Add(row);
-            }
+                rows.Add(AdoRow(reader));
             return rows;
         }
 
@@ -433,12 +452,15 @@ public static class LynDb
             return rows.Count > 0 ? rows[0] : null;
         }
 
-        public long InsertReturningId(string sql, IReadOnlyList<object?>? parameters = null)
+        public long InsertReturningId(string sql, IReadOnlyList<object?>? parameters = null) =>
+            Recorded(this, sql, parameters, () => InsertNow(sql, parameters));
+
+        private long InsertNow(string sql, IReadOnlyList<object?>? parameters)
         {
             if (_ado is not null)
             {
                 // Both statements under one gate: another insert in between would give this caller its id
-                return WithAdo(() =>
+                return WithAdo<long>(() =>
                 {
                     string insert = sql.TrimEnd().TrimEnd(';');
                     Dictionary<string, object?>? row;
@@ -451,16 +473,18 @@ public static class LynDb
                             row = AdoRows(insert + "; SELECT CAST(SCOPE_IDENTITY() AS BIGINT) AS id;", parameters).FirstOrDefault();
                             break;
                         default:
-                            using (var cmd = CreateAdoCommand(sql, parameters)) cmd.ExecuteNonQuery();
+                            using (var cmd = CreateAdoCommand(sql, parameters))
+                                if (cmd.ExecuteNonQuery() == 0) return 0L; // a trigger left the row out: the last id is another row's
                             row = AdoRows(Dialect == SqlDialect.MySql ? "SELECT LAST_INSERT_ID() AS id;" : "SELECT last_insert_rowid() AS id;", null).FirstOrDefault();
                             break;
                     }
                     object? v = row?.Values.FirstOrDefault();
-                    return v is null or DBNull ? 0 : Convert.ToInt64(v, CultureInfo.InvariantCulture);
+                    // 0 for an id that is no number: a uuid, a text
+                    return long.TryParse(Convert.ToString(v, CultureInfo.InvariantCulture), NumberStyles.AllowLeadingSign | NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out long id) ? id : 0;
                 });
             }
             EnsureWal();
-            string combined = BindForCli(sql.TrimEnd(';'), parameters) + "; SELECT last_insert_rowid() AS id;";
+            string combined = BindForCli(sql.TrimEnd(';'), parameters) + "; SELECT CASE WHEN changes() > 0 THEN last_insert_rowid() ELSE 0 END AS id;";
             string raw = RunSqliteCli(combined, sql, true).Trim();
             if (raw.Length == 0) return 0;
             var arr = LynJson.ParseArray(raw);
@@ -812,6 +836,7 @@ public static class LynDb
         private readonly Conn _conn;
         private readonly string _table;
         private readonly List<string> _selects = new();
+        private readonly List<string> _aliased = new(); // those of them with AS
         private readonly List<string> _joins = new();
         private readonly List<(string Conj, string Sql)> _wheres = new();
         private readonly List<object?> _binds = new();
@@ -847,7 +872,8 @@ public static class LynDb
                 var alias = AliasRe.Match(c);
                 string expr = alias.Success ? alias.Groups[1].Value.Trim() : c;
                 string sql = AggregateRe.IsMatch(expr) ? Aggregate(expr) : _conn.Ident(expr);
-                _selects.Add(alias.Success ? $"{sql} AS {_conn.Ident(alias.Groups[2].Value)}" : sql);
+                if (alias.Success) _aliased.Add(sql = $"{sql} AS {_conn.Ident(alias.Groups[2].Value)}");
+                _selects.Add(sql);
             }
             return this;
         }
@@ -959,17 +985,18 @@ public static class LynDb
             return sb.ToString();
         }
 
+        private string FromSql() => $" FROM {_conn.Ident(_table)}{string.Concat(_joins.Select(j => " " + j))}{BuildWhereSql()}";
+
+        private string GroupSql() =>
+            (_groups.Count > 0 ? " GROUP BY " + string.Join(", ", _groups) : "") + (_havings.Count > 0 ? " HAVING " + string.Join(" AND ", _havings) : "");
+
         public List<Dictionary<string, object?>> Get()
         {
             LiveHub.TrackTable(_table);
             if (_trackedId is not null) LiveHub.TrackRow(_table, _trackedId);
 
             string cols = _selects.Count == 0 ? "*" : string.Join(", ", _selects);
-            var sb = new StringBuilder($"SELECT {cols} FROM {_conn.Ident(_table)}");
-            foreach (var j in _joins) sb.Append(' ').Append(j);
-            sb.Append(BuildWhereSql());
-            if (_groups.Count > 0) sb.Append(" GROUP BY ").Append(string.Join(", ", _groups));
-            if (_havings.Count > 0) sb.Append(" HAVING ").Append(string.Join(" AND ", _havings));
+            var sb = new StringBuilder($"SELECT {cols}{FromSql()}{GroupSql()}");
             if (_conn.Dialect == SqlDialect.SqlServer)
             {
                 if (_orders.Count > 0 || _limit.HasValue || _offset.HasValue)
@@ -1007,11 +1034,16 @@ public static class LynDb
 
         public Dictionary<string, object?>? Find(object id) => Where("id", id).First();
 
+        /// <summary>How many rows Get would give without Limit and Offset: after Join the joined rows, after GroupBy or Having the groups.</summary>
         public long Count()
         {
             LiveHub.TrackTable(_table);
-            string sql = $"SELECT COUNT(*) AS cnt FROM {_conn.Ident(_table)}{BuildWhereSql()};";
-            var row = _conn.QueryOne(sql, _binds);
+            string sql = $"SELECT COUNT(*) AS cnt{FromSql()};";
+            // One row per group; of the selected columns only those with a name of their own, which Having may use:
+            // a derived table with two columns of the same name is an error on MySQL and SQL Server
+            if (_groups.Count > 0 || _havings.Count > 0)
+                sql = $"SELECT COUNT(*) AS cnt FROM (SELECT {string.Join(", ", _aliased.Prepend("1 AS lyn_row"))}{FromSql()}{GroupSql()}) AS lyn_groups;";
+            var row = _conn.QueryOne(sql, _binds.Concat(_havingBinds).ToList());
             return row is not null && row.TryGetValue("cnt", out var c) && c is not null ? Convert.ToInt64(c) : 0;
         }
 
@@ -1021,10 +1053,12 @@ public static class LynDb
         public List<object?> Pluck(string col)
         {
             _selects.Clear();
+            _aliased.Clear();
             _selects.Add(_conn.Ident(col));
             return Get().Select(r => r.Values.FirstOrDefault()).ToList();
         }
 
+        /// <summary>Of the rows that Get would give without Limit and Offset, the joined ones too. After GroupBy or Having it throws, as Avg, Min and Max do.</summary>
         public object? Sum(string col) => Scalar("SUM", col);
         public object? Avg(string col) => Scalar("AVG", col);
         public object? Min(string col) => Scalar("MIN", col);
@@ -1032,8 +1066,11 @@ public static class LynDb
 
         private object? Scalar(string fn, string col)
         {
+            string? part = _groups.Count > 0 ? "GroupBy" : _havings.Count > 0 ? "Having" : null;
+            if (part is not null)
+                throw new InvalidOperationException($"{fn[..1]}{fn[1..].ToLowerInvariant()}() can't follow {part}(), which gives a value for each group: use Select(\"{fn}({col}) AS result\") and Get()");
             LiveHub.TrackTable(_table);
-            string sql = $"SELECT {fn}({_conn.Ident(col)}) AS agg FROM {_conn.Ident(_table)}{BuildWhereSql()};";
+            string sql = $"SELECT {fn}({_conn.Ident(col)}) AS agg{FromSql()};";
             var row = _conn.QueryOne(sql, _binds);
             return row?.GetValueOrDefault("agg");
         }
@@ -1113,7 +1150,7 @@ public static class LynDb
                 throw new InvalidOperationException($"{what}() can't follow {part}(), which it would ignore: read the ids of the rows first, then use WhereIn(\"id\", ids)");
         }
 
-        /// <summary>Changes the rows that the conditions match. After Join, GroupBy, Having, Limit or Offset it throws.</summary>
+        /// <summary>Changes the rows that the conditions match and says how many. After Join, GroupBy, Having, Limit or Offset it throws.</summary>
         public int Update(Dictionary<string, object?> values)
         {
             OnlyWheres("Update");
@@ -1134,7 +1171,7 @@ public static class LynDb
             return n;
         }
 
-        /// <summary>Deletes the rows that the conditions match. After Join, GroupBy, Having, Limit or Offset it throws.</summary>
+        /// <summary>Deletes the rows that the conditions match and says how many. After Join, GroupBy, Having, Limit or Offset it throws.</summary>
         public int Delete()
         {
             OnlyWheres("Delete");
@@ -1245,7 +1282,7 @@ public static class LynDb
     // --- Migrator ---
 
     /// <summary>
-    /// A migration in the app's src/ (lyncs make:migration writes one): `lyncs migrate` runs every class that
+    /// A migration in the app's database/migrations/ (lyncs make:migration writes one): `lyncs migrate` runs every class that
     /// implements it, in the order of their names (M20261218120000_create_notes).
     /// </summary>
     public interface IMigration
@@ -1269,49 +1306,140 @@ public static class LynDb
             return this;
         }
 
+        /// <summary>The app's migrations: every class of its database/migrations/ and app/ that implements IMigration, by name.</summary>
+        public Migrator AddFrom(LynProject project)
+        {
+            foreach (var type in project.CompiledTypes()
+                .Where(t => typeof(IMigration).IsAssignableFrom(t) && !t.IsAbstract && t.GetConstructor(Type.EmptyTypes) is not null)
+                .OrderBy(t => t.Name, StringComparer.Ordinal))
+            {
+                var m = (IMigration)Activator.CreateInstance(type)!;
+                Add(type.Name, m.Up, m.Down);
+            }
+            return this;
+        }
+
         private void EnsureTable()
         {
-            Schema.Create(_conn, "lyn_migrations", t => t.Id().String("name", 190).String("ran_at", 40).Unique("name"));
+            Schema.Create(_conn, "lyn_migrations", t => t.Id().String("name", 190).String("ran_at", 40).Integer("batch", nullable: true).Unique("name"));
+            // Tables made before Lyn C# 0.9 have no batch: what they list is rolled back one at a time
+            if (!HasBatches())
+                _conn.Execute($"ALTER TABLE {Table} ADD {(_conn.Dialect == SqlDialect.SqlServer ? "" : "COLUMN ")}{_conn.Ident("batch")} INTEGER;");
         }
 
-        public List<string> Applied()
+        private string Table => _conn.Ident("lyn_migrations");
+
+        private bool HasBatches() => _conn.Columns("lyn_migrations").Contains("batch", StringComparer.OrdinalIgnoreCase);
+
+        private sealed record Ran(string Name, string? At, int? Batch);
+
+        /// <summary>What ran, oldest first. Creates nothing.</summary>
+        private List<Ran> RanSoFar()
         {
-            EnsureTable();
-            return _conn.QueryRows($"SELECT {_conn.Ident("name")} FROM {_conn.Ident("lyn_migrations")} ORDER BY {_conn.Ident("id")};")
-                .Select(r => r.TryGetValue("name", out var v) ? v?.ToString() ?? "" : "")
-                .Where(n => n.Length > 0).ToList();
+            if (!_conn.TableIsThere("lyn_migrations")) return new List<Ran>();
+            string batch = HasBatches() ? ", " + _conn.Ident("batch") : "";
+            return _conn.QueryRows($"SELECT {_conn.Ident("name")}, {_conn.Ident("ran_at")}{batch} FROM {Table} ORDER BY {_conn.Ident("id")};")
+                .Select(r => new Ran(Convert.ToString(r.GetValueOrDefault("name"), CultureInfo.InvariantCulture) ?? "",
+                    Convert.ToString(r.GetValueOrDefault("ran_at"), CultureInfo.InvariantCulture),
+                    r.GetValueOrDefault("batch") is { } b and not DBNull ? Convert.ToInt32(b, CultureInfo.InvariantCulture) : null))
+                .Where(r => r.Name.Length > 0).Select(r => r with { Name = NowCalled(r.Name) }).ToList();
         }
 
+        /// <summary>Before Lyn C# 0.9, lyncs migrate recorded M20260101_create_notes without its M.</summary>
+        private string NowCalled(string recorded) =>
+            _migrations.Any(m => m.Name == "M" + recorded) && _migrations.All(m => m.Name != recorded) ? "M" + recorded : recorded;
+
+        private void RenameOldRecords()
+        {
+            foreach (string name in _conn.QueryRows($"SELECT {_conn.Ident("name")} FROM {Table};").Select(r => Convert.ToString(r.GetValueOrDefault("name"), CultureInfo.InvariantCulture) ?? ""))
+                if (NowCalled(name) != name) _conn.Execute($"UPDATE {Table} SET {_conn.Ident("name")} = ? WHERE {_conn.Ident("name")} = ?;", new object?[] { NowCalled(name), name });
+        }
+
+        /// <summary>Which migration failed is the first thing to know when several are waiting.</summary>
+        private static void Named(string name, Action work)
+        {
+            try { work(); }
+            catch (Exception e) { throw new InvalidOperationException($"{name}: {e.Message}", e); }
+        }
+
+        public List<string> Applied() => RanSoFar().Select(r => r.Name).ToList();
+
+        // Two runs at once (the command and Studio): the second one waits for the first at BEGIN and then finds it recorded
+        private void InTransaction(Action work) => _conn.Transaction(_ => { work(); return true; }, immediate: _conn.Dialect == SqlDialect.Sqlite && !_conn.IsAdo);
+
+        private bool IsRecorded(string name) =>
+            _conn.QueryOne($"SELECT {_conn.Ident("name")} FROM {Table} WHERE {_conn.Ident("name")} = ?;", new object?[] { name }) is not null;
+
+        /// <summary>
+        /// Runs each migration that hasn't run, in the order they were added, each in a transaction with its own record:
+        /// one that throws leaves nothing behind (except on MySQL, which commits at every CREATE or ALTER) and stops the rest.
+        /// </summary>
         public List<string> Up()
         {
             EnsureTable();
-            var done = new HashSet<string>(Applied(), StringComparer.Ordinal);
+            RenameOldRecords();
+            var before = RanSoFar();
+            var done = new HashSet<string>(before.Select(r => r.Name), StringComparer.Ordinal);
+            int batch = (before.Max(r => r.Batch) ?? 0) + 1;
             var ran = new List<string>();
-            foreach (var m in _migrations)
+            foreach (var m in _migrations.Where(m => !done.Contains(m.Name)))
             {
-                if (done.Contains(m.Name)) continue;
-                m.Up(_conn);
-                _conn.Execute($"INSERT INTO {_conn.Ident("lyn_migrations")} ({_conn.Ident("name")}, {_conn.Ident("ran_at")}) VALUES (?, ?);",
-                    new object?[] { m.Name, DateTime.UtcNow.ToString("O") });
-                ran.Add(m.Name);
+                InTransaction(() =>
+                {
+                    if (IsRecorded(m.Name)) return;
+                    Named(m.Name, () => m.Up(_conn));
+                    _conn.Execute($"INSERT INTO {Table} ({_conn.Ident("name")}, {_conn.Ident("ran_at")}, {_conn.Ident("batch")}) VALUES (?, ?, ?);",
+                        new object?[] { m.Name, DateTime.UtcNow.ToString("O"), batch });
+                    ran.Add(m.Name);
+                });
             }
             return ran;
         }
 
-        public List<string> Down(int steps = 1)
+        /// <summary>Undoes the last <paramref name="steps"/> migrations, newest first. One whose class is gone is an error: nothing knows how to undo it.</summary>
+        public List<string> Down(int steps = 1) => Undo(Applied().AsEnumerable().Reverse().Take(steps).ToList());
+
+        private List<string> Undo(List<string> names)
         {
-            EnsureTable();
-            var applied = Applied();
             var rolled = new List<string>();
-            for (int i = applied.Count - 1; i >= 0 && rolled.Count < steps; i--)
+            if (names.Count > 0) RenameOldRecords();
+            foreach (string name in names)
             {
-                string name = applied[i];
-                var mig = _migrations.FirstOrDefault(m => m.Name == name);
-                mig?.Down?.Invoke(_conn);
-                _conn.Execute($"DELETE FROM {_conn.Ident("lyn_migrations")} WHERE {_conn.Ident("name")} = ?;", new object?[] { name });
-                rolled.Add(name);
+                var mig = _migrations.FirstOrDefault(m => m.Name == name)
+                    ?? throw new InvalidOperationException($"Can't roll back {name}: no class in the migrations folder has this name");
+                InTransaction(() =>
+                {
+                    if (!IsRecorded(name)) return; // rolled back by another one meanwhile
+                    Named(name, () => mig.Down?.Invoke(_conn));
+                    _conn.Execute($"DELETE FROM {Table} WHERE {_conn.Ident("name")} = ?;", new object?[] { name });
+                    rolled.Add(name);
+                });
             }
             return rolled;
+        }
+
+        /// <summary>Undoes the last batch: everything the last <see cref="Up"/> ran, newest first.</summary>
+        public List<string> DownBatch()
+        {
+            var ran = RanSoFar();
+            if (ran.Count == 0) return new List<string>();
+            int? last = ran[^1].Batch;
+            // The names, not their number: the second of two rollbacks at once must not go on with the batch before
+            return Undo(ran.AsEnumerable().Reverse().TakeWhile((r, i) => last is null ? i == 0 : r.Batch == last).Select(r => r.Name).ToList());
+        }
+
+        /// <summary>Each migration of the app and each one that ran: migration, status ("ran" or "pending"), batch and ran_at. Creates nothing.</summary>
+        public List<Dictionary<string, object?>> History()
+        {
+            var ran = RanSoFar().ToDictionary(r => r.Name, StringComparer.Ordinal);
+            return _migrations.Select(m => m.Name).Union(ran.Keys, StringComparer.Ordinal).OrderBy(n => n, StringComparer.Ordinal)
+                .Select(n => new Dictionary<string, object?>(StringComparer.Ordinal)
+                {
+                    ["migration"] = n,
+                    ["status"] = ran.ContainsKey(n) ? "ran" : "pending",
+                    ["batch"] = ran.GetValueOrDefault(n)?.Batch,
+                    ["ran_at"] = ran.GetValueOrDefault(n)?.At
+                }).ToList();
         }
 
         public List<Dictionary<string, object?>> Status()

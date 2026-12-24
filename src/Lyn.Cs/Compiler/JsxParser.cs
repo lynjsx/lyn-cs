@@ -37,6 +37,13 @@ public sealed class JsxParser
         return new ParseResult(cs, _nodes);
     }
 
+    /// <summary>The line on which the code between two braces begins.</summary>
+    private int CodeLine(int from, int end)
+    {
+        while (from < end && char.IsWhiteSpace(_src[from])) from++;
+        return LineAt(from);
+    }
+
     private int LineAt(int pos)
     {
         int line = 1;
@@ -319,7 +326,7 @@ public sealed class JsxParser
                     }
                     string val = _src.Substring(vs, i - vs);
                     if (i < end) i++;
-                    attrs.Add(new JsxAttr(aName, "string", val));
+                    attrs.Add(new JsxAttr(aName, "string", val, LineAt(aStart)));
                 }
                 else if (vc == '{')
                 {
@@ -327,7 +334,7 @@ public sealed class JsxParser
                     if (exprEnd < 0)
                         throw new LynErrors.CompileError($"Unclosed '{{' in attribute {aName}", _file, LineAt(i), 1);
                     string inner = ScanCSharp(i + 1, exprEnd, false).Trim();
-                    attrs.Add(new JsxAttr(aName, "expr", inner));
+                    attrs.Add(new JsxAttr(aName, "expr", inner, CodeLine(i + 1, exprEnd)));
                     i = exprEnd + 1;
                 }
                 else
@@ -337,7 +344,7 @@ public sealed class JsxParser
             }
             else
             {
-                attrs.Add(new JsxAttr(aName, "bool", "true"));
+                attrs.Add(new JsxAttr(aName, "bool", "true", LineAt(aStart)));
             }
         }
 
@@ -387,9 +394,10 @@ public sealed class JsxParser
                 if (exprEnd < 0)
                     throw new LynErrors.CompileError("Unclosed '{' in JSX expression", _file, exprLine, 1);
                 string inner = ScanCSharp(i + 1, exprEnd, false).Trim();
-                if (inner.Length > 0)
+                // {/* a note */} shows nothing: only a comment isn't a value
+                if (CSharpToJs.StripComments(inner).Trim().Length > 0)
                 {
-                    children.Add(new JsxExpr(inner, exprLine));
+                    children.Add(new JsxExpr(inner, CodeLine(i + 1, exprEnd)));
                 }
                 i = exprEnd + 1;
                 continue;

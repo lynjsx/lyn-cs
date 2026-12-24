@@ -127,9 +127,9 @@ public static class Validator
             case "list":
                 return val is IList ? null : $"The {field} must be a list.";
             case "email":
-                return s.Trim().Length <= MaxEmailLength && EmailRe.IsMatch(s.Trim()) ? null : $"The {field} must be a valid email address.";
+                return !HasLineBreak(s) && s.Trim().Length <= MaxEmailLength && EmailRe.IsMatch(s.Trim()) ? null : $"The {field} must be a valid email address.";
             case "url":
-                return Uri.TryCreate(s.Trim(), UriKind.Absolute, out var uri)
+                return !HasLineBreak(s) && Uri.TryCreate(s.Trim(), UriKind.Absolute, out var uri)
                     && (uri.Scheme is "http" or "https")
                     ? null : $"The {field} must be a valid http(s) URL.";
             case "min":
@@ -173,7 +173,7 @@ public static class Validator
                     ? null : $"The selected {field} is invalid.";
             }
             case "regex":
-                try { return Regex.IsMatch(s, arg, RegexOptions.None, RegexTimeout) ? null : $"The {field} format is invalid."; }
+                try { return Regex.IsMatch(s, s.EndsWith('\n') ? RealEnd(arg) : arg, RegexOptions.None, RegexTimeout) ? null : $"The {field} format is invalid."; }
                 catch (RegexMatchTimeoutException) { return $"The {field} format is invalid."; }
             case "confirmed":
             {
@@ -192,13 +192,41 @@ public static class Validator
         "array", "list", "email", "url", "min", "max", "in", "not_in", "regex", "confirmed",
     };
 
+    /// <summary>Spaces around a number or an address are what people type; a line break never is, and ends a header or a line of a file early.</summary>
+    private static bool HasLineBreak(string s) => s.AsSpan().IndexOfAny('\r', '\n') >= 0;
+
+    /// <summary>The pattern with $ as the end of the value: .NET's $ also matches before a last line break. One that turns (?m) on keeps its own meaning.</summary>
+    private static string RealEnd(string pattern)
+    {
+        if (Regex.IsMatch(pattern, @"\(\?[a-z]*m", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)) return pattern;
+        var sb = new System.Text.StringBuilder(pattern.Length + 4);
+        int depth = 0; // in [...], where $ is a character; a class can hold another: [a-z-[aeiou]]
+        for (int i = 0; i < pattern.Length; i++)
+        {
+            char c = pattern[i];
+            if (c == '\\' && i + 1 < pattern.Length) { sb.Append(c).Append(pattern[++i]); continue; }
+            if (c == '$' && depth == 0) { sb.Append(@"\z"); continue; }
+            sb.Append(c);
+            if (c == '[' && (depth == 0 || pattern[i - 1] == '-'))
+            {
+                depth++;
+                if (i + 1 < pattern.Length && pattern[i + 1] == '^') sb.Append(pattern[++i]);
+                if (i + 1 < pattern.Length && pattern[i + 1] == ']') sb.Append(pattern[++i]); // the first ] is a character
+            }
+            else if (c == ']' && depth > 0) depth--;
+        }
+        return sb.ToString();
+    }
+
     private static bool TryInt(object? val, out long result)
     {
         if (val is int i) { result = i; return true; }
         if (val is long l) { result = l; return true; }
         if (val is short s) { result = s; return true; }
         if (val is byte b) { result = b; return true; }
-        return long.TryParse(Convert.ToString(val, CultureInfo.InvariantCulture)?.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out result);
+        string text = Convert.ToString(val, CultureInfo.InvariantCulture) ?? "";
+        result = 0;
+        return !HasLineBreak(text) && long.TryParse(text.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out result);
     }
 
     private static bool TryDouble(object? val, out double result)
@@ -209,7 +237,9 @@ public static class Validator
             return true;
         }
         // "NaN" and "Infinity" parse as doubles but are not numbers a form means
-        return double.TryParse(Convert.ToString(val, CultureInfo.InvariantCulture)?.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out result)
+        string text = Convert.ToString(val, CultureInfo.InvariantCulture) ?? "";
+        result = 0;
+        return !HasLineBreak(text) && double.TryParse(text.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out result)
             && double.IsFinite(result);
     }
 }

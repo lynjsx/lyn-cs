@@ -63,8 +63,9 @@ public static class DocChallengeTests
         catch (InvalidOperationException) { Console.WriteLine("    (node not installed: skipped)"); return false; }
     }
 
-    /// <summary>Runs a scenario in Node with runtime/dist, in the fake browser of test/js, on the given pages.</summary>
-    private static void InBrowser(Dictionary<string, object?> pages, string scenario, string start = "/")
+    /// <summary>Runs a scenario in Node with runtime/dist, in the fake browser of test/js, on the given pages; <c>before</c> runs before
+    /// the page's scripts.</summary>
+    private static void InBrowser(Dictionary<string, object?> pages, string scenario, string start = "/", string before = "")
     {
         string root = RepoRoot() ?? throw new InvalidOperationException("repository not found");
         string dir = MakeTempDir("lyncs_dcrt_");
@@ -81,6 +82,7 @@ public static class DocChallengeTests
             console.error = (...a) => { logged.push(a.map(String).join(' ')); };
             console.warn = console.error;
             (async () => {
+              {{before}}
               for (const s of $$('script')) {
                 const src = s.getAttribute('src');
                 if (s.getAttribute('type') === 'application/json' || (src && src.includes('/hmr.js'))) continue;
@@ -685,6 +687,126 @@ public static class DocChallengeTests
                 """);
         });
 
+        Test("<textarea value={...}>: the server writes the value as its text, and the browser keeps it and what was typed before its scripts ran", () =>
+        {
+            var app = LynApp.FromDir(Project("ui/pages/index.lyncs", """
+                public LynNode Home() {
+                    var t = state("saved </textarea><i> & \"text\"");
+                    var lines = state("\nsecond");
+                    var none = state(null);
+                    var no = state(false);
+                    var n = state(0);
+                    var open = state(true);
+                    var rows = state(list(dict("id", 1, "n", "one"), dict("id", 2, "n", "two")));
+                    return (<form>
+                        <textarea class="plain" value={t}></textarea>
+                        <p>{open ? <b>{n}<textarea class="value" value={t} onInput={e => { t = e.target.value; }}></textarea></b> : <i>closed</i>}</p>
+                        <p>{open ? <b>{n}<textarea class="lines" value={lines}></textarea><textarea class="none" value={none}></textarea><textarea class="no" value={no}></textarea></b> : null}</p>
+                        <p>{open ? <b>{n}<textarea class="child">{t}</textarea><textarea class="both" value={t}>child {n}</textarea><textarea class="fixed" value="as it is"></textarea></b> : null}</p>
+                        <div>{map(rows, r => <p key={get(r, "id")}><textarea class={"row" + str(get(r, "id"))} value={get(r, "n")}></textarea></p>)}</div>
+                    </form>);
+                }
+                """, "ui/pages/still.lyncs", """
+                public LynNode Still() {
+                    string t = "\n<b>";
+                    return (<form><textarea name="a" value={t}></textarea><textarea name="b" value="fixed" rows={3}></textarea><textarea name="c" value={null}>child</textarea><textarea name="d" value></textarea><textarea name="e" value={3 > 2}></textarea><textarea name="f" value={3 > 4}></textarea><input value={"x"} /></form>);
+                }
+                """));
+            // A page without any script: the text is all that shows the value
+            AssertContains((string)PageOf(app, "/still")["body"]!, "<form><textarea name=\"a\">\n\n&lt;b&gt;</textarea><textarea name=\"b\" rows=\"3\">fixed</textarea>"
+                + "<textarea name=\"c\"></textarea><textarea name=\"d\"></textarea><textarea name=\"e\">1</textarea><textarea name=\"f\"></textarea><input value=\"x\"></form>");
+
+            if (!HasNode()) return;
+            const string names = """
+                const area = (name) => $('textarea[class="' + name + '"]');
+                const names = ['plain', 'value', 'lines', 'none', 'no', 'child', 'both', 'fixed', 'row1', 'row2'];
+                const values = () => names.map((name) => area(name).value);
+                const S = $$('[data-pe-comp]').map((el) => el.__peState).find(Boolean);
+                """;
+            var pages = Map("/", PageOf(app, "/"));
+            InBrowser(pages, names + """
+                const t = 'saved </textarea><i> & "text"';
+                const served = [t, t, '\nsecond', '', '', t, t, 'as it is', 'one', 'two'];
+                const field = area('value');
+                assert.deepStrictEqual(values(), served, 'hydrated');
+                assert.strictEqual(field.dirty, false, 'nothing set the value: a form can still reset it');
+                S.n = 1;
+                await settle();
+                assert.deepStrictEqual(values(), served, 'rendered again');
+                assert.strictEqual(area('value'), field, 'the same element');
+                S.t = 'new';
+                S.lines = null;
+                S.none = 'x';
+                await settle();
+                assert.deepStrictEqual(values(), ['new', 'new', '', 'x', '', 'new', 'new', 'as it is', 'one', 'two'], 'changed');
+                assert.strictEqual(field.defaultValue, 'new', 'what a reset brings back, as with an <input>');
+                S.open = false;
+                await settle();
+                S.open = true;
+                await settle();
+                assert.deepStrictEqual([area('value').value, area('both').value, area('both').textContent], ['new', 'new', ''], 'made in the browser');
+                """);
+            InBrowser(pages, names + """
+                assert.deepStrictEqual(values(), names.map(() => 'typed'), 'kept');
+                const field = area('value');
+                field.value = 'typed on';
+                field.dispatchEvent({ type: 'input' });
+                await settle();
+                assert.strictEqual(S.t, 'typed on');
+                assert.deepStrictEqual([field.value, area('both').value], ['typed on', 'typed on']);
+                """, before: "for (const area of $$('textarea')) area.value = 'typed';");
+        });
+
+        Test("<select value={...}>: the server marks the option of that value, on a page without scripts and in a block", () =>
+        {
+            const string options = """
+                <option value="a">A</option><option value="b" selected>B</option><option value="x &gt; &quot;y&quot;">C</option><option value="1">One</option>
+                """;
+            var app = LynApp.FromDir(Project("ui/pages/still.lyncs", """
+                public LynNode Still() {
+                    string b = "b"; string odd = "x > \"y\""; string text = "Two words"; int one = 1; bool yes = true; string? none = null;
+                    var many = new List<string> { "a", "b" };
+                    var few = new List<string>();
+                    var rows = new List<string> { "north", "south" };
+                    return (<form>
+                        <select id="fixed" value="b"><option value="a">A</option><option value="b">B</option><option value="b">again</option></select>
+                        <select id="text" value={text}><option>One</option><option>Two
+                            words</option></select>
+                        <select id="other" value={"a"}>OPTIONS</select>
+                        <select id="odd" value={odd}>OPTIONS</select>
+                        <select id="one" value={one}>OPTIONS</select>
+                        <select id="yes" value={yes}>OPTIONS</select>
+                        <select id="none" value={none}><option value="">Choose</option><option value="b" selected>B</option></select>
+                        <select id="nothing" value={"zz"}>OPTIONS</select>
+                        <select id="many" multiple value={many}>OPTIONS</select>
+                        <select id="few" multiple value={few}>OPTIONS</select>
+                        <select id="groups" value={"south"}>{rows.Select(r => <optgroup label={r}><option value={r}>{r}</option></optgroup>)}</select>
+                        <select id="own"><option value="a">A</option><option value="b" selected>B</option></select>
+                    </form>);
+                }
+                """.Replace("OPTIONS", options.Trim()), "ui/pages/index.lyncs", """
+                public LynNode Home() {
+                    string pick = state("b"); bool open = state(true); int n = state(0);
+                    return (<form>
+                        <select id="plain" value={pick}><option value="a">A</option><option value="b">B</option></select>
+                        <p>{open ? <b>{n}<select id="block" value={pick} onChange={e => { pick = e.target.value; }}><option value="a">A</option><option value="b">B</option></select></b> : null}</p>
+                    </form>);
+                }
+                """));
+            string body = (string)PageOf(app, "/still")["body"]!;
+            string Marked(string html, string id)
+            {
+                string select = System.Text.RegularExpressions.Regex.Match(html, $"<select[^>]* id=\"{id}\"[^>]*>(.*?)</select>", System.Text.RegularExpressions.RegexOptions.Singleline).Value;
+                AssertTrue(select != "" && !select[..select.IndexOf('>')].Contains(" value="), id + ": a select has no value attribute: " + select);
+                return string.Join("|", System.Text.RegularExpressions.Regex.Matches(select, "<option([^>]*) selected>([^<]*)").Select(m => m.Groups[2].Value.Contains("words") ? "words" : m.Groups[2].Value));
+            }
+            foreach (var (id, wanted) in new[] { ("fixed", "B"), ("text", "words"), ("other", "A"), ("odd", "C"), ("one", "One"), ("yes", "One"), ("none", "Choose"),
+                ("nothing", ""), ("many", "A|B"), ("few", ""), ("groups", "south"), ("own", "B") })
+                AssertEqual(wanted, Marked(body, id), id);
+            string home = (string)PageOf(app, "/")["body"]!;
+            AssertEqual("B B", Marked(home, "plain") + " " + Marked(home, "block"), "with state");
+        });
+
         Test("A focused keyed row keeps its focus when it moves (template rows and element rows)", () =>
         {
             if (!HasNode()) return;
@@ -806,12 +928,9 @@ public static class DocChallengeTests
             var home = PageOf(app, "/");
             var broken = PageOf(app, "/");
             string body = BreakSecondScript((string)broken["body"]!);
-            // The page a dev server renders (lyn serve)
-            if (!body.Contains("name=\"lyn-hmr\"", StringComparison.Ordinal))
-                body = body.Replace("</head>", "<meta name=\"lyn-hmr\" content=\"/_lyn/hmr\"></head>");
+            AssertContains(body, "<meta name=\"lyn-hmr\" content=\"/_lyn/hmr\" />", "the page a dev server renders starts hot reload");
             broken["body"] = body;
             InBrowser(Map("/", home, "/edited", broken), """
-                (0, eval)(fs.readFileSync(dist + '/hmr.js', 'utf8'));
                 // The fingerprint the dev server answers with, and the page it renders once a file changed
                 let fingerprint = { code: '1', css: 'a' };
                 let edited = false;
@@ -823,7 +942,7 @@ public static class DocChallengeTests
                 };
                 __lyn.hmrPoll = true;
                 __lyn.hmrInterval = 1e9;
-                __lyn.hot('/_lyn/hmr');
+                (0, eval)(fs.readFileSync(dist + '/hmr.js', 'utf8')); // reads the page's lyn-hmr tag
                 await settle(20);
                 $('.c').dispatchEvent({ type: 'click' });
                 await settle(20);
@@ -1086,8 +1205,8 @@ public static class DocChallengeTests
 
         Test("DC-21 docs/auth-and-middleware.md: the LynStartup example signs Ada in under serve's startup", () =>
         {
-            string code = DocSnippet("auth-and-middleware.md", "// src/LynStartup.cs");
-            var app = LynApp.FromDir(Project("src/LynStartup.cs", code, "ui/pages/index.lyncs", "public LynNode Home() => <p>hi</p>;\n"));
+            string code = DocSnippet("auth-and-middleware.md", "// app/LynStartup.cs");
+            var app = LynApp.FromDir(Project("app/LynStartup.cs", code, "ui/pages/index.lyncs", "public LynNode Home() => <p>hi</p>;\n"));
             AssertTrue(app.RunStartup());
             var user = Lyn.Auth.LynAuth.Attempt("ada@example.com", "secret123", identifierCol: "email");
             AssertTrue(user is not null, "the user registered at startup can't sign in");

@@ -112,12 +112,11 @@ public static class Page
     public static void redirect(string url, int statusCode = 302)
     {
         if (string.IsNullOrWhiteSpace(url)) return;
-        string trimmed = url.Trim();
-        if (!IsSafeRedirectUrl(trimmed))
+        if (!IsSafeRedirectUrl(url))
             throw new LynErrors.HttpError("Unsafe redirect URL", 400);
         if (Current.Value is { } st)
         {
-            st.RedirectUrl = trimmed;
+            st.RedirectUrl = url;
             st.RedirectStatus = statusCode;
             st.RedirectExternal = false;
         }
@@ -125,7 +124,9 @@ public static class Page
 
     /// <summary>
     /// Page.redirect stays on this site: a local path, or an absolute URL for this request's own host or a host in
-    /// lyn.json "redirect_hosts" (anything else is sent to "/" and logged). Use redirectExternal to leave on purpose.
+    /// lyn.json "redirect_hosts" (anything else is sent to "/" and logged). Use redirectExternal to leave on purpose. An
+    /// address with a space in front or a control character anywhere is refused: browsers drop those, so " //evil.example"
+    /// is another site.
     /// </summary>
     public static void Redirect(string url, int statusCode = 302) => redirect(url, statusCode);
 
@@ -160,10 +161,9 @@ public static class Page
     public static string SanitizeLocalPath(string? target, string fallback = "/")
     {
         if (string.IsNullOrWhiteSpace(target)) return fallback;
-        string t = target.Trim();
-        if (t.Contains('\r') || t.Contains('\n') || t.Contains('\\')) return fallback;
-        if (!t.StartsWith('/') || t.StartsWith("//", StringComparison.Ordinal)) return fallback;
-        return t;
+        // Not trimmed first: a browser drops spaces and control characters before an address, and then " /x" may be anything
+        if (HasUnsafeChars(target) || !target.StartsWith('/') || target.StartsWith("//", StringComparison.Ordinal)) return fallback;
+        return target;
     }
 
     // Browsers read "\" as "/" in URLs ("/\evil.example" is "//evil.example") and drop tabs and newlines

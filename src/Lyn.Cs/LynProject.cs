@@ -42,28 +42,34 @@ public sealed partial class LynProject : IDisposable
         string Html, int Status, Dictionary<string, string> Headers,
         string? RedirectUrl, int RedirectStatus, ComponentContext Context, bool RedirectExternal = false);
 
-    public sealed record CheckResult(int Files, List<Dictionary<string, object?>> Diagnostics, bool Ok);
+    public sealed record CheckResult(int Files, List<Dictionary<string, object?>> Diagnostics, bool Ok)
+    {
+        /// <summary>The checked files, called as in the diagnostics.</summary>
+        public List<string> Paths { get; init; } = new();
+    }
     public sealed record RouteMatch<T>(T Route, Dictionary<string, string> Params);
     public sealed record FragmentResult(string Html, ComponentContext Context);
 
     private sealed record CompiledPattern(Regex Regex, List<string> Names);
 
     private readonly object _sync = new();
-    private readonly Dictionary<string, long> _fileMtimes = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, FileCompiler.CompiledFile> _compiledFiles = new(StringComparer.Ordinal);
-    private readonly List<string> _sourceMapped = new();
-    private readonly Dictionary<string, CompEntry> _components = new(StringComparer.Ordinal);
-    private readonly List<PageRoute> _pageRoutes = new();
-    private readonly List<EndpointRoute> _endpoints = new();
-    private readonly List<AdminFnEntry> _adminOnlyFunctions = new();
+    // Each build makes its own; one that fails leaves the last build's in place
+    private Dictionary<string, FileCompiler.CompiledFile> _compiledFiles = new(StringComparer.Ordinal);
+    private List<string> _sourceMapped = new();
+    private Dictionary<string, CompEntry> _components = new(StringComparer.Ordinal);
+    private List<PageRoute> _pageRoutes = new();
+    private List<EndpointRoute> _endpoints = new();
+    private List<AdminFnEntry> _adminOnlyFunctions = new();
+    /// <summary>The state of the source files the running build was made of; null: the last build failed (or there was none).</summary>
+    private string? _builtFrom;
     private RoslynCompiler.CollectibleContext? _currentLoadContext;
     private Assembly? _currentAssembly;
 
-    /// <summary>A class of the project's compiled code (src/**/*.cs and .lyncs files), by full or simple name.</summary>
-    /// <summary>The top-level types compiled from the project's .lyncs and src/**/*.cs (empty before the first build).</summary>
+    /// <summary>The top-level types compiled from the project's .lyncs files and its app/ and migrations (empty before the first build).</summary>
     public IEnumerable<Type> CompiledTypes() =>
         _currentAssembly is null ? Array.Empty<Type>() : _currentAssembly.GetTypes().Where(t => !t.IsNested);
 
+    /// <summary>A class of the project's compiled code (its .cs and .lyncs files), by full or simple name.</summary>
     public Type? FindCompiledType(string name)
     {
         var asm = _currentAssembly;
@@ -82,6 +88,9 @@ public sealed partial class LynProject : IDisposable
     public IReadOnlyList<EndpointRoute> Endpoints => _endpoints;
     public IReadOnlyList<AdminFnEntry> AdminOnlyFunctions => _adminOnlyFunctions;
     public IReadOnlyDictionary<string, FileCompiler.CompiledFile> CompiledFiles => _compiledFiles;
+
+    /// <summary>Sees the compiled assembly before any of its code can run, and throws to refuse it (Studio's remote demos).</summary>
+    internal Action<byte[]>? InspectAssembly { get; init; }
 
     public LynProject(LynConfig config)
     {
@@ -116,174 +125,215 @@ public sealed partial class LynProject : IDisposable
         return this;
     }
 
+    /// <summary>
+    /// Builds again when a .lyncs or .cs file of the project changed since the running build. Throws the compiler's
+    /// error when it doesn't build (again on each call until the file is right); the last build stays in place then.
+    /// </summary>
     public bool ReloadIfChanged()
     {
         if (!Config.Dev) return false;
         lock (_sync)
         {
-            var found = DiscoverFiles();
-            bool changed = found.Count != _fileMtimes.Count;
-            if (!changed)
-            {
-                foreach (string p in found)
-                {
-                    long mt = Mtime(p);
-                    if (!_fileMtimes.TryGetValue(p, out long old) || old != mt)
-                    {
-                        changed = true;
-                        break;
-                    }
-                }
-            }
-            if (changed) Rebuild();
-            return changed;
+            if (_builtFrom is not null && _builtFrom == CodeState()) return false;
+            Rebuild();
+            return true;
         }
     }
 
+    /// <summary>A file as it would be, for <see cref="ProblemWith"/>: the build reads this text in place of what is on disk.</summary>
+    private (string Path, string Source)? _planned;
+
     private List<string> DiscoverFiles()
     {
-        if (!Directory.Exists(Config.UiDir)) return new List<string>();
-        return Directory.EnumerateFiles(Config.UiDir, "*.lyncs", SearchOption.AllDirectories)
-            .Select(Path.GetFullPath)
-            .OrderBy(p => p, StringComparer.Ordinal)
-            .ToList();
+        var files = Config.SourceFiles();
+        if (_planned is { } p && !files.Contains(p.Path))
+        {
+            files.Add(p.Path);
+            files.Sort(StringComparer.Ordinal);
+        }
+        return files;
     }
 
-    private static long Mtime(string p)
+    private string SourceOf(string path) =>
+        _planned is { } p && p.Path == path ? p.Source : File.ReadAllText(path, Encoding.UTF8);
+
+    private string CodeState() => StateOf(Config.SourceFiles().Concat(Config.CodeFiles()));
+
+    /// <summary>When and how large each file is, as one short text: it changes with any of them, and reads none.</summary>
+    private string StateOf(IEnumerable<string> files)
     {
-        try { return File.GetLastWriteTimeUtc(p).Ticks; }
-        catch { return 0L; }
+        var sb = new StringBuilder();
+        foreach (string f in files)
+        {
+            var info = new FileInfo(f);
+            sb.Append(DisplayPath(f)).Append('|');
+            if (info.Exists) sb.Append(info.LastWriteTimeUtc.Ticks).Append('|').Append(info.Length);
+            sb.Append('\n');
+        }
+        return FileCompiler.Sha1Hex(sb.ToString());
     }
+
+    /// <summary>
+    /// What /_lyn/hmr answers: "code" changes with every .lyncs and .cs file of the project, "css" with the stylesheets
+    /// in public/. It compiles nothing, so a file with a mistake counts as a change too.
+    /// </summary>
+    public Dictionary<string, object?> HmrFingerprint() => new(StringComparer.Ordinal)
+    {
+        ["code"] = CodeState(),
+        ["css"] = StateOf(LynConfig.FilesIn(Config.PublicDir, "*.css").OrderBy(f => f, StringComparer.Ordinal)),
+        ["version"] = VersionHash
+    };
+
+    /// <summary>How long the last build took, in milliseconds, and when it ended.</summary>
+    public double LastBuildMs { get; private set; }
+    public DateTimeOffset? LastBuildAt { get; private set; }
 
     public void Rebuild()
     {
         lock (_sync)
         {
-            var paths = DiscoverFiles();
-            foreach (string fqcn in _sourceMapped) LynSourceMap.Unregister(fqcn);
-            _sourceMapped.Clear();
-            _fileMtimes.Clear();
-            _compiledFiles.Clear();
-            _components.Clear();
-            _pageRoutes.Clear();
-            _endpoints.Clear();
-            _adminOnlyFunctions.Clear();
+            var before = (_compiledFiles, _sourceMapped, _components, _pageRoutes, _endpoints, _adminOnlyFunctions, NotFoundRoute, ServerRegistry, VersionHash);
+            string state = CodeState();
+            _builtFrom = null;
+            _compiledFiles = new(StringComparer.Ordinal);
+            _sourceMapped = new();
+            _components = new(StringComparer.Ordinal);
+            _pageRoutes = new();
+            _endpoints = new();
+            _adminOnlyFunctions = new();
             NotFoundRoute = null;
             ServerRegistry = new ServerRegistry();
-
-            if (paths.Count == 0)
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            try
             {
-                VersionHash = BrowserRuntime.Version();
-                return;
+                Build();
+                foreach (string fqcn in before._sourceMapped) LynSourceMap.Unregister(fqcn);
+                _builtFrom = state;
             }
-
-            int buildId = Interlocked.Increment(ref _buildSeq);
-            var hashes = new List<string>();
-            var sources = new List<(string FileName, string SourceCode)>();
-            var byClass = new Dictionary<string, FileCompiler.CompiledFile>(StringComparer.Ordinal);
-            int seq = 0;
-            var rpcNames = FileCompiler.ProjectServerFunctions(paths);
-
-            foreach (string p in paths)
+            catch
             {
-                _fileMtimes[p] = Mtime(p);
-                string cls = $"F_{buildId}_{++seq}_{FileCompiler.Sha1Hex(p)[..8]}";
-                var cf = FileCompiler.CompileFile(p, cls, rpcNames);
-                _compiledFiles[p] = cf;
-                hashes.Add(cf.Hash);
-                sources.Add((cls + ".cs", cf.CSharpCode));
-                byClass[cls] = cf;
-                LynSourceMap.Register(cf.FullClassName, cf.File, DisplayPath(p), cf.LineMap);
-                _sourceMapped.Add(cf.FullClassName);
+                foreach (string fqcn in _sourceMapped) LynSourceMap.Unregister(fqcn);
+                (_compiledFiles, _sourceMapped, _components, _pageRoutes, _endpoints, _adminOnlyFunctions, NotFoundRoute, ServerRegistry, VersionHash) = before;
+                throw;
             }
-
-            CheckComponentReferences();
-            var browserCalls = BrowserCalls(_compiledFiles.Values);
-            CheckNames(browserCalls);
-
-            // Include optional user helper C# files under `<project>/src/**/*.cs`
-            string projSrc = Path.Combine(Config.Root, "src");
-            if (Directory.Exists(projSrc))
+            finally
             {
-                foreach (string csFile in Directory.EnumerateFiles(projSrc, "*.cs", SearchOption.AllDirectories))
-                {
-                    string abs = Path.GetFullPath(csFile);
-                    sources.Add((abs, File.ReadAllText(abs, Encoding.UTF8)));
-                }
+                LastBuildMs = clock.Elapsed.TotalMilliseconds;
+                LastBuildAt = DateTimeOffset.UtcNow;
             }
-
-            var compiled = RoslynCompiler.Compile($"LynCompiled_{buildId}", sources, byClass);
-            UnloadContext();
-            _currentLoadContext = compiled.LoadContext;
-            _currentAssembly = compiled.Assembly;
-
-            var layoutsByDir = LayoutsByDir(_compiledFiles.Select(kv => (kv.Key, kv.Value.Analysis)));
-
-            foreach (var kv in _compiledFiles)
-            {
-                string path = kv.Key;
-                var cf = kv.Value;
-                Type type = compiled.Assembly.GetType(cf.FullClassName, true)!;
-                object instance = Activator.CreateInstance(type)!;
-
-                foreach (var cd in cf.Analysis.Components)
-                {
-                    MethodInfo method = type.GetMethod(cd.Name, new[] { typeof(Dictionary<string, object?>) })!;
-                    cf.JsComponents.TryGetValue(cd.Name, out string? js);
-                    cf.Meta.TryGetValue(cd.Name, out var meta);
-                    _components[cd.Name] = new CompEntry(
-                        cd.Name, instance, method, js ?? "", meta, path, cd.Line,
-                        cd.Route, cd.Auth, cd.Permissions, cd.Params, cd.RateLimit,
-                        CreateMiddlewares(type, cd.Name, cd.Line, cd.Middlewares, path));
-                }
-
-                foreach (var page in PagesOf(path, cf.Analysis))
-                {
-                    var pat = CompilePattern(page.Pattern);
-                    var route = new PageRoute(page.Pattern, pat.Regex, pat.Names, page.Comp, LayoutsForFile(path, layoutsByDir), path, page.Explicit);
-                    if (page.NotFound) NotFoundRoute = route;
-                    else _pageRoutes.Add(route);
-                }
-
-                foreach (var fn in cf.Analysis.Functions)
-                {
-                    MethodInfo? m = FindMethod(type, fn.Name, fn.Params.Count);
-                    if (m is null) continue;
-
-                    if (fn.Route is not null)
-                    {
-                        var pat = CompilePattern(fn.Route.Path);
-                        _endpoints.Add(new EndpointRoute(
-                            fn.Route.Path, pat.Regex, pat.Names, fn.Route.Methods, fn.Name,
-                            instance, m, fn.Params, fn.Auth, fn.RateLimit, fn.Permissions,
-                            fn.Admin, fn.DocSummary, path, fn.Line, CreateMiddlewares(type, fn.Name, fn.Line, fn.Middlewares, path)));
-                    }
-                    else if (!fn.IsPrivate)
-                    {
-                        // [Admin] functions are for the Admin Console only, never for /_lyn/rpc
-                        if (fn.Admin is not null)
-                        {
-                            _adminOnlyFunctions.Add(new AdminFnEntry(
-                                fn.Name, instance, m, fn.Params, fn.Auth, fn.RateLimit,
-                                fn.Permissions, fn.Admin, fn.DocSummary, path, fn.Line, CreateMiddlewares(type, fn.Name, fn.Line, fn.Middlewares, path)));
-                        }
-                        else
-                        {
-                            ServerRegistry.Register(new ServerRegistry.Entry(
-                                fn.Name, instance, m, fn.Params, fn.Auth, fn.RateLimit, fn.Service,
-                                fn.Permissions, fn.Admin, fn.DocSummary, path, fn.Line, CreateMiddlewares(type, fn.Name, fn.Line, fn.Middlewares, path))
-                            { CalledFromBrowser = browserCalls.Contains(fn.Name) });
-                        }
-                    }
-                }
-            }
-
-            CheckGuardsApply();
-
-            // Sort routes: explicit first, static segments before params, catch-all last
-            _pageRoutes.Sort(ComparePageRoutes);
-            VersionHash = FileCompiler.Sha1Hex(string.Join("|", hashes) + "|" + BrowserRuntime.Version())[..12];
         }
+    }
+
+    private void Build()
+    {
+        var paths = DiscoverFiles();
+        var code = Config.CodeFiles();
+        if (paths.Count == 0 && code.Count == 0)
+        {
+            VersionHash = BrowserRuntime.Version();
+            return;
+        }
+
+        int buildId = Interlocked.Increment(ref _buildSeq);
+        var hashes = new List<string>();
+        var sources = new List<(string FileName, string SourceCode)>();
+        var byClass = new Dictionary<string, FileCompiler.CompiledFile>(StringComparer.Ordinal);
+        int seq = 0;
+        var rpcNames = FileCompiler.ProjectServerFunctions(paths, SourceOf);
+
+        foreach (string p in paths)
+        {
+            string cls = $"F_{buildId}_{++seq}_{FileCompiler.Sha1Hex(p)[..8]}";
+            var cf = FileCompiler.CompileSource(SourceOf(p), p, cls, rpcNames);
+            _compiledFiles[p] = cf;
+            hashes.Add(cf.Hash);
+            sources.Add((cls + ".cs", cf.CSharpCode));
+            byClass[cls] = cf;
+            LynSourceMap.Register(cf.FullClassName, cf.File, DisplayPath(p), cf.LineMap);
+            _sourceMapped.Add(cf.FullClassName);
+        }
+
+        CheckComponentReferences();
+        var browserCalls = BrowserCalls(_compiledFiles.Values);
+        CheckNames(browserCalls);
+
+        foreach (string cs in code)
+        {
+            sources.Add((cs, File.ReadAllText(cs, Encoding.UTF8)));
+            LynSourceMap.Register(cs, DisplayPath(cs));
+        }
+
+        var compiled = RoslynCompiler.Compile($"LynCompiled_{buildId}", sources, byClass, InspectAssembly);
+        UnloadContext();
+        _currentLoadContext = compiled.LoadContext;
+        _currentAssembly = compiled.Assembly;
+
+        var layoutsByDir = LayoutsByDir(_compiledFiles.Select(kv => (kv.Key, kv.Value.Analysis)));
+
+        foreach (var kv in _compiledFiles)
+        {
+            string path = kv.Key;
+            var cf = kv.Value;
+            Type type = compiled.Assembly.GetType(cf.FullClassName, true)!;
+            object instance = Activator.CreateInstance(type)!;
+
+            foreach (var cd in cf.Analysis.Components)
+            {
+                MethodInfo method = type.GetMethod(cd.Name, new[] { typeof(Dictionary<string, object?>) })!;
+                cf.JsComponents.TryGetValue(cd.Name, out string? js);
+                cf.Meta.TryGetValue(cd.Name, out var meta);
+                _components[cd.Name] = new CompEntry(
+                    cd.Name, instance, method, js ?? "", meta, path, cd.Line,
+                    cd.Route, cd.Auth, cd.Permissions, cd.Params, cd.RateLimit,
+                    CreateMiddlewares(type, cd.Name, cd.Line, cd.Middlewares, path));
+            }
+
+            foreach (var page in PagesOf(path, cf.Analysis))
+            {
+                var pat = CompilePattern(page.Pattern);
+                var route = new PageRoute(page.Pattern, pat.Regex, pat.Names, page.Comp, LayoutsForFile(path, layoutsByDir), path, page.Explicit);
+                if (page.NotFound) NotFoundRoute = route;
+                else _pageRoutes.Add(route);
+            }
+
+            foreach (var fn in cf.Analysis.Functions)
+            {
+                MethodInfo? m = FindMethod(type, fn.Name, fn.Params.Count);
+                if (m is null) continue;
+
+                if (fn.Route is not null)
+                {
+                    var pat = CompilePattern(fn.Route.Path);
+                    _endpoints.Add(new EndpointRoute(
+                        fn.Route.Path, pat.Regex, pat.Names, fn.Route.Methods, fn.Name,
+                        instance, m, fn.Params, fn.Auth, fn.RateLimit, fn.Permissions,
+                        fn.Admin, fn.DocSummary, path, fn.Line, CreateMiddlewares(type, fn.Name, fn.Line, fn.Middlewares, path)));
+                }
+                else if (!fn.IsPrivate)
+                {
+                    // [Admin] functions are for the Admin Console only, never for /_lyn/rpc
+                    if (fn.Admin is not null)
+                    {
+                        _adminOnlyFunctions.Add(new AdminFnEntry(
+                            fn.Name, instance, m, fn.Params, fn.Auth, fn.RateLimit,
+                            fn.Permissions, fn.Admin, fn.DocSummary, path, fn.Line, CreateMiddlewares(type, fn.Name, fn.Line, fn.Middlewares, path)));
+                    }
+                    else
+                    {
+                        ServerRegistry.Register(new ServerRegistry.Entry(
+                            fn.Name, instance, m, fn.Params, fn.Auth, fn.RateLimit, fn.Service,
+                            fn.Permissions, fn.Admin, fn.DocSummary, path, fn.Line, CreateMiddlewares(type, fn.Name, fn.Line, fn.Middlewares, path))
+                        { CalledFromBrowser = browserCalls.Contains(fn.Name) });
+                    }
+                }
+            }
+        }
+
+        CheckGuardsApply();
+
+        // Sort routes: explicit first, static segments before params, catch-all last
+        _pageRoutes.Sort(ComparePageRoutes);
+        VersionHash = FileCompiler.Sha1Hex(string.Join("|", hashes) + "|" + BrowserRuntime.Version())[..12];
     }
 
     private static IReadOnlyList<Http.ILynMiddleware>? CreateMiddlewares(
@@ -350,6 +400,8 @@ public sealed partial class LynProject : IDisposable
         return 1;
     }
 
+    private static readonly Regex PartNameRe = new("(?<=/)([:*])[^/]*", RegexOptions.CultureInvariant);
+
     /// <summary>
     /// Components and server functions are known by their name in the whole app: of two with one name, the one loaded
     /// last would replace the other, with its guards (a [Permission] on one, none on the other). A compile error.
@@ -363,6 +415,18 @@ public sealed partial class LynProject : IDisposable
             foreach (var fn in cf.Analysis.Functions)
                 if (fn.Service is not null || fn.Admin is not null || fn.Auth is not null || fn.RateLimit is not null || fn.Permissions.Count > 0)
                     byName.Add(fn.Name);
+        // One page, layout and 404 page for a place: which of two files counts would be a matter of their order
+        var places = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var cf in _compiledFiles.Values)
+        {
+            if (Config.PagesDir() is not { } pagesDir || !LynConfig.Within(cf.File, pagesDir) || cf.Analysis.Components.Count == 0) continue;
+            string stem = SourceFile.Name(cf.File), kind = IsLayout(stem) ? "layout" : IsNotFound(stem) ? "not_found" : "";
+            if (kind.Length == 0 && cf.Analysis.Components[^1].Route is not null) continue; // its address is its own
+            // (the names of an address's parts don't matter: [id] and [slug] take the same addresses)
+            string place = kind.Length > 0 ? Path.Combine(Path.GetDirectoryName(cf.File)!, kind) : PartNameRe.Replace(FilePathToRoute(pagesDir, cf.File), "$1");
+            if (!places.TryAdd(place, cf.File))
+                throw new LynErrors.CompileError($"{DisplayPath(cf.File)} and {DisplayPath(places[place])} are both the {(kind == "layout" ? "layout of this folder" : kind.Length > 0 ? "404 page of this folder" : "page of the same address")}: keep one of them", cf.File, 1, 1);
+        }
         var seen = new Dictionary<string, (string File, int Line)>(StringComparer.Ordinal);
         void Add(string what, string kind, string hint, string file, int line)
         {
@@ -399,7 +463,7 @@ public sealed partial class LynProject : IDisposable
         {
             case JsxComponent cp:
                 if (!defined.Contains(cp.Name))
-                    throw new LynErrors.CompileError($"Unknown component <{cp.Name}> (not defined in any .lyncs file under ui/)", file, cp.Line, 1);
+                    throw new LynErrors.CompileError($"Unknown component <{cp.Name}> (not defined in any source file of the project)", file, cp.Line, 1);
                 foreach (var c in cp.Children) CheckJsxComponents(c, defined, file);
                 break;
             case JsxElement el:
@@ -417,91 +481,55 @@ public sealed partial class LynProject : IDisposable
         ?? type.GetMethods(BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly)
             .FirstOrDefault(m => m.Name == name);
 
+    /// <summary>
+    /// Every mistake the compilers find in the project as it is on disk (and lyn.json's values that can't be used). The
+    /// running build stays as it is: new classes would start anew what the app keeps in memory.
+    /// </summary>
     public CheckResult CheckAll()
     {
-        var paths = DiscoverFiles();
         var diagnostics = new List<Dictionary<string, object?>>();
-        var compiled = new List<FileCompiler.CompiledFile>();
-        var byClass = new Dictionary<string, FileCompiler.CompiledFile>(StringComparer.Ordinal);
-        var sources = new List<(string FileName, string SourceCode)>();
-
-        int seq = 0;
-        var rpcNames = FileCompiler.ProjectServerFunctions(paths);
+        if (Config.WrongTypesNotice() is { } wrong) diagnostics.Add(Diagnostic("lyn.json", 1, 1, wrong));
+        var paths = DiscoverFiles();
+        int others = diagnostics.Count, seq = 0;
+        var rpcNames = FileCompiler.ProjectServerFunctions(paths, SourceOf);
         foreach (string p in paths)
         {
-            try
-            {
-                string cls = $"Chk_{++seq}_{FileCompiler.Sha1Hex(p)[..8]}";
-                var cf = FileCompiler.CompileFile(p, cls, rpcNames);
-                compiled.Add(cf);
-                byClass[cls] = cf;
-                sources.Add((cls + ".cs", cf.CSharpCode));
-            }
-            catch (LynErrors.CompileError ce)
-            {
-                diagnostics.Add(new Dictionary<string, object?>
-                {
-                    ["file"] = DisplayPath(ce.File),
-                    ["line"] = ce.Line,
-                    ["col"] = ce.Column,
-                    ["message"] = ce.Message
-                });
-            }
+            try { FileCompiler.CompileSource(SourceOf(p), p, $"Chk_{++seq}", rpcNames); }
+            catch (LynErrors.CompileError ce) { diagnostics.Add(Diagnostic(ce)); }
         }
+        // Then what takes the whole project: component names, guards and the C# compiler
+        if (diagnostics.Count == others) diagnostics.AddRange(WholeBuildProblems(null));
+        return new CheckResult(paths.Count, diagnostics, diagnostics.Count == 0) { Paths = paths.Select(DisplayPath).ToList() };
+    }
 
-        if (diagnostics.Count == 0 && compiled.Count > 0)
-        {
-            // Verify unknown components & full Roslyn type-check!
-            var defined = new HashSet<string>(compiled.SelectMany(c => c.Analysis.Components).Select(c => c.Name), StringComparer.Ordinal);
-            foreach (var cf in compiled)
-            {
-                try
-                {
-                    foreach (var node in cf.Analysis.JsxNodes) CheckJsxComponents(node, defined, cf.File);
-                }
-                catch (LynErrors.CompileError ce)
-                {
-                    diagnostics.Add(new Dictionary<string, object?>
-                    {
-                        ["file"] = DisplayPath(ce.File),
-                        ["line"] = ce.Line,
-                        ["col"] = ce.Column,
-                        ["message"] = ce.Message
-                    });
-                }
-            }
-        }
+    private static Dictionary<string, object?> Diagnostic(string file, int line, int col, string message) =>
+        new(StringComparer.Ordinal) { ["file"] = file, ["line"] = line, ["col"] = col, ["message"] = message };
 
-        if (diagnostics.Count == 0 && sources.Count > 0)
-        {
-            string projSrc = Path.Combine(Config.Root, "src");
-            if (Directory.Exists(projSrc))
-            {
-                foreach (string csFile in Directory.EnumerateFiles(projSrc, "*.cs", SearchOption.AllDirectories))
-                {
-                    string abs = Path.GetFullPath(csFile);
-                    sources.Add((abs, File.ReadAllText(abs, Encoding.UTF8)));
-                }
-            }
-            try
-            {
-                var res = RoslynCompiler.Compile("LynCheck_" + Guid.NewGuid().ToString("N")[..8], sources, byClass);
-                res.LoadContext.Unload();
-                Rebuild();
-            }
-            catch (LynErrors.CompileError ce)
-            {
-                diagnostics.Add(new Dictionary<string, object?>
-                {
-                    ["file"] = DisplayPath(ce.File),
-                    ["line"] = ce.Line,
-                    ["col"] = ce.Column,
-                    ["message"] = ce.Message
-                });
-            }
-        }
+    private Dictionary<string, object?> Diagnostic(LynErrors.CompileError ce) => Diagnostic(DisplayPath(ce.File), ce.Line, ce.Column, ce.Message);
 
-        return new CheckResult(paths.Count, diagnostics, diagnostics.Count == 0);
+    /// <summary>The mistakes a build of this project stops at, with <paramref name="planned"/> in place of that file.</summary>
+    private List<Dictionary<string, object?>> WholeBuildProblems((string Path, string Source)? planned)
+    {
+        using var other = new LynProject(Config) { _planned = planned };
+        try { other.Rebuild(); }
+        catch (LynErrors.CompileError ce) { return ce.All.Select(Diagnostic).ToList(); }
+        return new();
+    }
+
+    /// <summary>
+    /// Why the project wouldn't build with <paramref name="source"/> as its file <paramref name="file"/>, in one line;
+    /// null when it would, or when no source folder holds that file. A project that doesn't build as it is hears only of
+    /// mistakes in this file. Nothing is written, and the running build stays as it is.
+    /// </summary>
+    public string? ProblemWith(string file, string source)
+    {
+        string at = Path.GetFullPath(file);
+        if (!Config.SourceDirs().Any(d => LynConfig.Within(at, d))) return null;
+        var problems = WholeBuildProblems((at, source));
+        string name = DisplayPath(at);
+        var found = problems.Find(d => name.Equals(d["file"])) ?? problems.FirstOrDefault();
+        if (found is null || (!name.Equals(found["file"]) && WholeBuildProblems(null).Count > 0)) return null;
+        return $"{found["file"]}:{found["line"]}: {found["message"]!.ToString()!.ReplaceLineEndings(" ")}";
     }
 
     /// <summary>
@@ -549,8 +577,8 @@ public sealed partial class LynProject : IDisposable
         // The component's own exception comes through as it is, with its stack trace (the .lyncs frames the error page
         // and the log map). Caught and rethrown at each level instead, it would lose them, and each rethrow would
         // start on top of the stack of the one before: deep trees overflowed the stack while unwinding.
-        return (LynNode)entry.Method.Invoke(entry.Instance, BindingFlags.DoNotWrapExceptions, null,
-            new object?[] { props ?? new Dictionary<string, object?>(StringComparer.Ordinal) }, null)!;
+        return (LynNode)LynSourceMap.Invoke(entry.Method, entry.Instance,
+            new object?[] { props ?? new Dictionary<string, object?>(StringComparer.Ordinal) })!;
     }
 
     public FragmentResult RenderFragment(string componentName, Dictionary<string, object?>? props = null, ComponentContext? ctx = null)
@@ -621,8 +649,9 @@ public sealed partial class LynProject : IDisposable
 
                 string title = pageState.Title ?? Config.Title;
                 string scripts = RuntimeScriptsForCtx(ctx, Config.Navigation == "spa", route.Layouts);
-                string permsMeta = BuildPermissionsMeta(user);
-                string metaBlock = BuildMetaHead(title, route.Layouts, pageState.HeadTags, permsMeta);
+                // Only a page whose browser code asks what the visitor may do carries the list: making it takes the database
+                string permsMeta = ctx.CsHelpers.Contains("is_allowed") ? BuildPermissionsMeta(user) : "";
+                string metaBlock = BuildMetaHead(title, route.Layouts, pageState.HeadTags, permsMeta, request is { HotReload: true });
 
                 string fullHtml;
                 if (bodyHtml.Contains("<html", StringComparison.OrdinalIgnoreCase))
@@ -664,13 +693,15 @@ public sealed partial class LynProject : IDisposable
         }
 
         // Also include any child components referenced inside browser blocks (`__pe.comp("Child", ...)`)
-        foreach (var entry in _components.Values)
+        string code = compJs.ToString();
+        if (code.Contains("__pe.comp(", StringComparison.Ordinal)) foreach (var entry in _components.Values)
         {
             if (seen.Contains(entry.Name) || string.IsNullOrEmpty(entry.Js)) continue;
-            if (compJs.ToString().Contains($"__pe.comp({LynJson.Quote(entry.Name)}", StringComparison.Ordinal))
+            if (code.Contains($"__pe.comp({LynJson.Quote(entry.Name)}", StringComparison.Ordinal))
             {
                 seen.Add(entry.Name);
                 compJs.Append(entry.Js);
+                code = compJs.ToString();
                 if (entry.Meta is not null)
                 {
                     foreach (var m in entry.Meta.Modules) ctx.Modules.Add(m);
@@ -699,13 +730,15 @@ public sealed partial class LynProject : IDisposable
         return $"<meta name=\"lyn-permissions\" content='{EscHtml(LynJson.Stringify(effective))}' />\n";
     }
 
-    private string BuildMetaHead(string title, List<string> layouts, List<string> headTags, string permsMeta)
+    private string BuildMetaHead(string title, List<string> layouts, List<string> headTags, string permsMeta, bool hotReload)
     {
         var sb = new StringBuilder();
         sb.Append($"<title>{EscHtml(title)}</title>\n");
         sb.Append($"<meta name=\"lyn-navigation\" content=\"{EscHtml(Config.Navigation)}\" />\n");
         sb.Append($"<meta name=\"lyn-version\" content=\"{EscHtml(VersionHash)}\" />\n");
         sb.Append($"<meta name=\"lyn-rpc\" content=\"{EscHtml(Config.RpcPath)}\" />\n");
+        // hmr.js asks there what changed. Only where it is answered: to the developer at this computer
+        if (hotReload) sb.Append("<meta name=\"lyn-hmr\" content=\"/_lyn/hmr\" />\n");
         if (layouts.Count > 0)
         {
             sb.Append($"<meta name=\"lyn-layouts\" content=\"{EscHtml(string.Join(",", layouts))}\" />\n");
@@ -781,14 +814,17 @@ public sealed partial class LynProject : IDisposable
         return null;
     }
 
+    private static bool IsLayout(string stem) => stem.Equals("layout", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsNotFound(string stem) => stem.Equals("not_found", StringComparison.OrdinalIgnoreCase) || stem.Equals("NotFound", StringComparison.Ordinal);
+
     /// <summary>The layout of each folder under ui/pages/: the first component of its layout.lyncs.</summary>
     private static Dictionary<string, string> LayoutsByDir(IEnumerable<(string Path, Analyzer.Analysis Analysis)> files)
     {
         var layoutsByDir = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var (path, analysis) in files)
         {
-            string stem = Path.GetFileNameWithoutExtension(path);
-            if (stem.Equals("layout", StringComparison.OrdinalIgnoreCase) && analysis.Components.Count > 0)
+            if (IsLayout(SourceFile.Name(path)) && analysis.Components.Count > 0)
                 layoutsByDir[Path.GetFullPath(Path.GetDirectoryName(path)!)] = analysis.Components[0].Name;
         }
         return layoutsByDir;
@@ -804,21 +840,21 @@ public sealed partial class LynProject : IDisposable
             if (cd.Route is not null) yield return (cd.Route.Path, cd.Name, true, false);
 
         // File-based page routing under `ui/pages/`
-        string pagesDir = Path.GetFullPath(Path.Combine(Config.UiDir, "pages"));
+        if (Config.PagesDir() is not { } pagesDir) yield break;
         if (!path.StartsWith(pagesDir + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) || analysis.Components.Count == 0)
             yield break;
         var mainComp = analysis.Components[^1];
-        string stem = Path.GetFileNameWithoutExtension(path);
-        if (stem.Equals("not_found", StringComparison.OrdinalIgnoreCase) || stem.Equals("NotFound", StringComparison.Ordinal))
+        string stem = SourceFile.Name(path);
+        if (IsNotFound(stem))
             yield return ("/*path", mainComp.Name, false, true);
-        else if (!stem.Equals("layout", StringComparison.OrdinalIgnoreCase) && mainComp.Route is null)
+        else if (!IsLayout(stem) && mainComp.Route is null)
             yield return (FilePathToRoute(pagesDir, path), mainComp.Name, false, false);
     }
 
     private List<string> LayoutsForFile(string filePath, Dictionary<string, string> layoutsByDir)
     {
         var outList = new List<string>();
-        string pagesRoot = Path.GetFullPath(Path.Combine(Config.UiDir, "pages"));
+        if (Config.PagesDir() is not { } pagesRoot) return outList;
         string? dir = Path.GetFullPath(Path.GetDirectoryName(filePath)!);
         var chain = new List<string>();
         while (!string.IsNullOrEmpty(dir))
@@ -836,7 +872,7 @@ public sealed partial class LynProject : IDisposable
     private static string FilePathToRoute(string pagesDir, string filePath)
     {
         string rel = Path.GetRelativePath(pagesDir, filePath).Replace('\\', '/');
-        if (rel.EndsWith(".lyncs", StringComparison.OrdinalIgnoreCase)) rel = rel[..^6];
+        rel = SourceFile.Without(rel);
         var segs = rel.Split('/', StringSplitOptions.RemoveEmptyEntries);
         var parts = new List<string>();
         for (int i = 0; i < segs.Length; i++)

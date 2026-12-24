@@ -8,6 +8,11 @@ namespace Lyn.Env;
 public static class LynEnv
 {
     private static readonly ConcurrentDictionary<string, string> Loaded = new(StringComparer.Ordinal);
+    /// <summary>The keys of <see cref="Loaded"/> that a .env file gave, not <see cref="Set"/>.</summary>
+    private static readonly ConcurrentDictionary<string, bool> InFile = new(StringComparer.Ordinal);
+    private static int _version;
+    /// <summary>Changes with every value.</summary>
+    internal static int Version => Volatile.Read(ref _version);
 
     public static void Load(string path, bool overrideExisting = false)
     {
@@ -28,11 +33,7 @@ public static class LynEnv
                 val = val[1..end];
                 if (q == '"')
                 {
-                    val = val.Replace("\\n", "\n")
-                             .Replace("\\r", "\r")
-                             .Replace("\\t", "\t")
-                             .Replace("\\\"", "\"")
-                             .Replace("\\\\", "\\");
+                    val = Unescape(val);
                 }
             }
             else
@@ -44,6 +45,8 @@ public static class LynEnv
             if (overrideExisting || (!Loaded.ContainsKey(key) && string.IsNullOrEmpty(Environment.GetEnvironmentVariable(key))))
             {
                 Loaded[key] = val;
+                InFile[key] = true;
+                Interlocked.Increment(ref _version);
             }
         }
     }
@@ -60,7 +63,22 @@ public static class LynEnv
         return val[^1] == val[0] ? val.Length - 1 : 0;
     }
 
-    public static void Set(string key, string value) => Loaded[key] = value;
+    // \n, \r, \t, \" and \\ of a value in double quotes, read once from left to right; another backslash stays
+    private static string Unescape(string v) =>
+        System.Text.RegularExpressions.Regex.Replace(v, @"\\([nrt""\\])", m => m.Groups[1].Value switch
+        {
+            "n" => "\n",
+            "r" => "\r",
+            "t" => "\t",
+            var other => other
+        });
+
+    public static void Set(string key, string value)
+    {
+        Loaded[key] = value;
+        InFile.TryRemove(key, out _);
+        Interlocked.Increment(ref _version);
+    }
 
     public static string? Get(string key, string? fallback = null)
     {
@@ -96,8 +114,17 @@ public static class LynEnv
 
     public static Dictionary<string, string> AllLoaded() => new(Loaded, StringComparer.Ordinal);
 
+    /// <summary>What .env files gave the app, by name: not the process environment, nor what the app set itself.</summary>
+    public static SortedDictionary<string, string> FromFiles()
+    {
+        var values = new SortedDictionary<string, string>(StringComparer.Ordinal);
+        foreach (string key in InFile.Keys)
+            if (Loaded.TryGetValue(key, out string? v)) values[key] = v;
+        return values;
+    }
+
     /// <summary>A value loaded from a .env file (not the process environment), or null.</summary>
-    public static string? LoadedValue(string key) => Loaded.TryGetValue(key, out string? v) ? v : null;
+    public static string? LoadedValue(string key) => InFile.ContainsKey(key) && Loaded.TryGetValue(key, out string? v) ? v : null;
 
     /// <summary>
     /// Hides the middle of a value, keeping a few characters at each end so two values can be told apart
@@ -112,5 +139,10 @@ public static class LynEnv
         return string.Concat(chars.Take(keep)) + "••••••••" + string.Concat(chars.Skip(chars.Count - keep));
     }
 
-    public static void Reset() => Loaded.Clear();
+    public static void Reset()
+    {
+        Loaded.Clear();
+        InFile.Clear();
+        Interlocked.Increment(ref _version);
+    }
 }

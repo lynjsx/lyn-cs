@@ -74,6 +74,16 @@ public static class TestRunner
     {
         string dir = Path.Combine(Path.GetTempPath(), prefix + Guid.NewGuid().ToString("N")[..10]);
         Directory.CreateDirectory(dir);
+        TempDirs.Add(dir);
         return dir;
+    }
+
+    private static readonly System.Collections.Concurrent.ConcurrentBag<string> TempDirs = new();
+
+    /// <summary>Removes the folders MakeTempDir made: thousands of them, after a few runs.</summary>
+    public static void RemoveTempDirs()
+    {
+        foreach (string dir in TempDirs)
+            try { Directory.Delete(dir, true); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { /* gone, or in use */ }
     }
 }

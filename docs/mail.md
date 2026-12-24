@@ -124,6 +124,8 @@ string jobId = LynMail.Queue(
 );
 ```
 
+In development, Lyn Studio (`/_lyn/studio` → **Activity** → **Sent Mail**) shows each message with its text, its HTML and what the driver said, also those a queue worker sent. They are kept for a day in `.lyn-cache/studio/`, never in production: see [Activity](studio-lsp-testing.md#activity-live-events-scheduled-tasks-and-mail).
+
 Run `./bin/lyncs queue:work` (or `lyncs serve --worker`) to deliver queued emails reliably with automatic retries on transient network hiccups.
 
 ---

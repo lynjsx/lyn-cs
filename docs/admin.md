@@ -17,7 +17,7 @@ Almost every real web app eventually needs an internal back-office panel so oper
 
 ## 1. Enabling `/_lyn/admin` (Fail-Closed in Production)
 
-In development (`lyncs serve --admin`, or automatically in dev whenever `[Admin]` items exist), `/_lyn/admin` is open without a sign-in to you, [at this computer](studio-lsp-testing.md#who-counts-as-this-computer), until you set `LYN_ADMIN_PASSWORD` or another rule below. Anyone else is asked to sign in.
+In development (`lyncs serve --admin`, or automatically in dev whenever `[Admin]` items exist), `/_lyn/admin` is open without a sign-in to you, [at this computer](studio-lsp-testing.md#who-counts-as-this-computer), as long as the app has no accounts (no `users` table and no `LynAuth.RegisterUsers`) and no rule below. With accounts it asks you to sign in, and offers the quick sign-in. Until you set `LYN_ADMIN_PASSWORD` or another rule, it refuses everyone else with a `403`, on its sign-in page too.
 
 In C# startup code, configure `app.Admin(...)` with `AdminPanel.Config`:
 
@@ -50,13 +50,13 @@ app.Admin(new AdminPanel.Config {
 
 | Property | Type | Default | Description |
 | --- | --- | --- | --- |
-| `Title` | `string` | `"Lyn Admin"` | Console heading shown in the top bar |
+| `Title` | `string?` | `"<name> Admin"` with `lyn.json`'s `"name"`, else `"Lyn Admin"` | Console heading shown in the top bar |
 | `Prefix` | `string` | `"/_lyn/admin"` | Mount URL prefix (customize e.g. `"/internal/admin"`) |
 | `Guard` | `Func<LynRequest, bool>?` | `null` | Explicit per-request predicate returning `true` to allow |
 | `Ability` | `string?` | `null` | `LynAuth.Can(ability, user)` gate required for console access |
 | `Authenticate` | `Authenticator?` | `null` | Custom login callback `(identifier, password, req) => userObjOrBool` |
 | `BuiltInLogin` | `bool` | `true` | Enables built-in `/_lyn/admin/login` screen and `/api/login` |
-| `RequireLogin` | `bool?` | `null` | Force login in dev (`true`) or allow loopback without login (`false`); `null` auto-enables when auth is configured |
+| `RequireLogin` | `bool?` | `null` | Force login in dev (`true`) or let the developer at this computer in without one (`false`); `null` asks when the app has accounts or auth is configured |
 | `AutoDiscover` | `bool` | `true` | Auto-discover convention endpoints/RPCs (`/api/admin/*`, `admin_*`) |
 | `IncludeAll` | `bool` | `false` | Surface every endpoint and public RPC (except `Hidden = true`) |
 | `AllowLoopbackDev` | `bool` | `false` | Let a visitor [at this computer](studio-lsp-testing.md#who-counts-as-this-computer) in without login in development. Not once `LYN_ADMIN_PASSWORD(_HASH)` is set (unless `RequireLogin = false`) |
@@ -163,7 +163,7 @@ When omitted on convention-discovered items, `AdminPanel` infers defaults cleanl
 | `Danger` & `Confirm` | Auto-enabled on HTTP `DELETE` or names containing `delete`, `remove`, `purge`, `prune`, `flush`, `revoke`, `reset`, `drop`, `destroy`, `ban`, or `suspend` |
 | `Title` | Humanized method name (e.g. `listAdminUsers` becomes **List Admin Users**) |
 | `Description` | Extracted from leading `/// <summary>` or `//` comment above the method |
-| `AutoLoad` | `true` for `table`, `stats`, `chart`, `log`, `detail`, `custom` when no required parameter lacks a default; `false` for `form`, `action`, `import` |
+| `AutoLoad` | `true` for `table`, `stats`, `chart`, `log`, `detail` when no required parameter lacks a default; `false` for `custom`, `form`, `action`, `import` |
 | `Ability` | Falls back to `[Auth("...")]` ability or the first enforced `[Permission("...")]` key |
 
 ---
@@ -185,13 +185,13 @@ When omitted on convention-discovered items, `AdminPanel` infers defaults cleanl
 | `Columns` | `string[]` | empty | Preferred column order for `Table`, or CSV template header row for `Import` |
 | `Confirm` | `string?` | `null` | Inline amber confirmation prompt before executing |
 | `Danger` | `bool` | `false` | Destructive red submit/action button styling |
-| `AutoLoad` | `string?` | `null` | Set `"true"` or `"false"` to override default tab auto-loading |
+| `AutoLoad` | `string?` | `null` | `"false"`: the panel waits for its button. `"true"` changes nothing for `custom`, `form`, `action` and `import`, which never load by themselves |
 | `SubmitLabel` | `string?` | `null` | Custom button label |
 | `Hidden` | `bool` | `false` | Exclude from `/_lyn/admin` even if conventions match |
 
 ### `[AdminField("paramName", ...)]` (Repeatable)
 
-Override form inputs generated from C# parameters with `Type`, `Label`, `Placeholder`, `Help`, `DefaultValue`, `Required` (`"true"` or `"false"`), `Min`, `Max`, `Step`, `Rows`, and `Options` (e.g. `new[] { "low=Low", "high=High" }` or `new[] { "a", "b" }`).
+Override form inputs generated from C# parameters with `Type`, `Label`, `Placeholder`, `Help`, `DefaultValue`, `Required` (`"true"` or `"false"`), `Min`, `Max`, `Step`, `Rows`, and `Options` (e.g. `new[] { "low=Low", "high=High" }` or `new[] { "a", "b" }`). `Type` chooses only the input: the value is still sent as the parameter's own type (an `int` parameter shown as a `select` gets a number).
 
 ### Built-In SVG Icon Keys (Zero Emojis)
 
@@ -237,7 +237,7 @@ AdminRegistry.Register(
 | `AdminType.Form` | `"form"` | No | Auto-generated labeled typed form + inline HTTP `422` field errors | Any JSON value (auto-refreshes sibling auto-load panels in same group) |
 | `AdminType.Import` | `"import"` | No | `.csv` dropzone, Paste CSV toggle, live preview table, Download Template CSV | Summary `Dict` (e.g. `dryRun`, `totalRows`, `imported`, `errors`) |
 | `AdminType.Action` | `"action"` | No | Operational trigger card with optional `Danger` and inline `Confirm` | Any JSON summary (auto-refreshes sibling auto-load panels) |
-| `AdminType.Custom` | `"custom"` | Yes | Smart fallback (table if rows, detail if map, else JSON) + Raw JSON toggle | Any JSON value |
+| `AdminType.Custom` | `"custom"` | No | Smart fallback (table if rows, detail if map, else JSON) + Raw JSON toggle | Any JSON value |
 
 ### Semantic Status Badge Auto-Coloring
 
@@ -283,6 +283,7 @@ A session made this way works only while all of these still hold: not from anoth
 
 - Every `/_lyn/admin/api/*` request requires `X-Lyn-Admin: 1` and refuses `Sec-Fetch-Site: cross-site` with HTTP `403`.
 - Every Admin response sets `Cache-Control: no-store`, `X-Frame-Options: DENY`, and `Content-Security-Policy: frame-ancestors 'none'`.
+- A body that isn't a JSON object is answered with `400`, and a field of the wrong type, an unknown role or group id, or a permission key that can't be one with `422` and its reason.
 - Underlying target methods' own `[Auth]`, `[Permission]`, and `[RateLimit]` attributes are always enforced on invoke.
 - When an Admin action throws, the exception message is shown only in dev mode; in production the panel shows `Internal Server Error` and the details go to the server log.
 - `Access-Control-*` headers added by app-wide `CorsMiddleware` are removed from Admin responses.
@@ -291,7 +292,7 @@ A session made this way works only while all of these still hold: not from anoth
 
 ## 7. Granular RBAC — Permission Objects, Roles & User Groups
 
-**Lyn Admin** includes a complete **Access Control (RBAC)** workspace (`/_lyn/admin#rbac/roles`) where administrators create **Roles**, toggle **Permission Objects** by category (or wildcards like `*` and `tasks.*`), organize **User Groups**, assign Roles to User Groups, manage group memberships, and inspect any user's effective access live.
+**Lyn Admin** includes a complete **Access Control (RBAC)** workspace (`/_lyn/admin#rbac/roles`) where administrators create **Roles**, toggle **Permission Objects** by category (or wildcards like `*` and `tasks.*`), organize **User Groups**, assign Roles to User Groups (only roles that exist), manage group memberships, and inspect any user's effective access live.
 
 Entering the console isn't enough to use this workspace. It needs an admin role or `*`, or the **`admin.rbac`** permission. Someone with only `admin.rbac` can't hand out, change or delete anything that goes beyond what they hold themselves, nor touch system roles; they get HTTP `403`.
 
@@ -333,7 +334,7 @@ Permission Objects are automatically discovered across your entire `.lyncs` proj
 | OR expression (`tasks.edit` or `tasks.manage` separated by pipe) | Matches if the user holds **any** listed permission key |
 
 > **What Reaches the Browser (Security):**
-> When `Permissions.IsActive()` is true, Lyn evaluates the signed-in user's effective permission grants on the server and writes them once into `<meta name="lyn-permissions" content='["tasks.*","analytics.view"]' />`. Browser-rendered blocks use `__pe.cs.is_allowed(...)` against that list so UI state stays 100% consistent with SSR — while server-side `[Permission]` attributes always re-verify grants on the server before executing any RPC or endpoint.
+> When `Permissions.IsActive()` is true, Lyn evaluates the signed-in user's effective permission grants on the server and writes them once into `<meta name="lyn-permissions" content='["tasks.*","analytics.view"]' />` in pages whose browser code asks for one (other pages don't ask the database for them). Browser-rendered blocks use `__pe.cs.is_allowed(...)` against that list so UI state stays 100% consistent with SSR — while server-side `[Permission]` attributes always re-verify grants on the server before executing any RPC or endpoint.
 
 ### Programmatic RBAC API (`Lyn.Permissions`)
 

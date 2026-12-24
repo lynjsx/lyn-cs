@@ -4,6 +4,9 @@ using Lyn.Cs.Tests;
 using Lyn.Http;
 using static Lyn.Cs.Tests.TestRunner;
 
+// The other process of ActivityStoreTests
+if (args is ["--hold", var cache, var key]) return ActivityStoreTests.Hold(cache, key);
+
 // Each file starts from a fresh process state (B4): no connection, grant cache or rate bucket carries over.
 // With arguments, only the test classes named run (dotnet run -- DocChallengeTests); "LiveE2E" names the last suite.
 bool Only(string name) => args.Length == 0 || args.Contains(name);
@@ -24,6 +27,24 @@ foreach (var (name, run) in new (string, Action)[]
     ("AlignTests", AlignTests.Run),
     ("GeneratedPageTests", GeneratedPageTests.Run),
     ("StudioGraphTests", StudioGraphTests.Run),
+    ("ProjectLayoutTests", ProjectLayoutTests.Run),
+    ("OnlineComponentTests", OnlineComponentTests.Run),
+    ("StudioDatabaseTests", StudioDatabaseTests.Run),
+    ("EdgeCaseTests", EdgeCaseTests.Run),
+    ("ActivityStoreTests", ActivityStoreTests.Run),
+    ("AccessControlTests", AccessControlTests.Run),
+    ("StudioConnectionsTests", StudioConnectionsTests.Run),
+    ("SqlPlaceholdersTests", SqlPlaceholdersTests.Run),
+    ("StudioActivityTests", StudioActivityTests.Run),
+    ("ErrorDetailsTests", ErrorDetailsTests.Run),
+    ("StudioContractTests", StudioContractTests.Run),
+    ("AdminContractTests", AdminContractTests.Run),
+    ("SourceExtensionTests", SourceExtensionTests.Run),
+    ("SharedPagesTests", SharedPagesTests.Run),
+    ("TypedBeforeTests", TypedBeforeTests.Run),
+    ("UpgradeTests", UpgradeTests.Run),
+    ("SharedRulesTests", SharedRulesTests.Run),
+    ("RequestWorkTests", RequestWorkTests.Run),
     ("LspHostCheckTests", LspHostCheckTests.Run),
     ("LspHostCheckEdgeTests", LspHostCheckEdgeTests.Run),
 })
@@ -63,4 +84,5 @@ if (Only("LiveE2E")) Suite("Live DevServer + Node.js Browser Hydration & HTML5 D
 Console.WriteLine($"\n==========================================");
 Console.WriteLine($"Lyn C# Test Summary: {Passed} passed, {Failed} failed ({Assertions} assertions)");
 Console.WriteLine($"==========================================");
+RemoveTempDirs();
 return Failed == 0 ? 0 : 1;

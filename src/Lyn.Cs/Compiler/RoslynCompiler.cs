@@ -50,20 +50,34 @@ public static class RoslynCompiler
     public static CompiledAssembly Compile(
         string assemblyName,
         IReadOnlyList<(string FileName, string SourceCode)> sources,
-        Dictionary<string, FileCompiler.CompiledFile> byClassName)
+        Dictionary<string, FileCompiler.CompiledFile> byClassName,
+        Action<byte[]>? inspect = null)
     {
         EnsureRoslyn();
         if (_codeAnalysisAsm is not null && _csharpAsm is not null)
         {
-            return CompileInProcess(assemblyName, sources, byClassName);
+            return Load(assemblyName, EmitInProcess(assemblyName, sources, byClassName), inspect);
         }
         if (!string.IsNullOrEmpty(_roslynBinCoreDir))
         {
-            return CompileViaCscProcess(assemblyName, sources, byClassName);
+            return Load(assemblyName, EmitViaCscProcess(assemblyName, sources, byClassName), inspect);
         }
         throw new InvalidOperationException(
             "Unable to locate .NET SDK Roslyn compiler (Microsoft.CodeAnalysis.CSharp.dll / csc.dll). Ensure the .NET SDK is installed and DOTNET_ROOT or PATH is set.");
     }
+
+    /// <param name="inspect">Sees the assembly before any of it is loaded, and throws to refuse it.</param>
+    private static CompiledAssembly Load(string assemblyName, byte[] peBytes, Action<byte[]>? inspect)
+    {
+        inspect?.Invoke(peBytes);
+        var ctx = new CollectibleContext(assemblyName);
+        using var ms = new MemoryStream(peBytes);
+        return new CompiledAssembly(ctx.LoadFromStream(ms), ctx, peBytes);
+    }
+
+    /// <summary>A console program from one source file (its bytes), or null when Roslyn can't load in-process.</summary>
+    internal static byte[]? CompileProgram(string assemblyName, string source) =>
+        CanCheck ? EmitInProcess(assemblyName, new[] { (assemblyName + ".cs", source) }, new(), "ConsoleApplication") : null;
 
     private static void EnsureRoslyn()
     {
@@ -213,10 +227,11 @@ public static class RoslynCompiler
         return null;
     }
 
-    private static CompiledAssembly CompileInProcess(
+    private static byte[] EmitInProcess(
         string assemblyName,
         IReadOnlyList<(string FileName, string SourceCode)> sources,
-        Dictionary<string, FileCompiler.CompiledFile> byClassName)
+        Dictionary<string, FileCompiler.CompiledFile> byClassName,
+        string outputKind = "DynamicallyLinkedLibrary")
     {
         var ca = _codeAnalysisAsm!;
         var cs = _csharpAsm!;
@@ -272,8 +287,8 @@ public static class RoslynCompiler
             refsArray.SetValue(createFromFile.Invoke(null, invokeArgs)!, i);
         }
 
-        // CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary)
-        object dllKind = Enum.Parse(outputKindType, "DynamicallyLinkedLibrary");
+        // CSharpCompilationOptions(OutputKind)
+        object dllKind = Enum.Parse(outputKindType, outputKind);
         ConstructorInfo optsCtor = compOptsType.GetConstructors(BindingFlags.Public | BindingFlags.Instance)
             .OrderBy(c => c.GetParameters().Length)
             .First(c => c.GetParameters().Length >= 1 && c.GetParameters()[0].ParameterType == outputKindType);
@@ -323,12 +338,7 @@ public static class RoslynCompiler
         {
             object errorSeverity = Enum.Parse(diagSeverityType, "Error");
             var diagnostics = (System.Collections.IEnumerable)emitResult.GetType().GetProperty("Diagnostics")!.GetValue(emitResult)!;
-            var errMessages = new List<string>();
-            string firstFile = "<lyncs>";
-            int firstLine = 1;
-            int firstCol = 1;
-            bool capturedFirst = false;
-
+            var errors = new List<LynErrors.CompileError>();
             foreach (object diag in diagnostics)
             {
                 object sev = diag.GetType().GetProperty("Severity")!.GetValue(diag)!;
@@ -344,26 +354,13 @@ public static class RoslynCompiler
                 int genCol = (int)startPos.GetType().GetProperty("Character")!.GetValue(startPos)! + 1;
 
                 var mapped = MapGeneratedLocation(path, genLine, genCol, byClassName);
-                if (!capturedFirst)
-                {
-                    firstFile = mapped.File;
-                    firstLine = mapped.Line;
-                    firstCol = mapped.Col;
-                    capturedFirst = true;
-                }
-                errMessages.Add($"{mapped.File}:{mapped.Line}:{mapped.Col}: {id}: {msg}");
+                errors.Add(new LynErrors.CompileError($"{id}: {msg}", mapped.File, mapped.Line, mapped.Col));
             }
 
-            throw new LynErrors.CompileError(
-                errMessages.Count > 0 ? string.Join("\n", errMessages) : "C# compilation failed",
-                firstFile, firstLine, firstCol);
+            throw errors.Count > 0 ? LynErrors.CompileError.Of(errors) : new LynErrors.CompileError("C# compilation failed", "<lyncs>");
         }
 
-        byte[] peBytes = peStream.ToArray();
-        var ctx = new CollectibleContext(assemblyName);
-        peStream.Position = 0;
-        Assembly loaded = ctx.LoadFromStream(peStream);
-        return new CompiledAssembly(loaded, ctx, peBytes);
+        return peStream.ToArray();
     }
 
     /// <summary>A problem Roslyn found, in generated-code coordinates (0-based offsets, 1-based line and column).</summary>
@@ -489,7 +486,7 @@ public static class RoslynCompiler
 
     private static readonly Regex CscErrRe = new(@"^(.+?)\((\d+),(\d+)\):\s*error\s+(CS\d+):\s*(.+)$", RegexOptions.Compiled);
 
-    internal static CompiledAssembly CompileViaCscProcess(
+    internal static byte[] EmitViaCscProcess(
         string assemblyName,
         IReadOnlyList<(string FileName, string SourceCode)> sources,
         Dictionary<string, FileCompiler.CompiledFile> byClassName)
@@ -508,14 +505,14 @@ public static class RoslynCompiler
             foreach (string r in _referencePaths!)
                 rsp.AppendLine($"-r:\"{r}\"");
             // Generated files keep their names (errors are mapped back by them). The project's own src/*.cs come with a full
-            // path, which Path.Combine would return as it is: the copy would overwrite the original.
+            // path, which Path.Combine would return as it is: the copy would overwrite the original. Its first line says
+            // whose copy it is, for the compiler's errors and for stack traces.
             int copy = 0;
-            var copies = new Dictionary<string, string>(StringComparer.Ordinal);
             foreach (var (fn, code) in sources)
             {
-                string srcPath = Path.Combine(tmpDir, Path.IsPathRooted(fn) || Path.GetFileName(fn) != fn ? $"src{copy++}.cs" : fn);
-                copies[srcPath] = fn;
-                File.WriteAllText(srcPath, code, Encoding.UTF8);
+                bool own = Path.IsPathRooted(fn) || Path.GetFileName(fn) != fn;
+                string srcPath = Path.Combine(tmpDir, own ? $"src{copy++}.cs" : fn);
+                File.WriteAllText(srcPath, own ? $"#line 1 \"{fn}\"\n{code}" : code, Encoding.UTF8);
                 rsp.AppendLine($"\"{srcPath}\"");
             }
             File.WriteAllText(rspPath, rsp.ToString(), Encoding.UTF8);
@@ -537,23 +534,16 @@ public static class RoslynCompiler
             if (run.ExitCode != 0 || !File.Exists(outDll))
             {
                 string combined = (stdout + "\n" + stderr).Trim();
-                foreach (string line in combined.Split('\n'))
+                var errors = combined.Split('\n').Select(l => CscErrRe.Match(l.Trim())).Where(m => m.Success).Select(m =>
                 {
-                    var m = CscErrRe.Match(line.Trim());
-                    if (m.Success)
-                    {
-                        var mapped = MapGeneratedLocation(copies.GetValueOrDefault(m.Groups[1].Value, m.Groups[1].Value), int.Parse(m.Groups[2].Value), int.Parse(m.Groups[3].Value), byClassName);
-                        throw new LynErrors.CompileError($"{m.Groups[4].Value}: {m.Groups[5].Value}", mapped.File, mapped.Line, mapped.Col);
-                    }
-                }
+                    var (file, line, col) = MapGeneratedLocation(m.Groups[1].Value, int.Parse(m.Groups[2].Value), int.Parse(m.Groups[3].Value), byClassName);
+                    return new LynErrors.CompileError($"{m.Groups[4].Value}: {m.Groups[5].Value}", file, line, col);
+                }).ToList();
+                if (errors.Count > 0) throw LynErrors.CompileError.Of(errors);
                 throw new LynErrors.CompileError("C# compilation failed:\n" + combined, "<lyncs>", 1, 1);
             }
 
-            byte[] peBytes = File.ReadAllBytes(outDll);
-            var ctx = new CollectibleContext(assemblyName);
-            using var ms = new MemoryStream(peBytes);
-            Assembly loaded = ctx.LoadFromStream(ms);
-            return new CompiledAssembly(loaded, ctx, peBytes);
+            return File.ReadAllBytes(outDll);
         }
         finally
         {

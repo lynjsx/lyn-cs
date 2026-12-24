@@ -240,9 +240,54 @@ public static class Permissions
 
     public static bool HasTables() => UseDb() && LynDb.HasTable(TableRoles) && LynDb.HasTable(TableRolePermissions);
 
+    /// <summary>As <see cref="HasTables"/>, but a database that doesn't answer is an error, not one without roles.</summary>
+    private static bool TablesAreThere() => LynDb.Connection() is var db && db.TableIsThere(TableRoles) && db.TableIsThere(TableRolePermissions);
+
+    /// <summary>
+    /// Checks and changes roles or groups in one transaction: nobody sees half of a change, and one that fails halfway leaves
+    /// nothing. Grants that were read before are forgotten when it is there for everyone.
+    /// </summary>
+    private static T Change<T>(Func<T> work)
+    {
+        EnsureTables();
+        var db = LynDb.Connection();
+        T done = db.Transaction(_ => work(), immediate: db.Dialect == LynDb.SqlDialect.Sqlite && !db.IsAdo);
+        db.AfterCommit(ClearCache);
+        return done;
+    }
+
+    /// <summary>Runs what checks and then changes with the functions here as one change. (Without tables there is nothing to check against.)</summary>
+    internal static T Together<T>(Func<T> work)
+    {
+        if (UseDb()) return TablesAreThere() ? Change(work) : work();
+        lock (MemLock) return work();
+    }
+
+    /// <summary>Which of these roles or groups there are. Another process can't remove them before this transaction ends.</summary>
+    private static HashSet<int> Held(string table, IEnumerable<int> ids)
+    {
+        var wanted = ids.Distinct().Cast<object?>().ToList();
+        return wanted.Count == 0 ? new() : LynDb.Table(table).WhereIn("id", wanted).LockForUpdate().Get().Select(r => Id(r["id"])).ToHashSet();
+    }
+
+    /// <summary>An id of the tables; 0, which no role or group has, for one that isn't a whole number of 32 bits.</summary>
+    private static int Id(object? v) => int.TryParse(Convert.ToString(v, System.Globalization.CultureInfo.InvariantCulture), out int id) && id > 0 ? id : 0;
+
+    private static ArgumentException NoRole(object id) => new($"Role #{id} not found.");
+
+    private static ArgumentException NoGroup(object id) => new($"User group #{id} not found.");
+
+    private static readonly string[] AllTables = { TablePermissions, TableRoles, TableRolePermissions, TableGroups, TableGroupMembers, TableGroupRoles, TableUserRoles };
+
     public static void EnsureTables()
     {
-        if (!UseDb() || (_tablesEnsured && HasTables())) return;
+        if (!UseDb()) return;
+        // A user of the database who may change rows but not make tables: PostgreSQL refuses CREATE TABLE IF NOT EXISTS too
+        if (_tablesEnsured ? HasTables() : AllTables.All(t => LynDb.HasTable(t)))
+        {
+            _tablesEnsured = true;
+            return;
+        }
         var conn = LynDb.Connection();
         // Through the schema builder: the same tables on SQLite, PostgreSQL, MySQL and SQL Server
         LynDb.Schema.Create(conn, TablePermissions, t => t.Id().String("perm_key", 190).String("label", 190, defaultVal: "")
@@ -271,23 +316,26 @@ public static class Permissions
 
         if (UseDb())
         {
-            EnsureTables();
-            var existing = LynDb.Table(TablePermissions).Where("perm_key", clean).First();
-            if (existing is not null)
+            Change(() =>
             {
-                LynDb.Table(TablePermissions).Where("perm_key", clean).Update(new Dictionary<string, object?>
+                var existing = LynDb.Table(TablePermissions).Where("perm_key", clean).First();
+                if (existing is not null)
                 {
-                    ["label"] = lbl, ["category"] = cat, ["description"] = desc, ["updated_at"] = now
-                });
-            }
-            else
-            {
-                LynDb.Table(TablePermissions).Insert(new Dictionary<string, object?>
+                    LynDb.Table(TablePermissions).Where("perm_key", clean).Update(new Dictionary<string, object?>
+                    {
+                        ["label"] = lbl, ["category"] = cat, ["description"] = desc, ["updated_at"] = now
+                    });
+                }
+                else
                 {
-                    ["perm_key"] = clean, ["label"] = lbl, ["category"] = cat, ["description"] = desc,
-                    ["is_custom"] = 1, ["created_at"] = now, ["updated_at"] = now
-                });
-            }
+                    LynDb.Table(TablePermissions).Insert(new Dictionary<string, object?>
+                    {
+                        ["perm_key"] = clean, ["label"] = lbl, ["category"] = cat, ["description"] = desc,
+                        ["is_custom"] = 1, ["created_at"] = now, ["updated_at"] = now
+                    });
+                }
+                return true;
+            });
         }
         else
         {
@@ -305,6 +353,7 @@ public static class Permissions
         };
     }
 
+    /// <summary>Removes a permission object made in the Admin Console, from the roles that hold it too.</summary>
     public static bool DeleteCustomPermission(string key)
     {
         string clean = NormalizeKey(key);
@@ -312,9 +361,20 @@ public static class Permissions
         if (UseDb())
         {
             if (!HasTables()) return false;
-            return LynDb.Table(TablePermissions).Where("perm_key", clean).Delete() > 0;
+            return Change(() =>
+            {
+                bool deleted = LynDb.Table(TablePermissions).Where("perm_key", clean).Delete() > 0;
+                if (deleted) LynDb.Table(TableRolePermissions).Where("permission_key", clean).Delete();
+                return deleted;
+            });
         }
-        lock (MemLock) return MemPerms.Remove(clean);
+        lock (MemLock)
+        {
+            bool deleted = MemPerms.Remove(clean);
+            if (deleted) foreach (var r in MemRoles.Values) r.Perms.Remove(clean);
+            ClearCache();
+            return deleted;
+        }
     }
 
     // --- Roles CRUD ---
@@ -323,26 +383,31 @@ public static class Permissions
     {
         if (string.IsNullOrWhiteSpace(name)) throw new ArgumentException("Role name is required");
         string cleanName = name.Trim();
-        string cleanSlug = string.IsNullOrWhiteSpace(slug) ? Slugify(cleanName) : Slugify(slug);
+        string cleanSlug = SlugFor(string.IsNullOrWhiteSpace(slug) ? cleanName : slug, "role");
         var normPerms = NormalizeList(permissions ?? Array.Empty<string>());
         string now = NowTs();
 
         if (UseDb())
         {
-            EnsureTables();
-            long id = LynDb.Table(TableRoles).Insert(new Dictionary<string, object?>
+            return Change(() =>
             {
-                ["slug"] = cleanSlug, ["name"] = cleanName, ["description"] = description ?? "",
-                ["is_system"] = isSystem ? 1 : 0, ["created_at"] = now, ["updated_at"] = now
+                SlugIsFree(TableRoles, cleanSlug, 0, "Role");
+                int id = (int)LynDb.Table(TableRoles).Insert(new Dictionary<string, object?>
+                {
+                    ["slug"] = cleanSlug, ["name"] = cleanName, ["description"] = description ?? "",
+                    ["is_system"] = isSystem ? 1 : 0, ["created_at"] = now, ["updated_at"] = now
+                });
+                // What an earlier version, or somebody by hand, stored for this id when nothing had it
+                LynDb.Table(TableUserRoles).Where("role_id", id).Delete();
+                LynDb.Table(TableGroupRoles).Where("role_id", id).Delete();
+                WritePermissions(id, normPerms);
+                return GetRole(id)!;
             });
-            SetRolePermissions((int)id, normPerms);
-            return GetRole((int)id)!;
         }
 
         lock (MemLock)
         {
-            if (MemRoles.Values.Any(r => r.Slug.Equals(cleanSlug, StringComparison.OrdinalIgnoreCase)))
-                throw new ArgumentException($"Role slug '{cleanSlug}' already exists");
+            SlugIsFree(MemRoles.Values.Any(r => r.Slug == cleanSlug), cleanSlug, "Role");
             int id = ++_memRoleSeq;
             var r = new MemRole(id, cleanSlug, cleanName, description ?? "", isSystem);
             foreach (var p in normPerms) r.Perms.Add(p);
@@ -356,27 +421,34 @@ public static class Permissions
     {
         if (string.IsNullOrWhiteSpace(name)) throw new ArgumentException("Role name is required");
         string cleanName = name.Trim();
+        string? cleanSlug = string.IsNullOrWhiteSpace(slug) ? null : SlugFor(slug, "role");
         var normPerms = permissions is not null ? NormalizeList(permissions) : null;
 
         if (UseDb())
         {
-            EnsureTables();
             var upd = new Dictionary<string, object?> { ["name"] = cleanName, ["description"] = description ?? "", ["updated_at"] = NowTs() };
-            if (!string.IsNullOrWhiteSpace(slug)) upd["slug"] = Slugify(slug);
-            // Permissions written for a role id that doesn't exist yet would go to whichever role gets that id later
-            if (GetRole(id) is null) throw new ArgumentException($"Role #{id} not found");
-            LynDb.Table(TableRoles).Where("id", id).Update(upd);
-            if (normPerms is not null) SetRolePermissions(id, normPerms);
-            ClearCache();
-            return GetRole(id) ?? throw new ArgumentException($"Role #{id} not found");
+            if (cleanSlug is not null) upd["slug"] = cleanSlug;
+            return Change(() =>
+            {
+                // Permissions written for a role id that doesn't exist yet would go to whichever role gets that id later
+                if (!Held(TableRoles, new[] { id }).Contains(id)) throw NoRole(id);
+                if (cleanSlug is not null) SlugIsFree(TableRoles, cleanSlug, id, "Role");
+                LynDb.Table(TableRoles).Where("id", id).Update(upd);
+                if (normPerms is not null) WritePermissions(id, normPerms);
+                return GetRole(id)!;
+            });
         }
 
         lock (MemLock)
         {
-            if (!MemRoles.TryGetValue(id, out var r)) throw new ArgumentException($"Role #{id} not found");
+            if (!MemRoles.TryGetValue(id, out var r)) throw NoRole(id);
+            if (cleanSlug is not null)
+            {
+                SlugIsFree(MemRoles.Values.Any(o => o.Id != id && o.Slug == cleanSlug), cleanSlug, "Role");
+                r.Slug = cleanSlug;
+            }
             r.Name = cleanName;
             r.Description = description ?? "";
-            if (!string.IsNullOrWhiteSpace(slug)) r.Slug = Slugify(slug);
             if (normPerms is not null) { r.Perms.Clear(); foreach (var p in normPerms) r.Perms.Add(p); }
             ClearCache();
             return RoleToMap(r);
@@ -388,23 +460,28 @@ public static class Permissions
         var norm = NormalizeList(permissions);
         if (UseDb())
         {
-            EnsureTables();
-            LynDb.Table(TableRolePermissions).Where("role_id", roleId).Delete();
-            foreach (string p in norm)
-                LynDb.Table(TableRolePermissions).Insert(new Dictionary<string, object?> { ["role_id"] = roleId, ["permission_key"] = p });
-        }
-        else
-        {
-            lock (MemLock)
+            Change(() =>
             {
-                if (MemRoles.TryGetValue(roleId, out var r))
-                {
-                    r.Perms.Clear();
-                    foreach (string p in norm) r.Perms.Add(p);
-                }
-            }
+                if (!Held(TableRoles, new[] { roleId }).Contains(roleId)) throw NoRole(roleId);
+                WritePermissions(roleId, norm);
+                return true;
+            });
+            return;
         }
-        ClearCache();
+        lock (MemLock)
+        {
+            if (!MemRoles.TryGetValue(roleId, out var r)) throw NoRole(roleId);
+            r.Perms.Clear();
+            r.Perms.UnionWith(norm);
+            ClearCache();
+        }
+    }
+
+    private static void WritePermissions(int roleId, List<string> keys)
+    {
+        LynDb.Table(TableRolePermissions).Where("role_id", roleId).Delete();
+        foreach (string p in keys)
+            LynDb.Table(TableRolePermissions).Insert(new Dictionary<string, object?> { ["role_id"] = roleId, ["permission_key"] = p });
     }
 
     public static bool DeleteRole(int id)
@@ -412,12 +489,14 @@ public static class Permissions
         if (UseDb())
         {
             if (!HasTables()) return false;
-            LynDb.Table(TableRolePermissions).Where("role_id", id).Delete();
-            LynDb.Table(TableGroupRoles).Where("role_id", id).Delete();
-            LynDb.Table(TableUserRoles).Where("role_id", id).Delete();
-            bool ok = LynDb.Table(TableRoles).Where("id", id).Delete() > 0;
-            ClearCache();
-            return ok;
+            return Change(() =>
+            {
+                Held(TableRoles, new[] { id }); // nobody assigns it meanwhile
+                LynDb.Table(TableRolePermissions).Where("role_id", id).Delete();
+                LynDb.Table(TableGroupRoles).Where("role_id", id).Delete();
+                LynDb.Table(TableUserRoles).Where("role_id", id).Delete();
+                return LynDb.Table(TableRoles).Where("id", id).Delete() > 0;
+            });
         }
         lock (MemLock)
         {
@@ -429,39 +508,57 @@ public static class Permissions
         }
     }
 
-    public static Dictionary<string, object?>? GetRole(int id) => ListRoles().FirstOrDefault(r => Convert.ToInt32(r["id"]) == id);
+    public static Dictionary<string, object?>? GetRole(int id) => ListRoles().FirstOrDefault(r => (int)r["id"]! == id);
 
+    /// <summary>Every role by name: id, slug, name, description, isSystem, permissions, permissionCount, groupIds, groupCount.</summary>
     public static List<Dictionary<string, object?>> ListRoles()
     {
         if (UseDb())
         {
-            if (!HasTables()) return new List<Dictionary<string, object?>>();
-            var roles = LynDb.Table(TableRoles).OrderBy("name").Get();
-            var rps = LynDb.Table(TableRolePermissions).Get();
-            var byRole = rps.GroupBy(r => Convert.ToInt32(r["role_id"])).ToDictionary(
-                g => g.Key, g => g.Select(x => x["permission_key"]?.ToString() ?? "").OrderBy(x => x, StringComparer.Ordinal).ToList());
-            return roles.Select(r =>
+            if (!TablesAreThere()) return new List<Dictionary<string, object?>>();
+            var perms = LynDb.Table(TableRolePermissions).Get().ToLookup(r => Id(r["role_id"]), r => r["permission_key"]?.ToString() ?? "");
+            var there = LynDb.Table(TableGroups).Get().Select(g => Id(g["id"])).ToHashSet();
+            var groups = LynDb.Table(TableGroupRoles).Get().Where(r => there.Contains(Id(r["group_id"]))).ToLookup(r => Id(r["role_id"]), r => Id(r["group_id"]));
+            return LynDb.Table(TableRoles).OrderBy("name").Get().Where(r => Id(r["id"]) != 0).Select(r =>
             {
-                int id = Convert.ToInt32(r["id"]);
-                return new Dictionary<string, object?>(StringComparer.Ordinal)
-                {
-                    ["id"] = id,
-                    ["slug"] = r.GetValueOrDefault("slug")?.ToString() ?? "",
-                    ["name"] = r.GetValueOrDefault("name")?.ToString() ?? "",
-                    ["description"] = r.GetValueOrDefault("description")?.ToString() ?? "",
-                    ["isSystem"] = Convert.ToInt32(r.GetValueOrDefault("is_system") ?? 0) != 0,
-                    ["permissions"] = byRole.GetValueOrDefault(id, new List<string>())
-                };
+                int id = Id(r["id"]);
+                return RoleMap(id, Field(r, "slug"), Field(r, "name"), Field(r, "description"), Convert.ToInt32(r.GetValueOrDefault("is_system") ?? 0) != 0, perms[id], groups[id]);
             }).ToList();
         }
         lock (MemLock) return MemRoles.Values.OrderBy(r => r.Name, StringComparer.OrdinalIgnoreCase).Select(RoleToMap).ToList();
     }
 
-    private static Dictionary<string, object?> RoleToMap(MemRole r) => new(StringComparer.Ordinal)
+    private static string Field(Dictionary<string, object?> row, string name) => row.GetValueOrDefault(name)?.ToString() ?? "";
+
+    private static Dictionary<string, object?> RoleToMap(MemRole r) =>
+        RoleMap(r.Id, r.Slug, r.Name, r.Description, r.IsSystem, r.Perms, MemGroups.Values.Where(g => g.RoleIds.Contains(r.Id)).Select(g => g.Id));
+
+    private static Dictionary<string, object?> RoleMap(int id, string slug, string name, string description, bool isSystem, IEnumerable<string> permissions, IEnumerable<int> groupIds)
     {
-        ["id"] = r.Id, ["slug"] = r.Slug, ["name"] = r.Name, ["description"] = r.Description,
-        ["isSystem"] = r.IsSystem, ["permissions"] = r.Perms.OrderBy(x => x, StringComparer.Ordinal).ToList()
-    };
+        var held = permissions.OrderBy(x => x, StringComparer.Ordinal).ToList();
+        var groups = groupIds.Distinct().OrderBy(x => x).ToList();
+        return new Dictionary<string, object?>(StringComparer.Ordinal)
+        {
+            ["id"] = id, ["slug"] = slug, ["name"] = name, ["description"] = description, ["isSystem"] = isSystem,
+            ["permissions"] = held, ["permissionCount"] = held.Count, ["groupIds"] = groups, ["groupCount"] = groups.Count
+        };
+    }
+
+    // "R&D" and "R D" have one slug: a role's or group's slug is the user column value and the address it goes by
+    private static void SlugIsFree(string table, string slug, int ownId, string what) =>
+        SlugIsFree(LynDb.Table(table).Where("slug", slug).Get().Any(r => Id(r["id"]) != ownId), slug, what);
+
+    private static void SlugIsFree(bool taken, string slug, string what)
+    {
+        if (taken) throw new ArgumentException($"{what} slug '{slug}' already exists");
+    }
+
+    // A name without Latin letters or digits has no slug of its own
+    private static string SlugFor(string text, string what)
+    {
+        string slug = Slugify(text);
+        return slug.Length > 0 ? slug : what + "-" + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(text.Trim())))[..8].ToLowerInvariant();
+    }
 
     // --- User Groups CRUD & Assignments ---
 
@@ -469,29 +566,38 @@ public static class Permissions
     {
         if (string.IsNullOrWhiteSpace(name)) throw new ArgumentException("Group name is required");
         string cleanName = name.Trim();
-        string cleanSlug = string.IsNullOrWhiteSpace(slug) ? Slugify(cleanName) : Slugify(slug);
+        string cleanSlug = SlugFor(string.IsNullOrWhiteSpace(slug) ? cleanName : slug, "group");
+        var roles = roleIds?.Distinct().ToList() ?? new();
+        var members = Members(memberIds ?? Array.Empty<string>());
         string now = NowTs();
 
         if (UseDb())
         {
-            EnsureTables();
-            long id = LynDb.Table(TableGroups).Insert(new Dictionary<string, object?>
+            return Change(() =>
             {
-                ["slug"] = cleanSlug, ["name"] = cleanName, ["description"] = description ?? "",
-                ["created_at"] = now, ["updated_at"] = now
+                RolesAreThere(roles);
+                SlugIsFree(TableGroups, cleanSlug, 0, "Group");
+                int id = (int)LynDb.Table(TableGroups).Insert(new Dictionary<string, object?>
+                {
+                    ["slug"] = cleanSlug, ["name"] = cleanName, ["description"] = description ?? "",
+                    ["created_at"] = now, ["updated_at"] = now
+                });
+                LynDb.Table(TableGroupRoles).Where("group_id", id).Delete(); // (as for a role: of a group that nothing was)
+                LynDb.Table(TableGroupMembers).Where("group_id", id).Delete();
+                foreach (int rid in roles) Link(TableGroupRoles, "group_id", id, "role_id", rid);
+                foreach (string uid in members) Link(TableGroupMembers, "group_id", id, "user_id", uid);
+                return ListUserGroups().First(g => (int)g["id"]! == id);
             });
-            if (roleIds is not null) foreach (int rid in roleIds.Distinct()) AssignRoleToGroup((int)id, rid);
-            if (memberIds is not null) foreach (string uid in memberIds.Distinct()) AddUserToGroup(uid, (int)id);
-            ClearCache();
-            return ListUserGroups().First(g => Convert.ToInt32(g["id"]) == (int)id);
         }
 
         lock (MemLock)
         {
+            RolesAreThere(roles);
+            SlugIsFree(MemGroups.Values.Any(o => o.Slug == cleanSlug), cleanSlug, "Group");
             int id = ++_memGroupSeq;
             var g = new MemGroup(id, cleanSlug, cleanName, description ?? "");
-            if (roleIds is not null) foreach (int rid in roleIds) g.RoleIds.Add(rid);
-            if (memberIds is not null) foreach (string uid in memberIds) if (!string.IsNullOrWhiteSpace(uid)) g.MemberIds.Add(uid.Trim());
+            g.RoleIds.UnionWith(roles);
+            g.MemberIds.UnionWith(members);
             MemGroups[id] = g;
             ClearCache();
             return GroupToMap(g);
@@ -502,81 +608,125 @@ public static class Permissions
     {
         if (string.IsNullOrWhiteSpace(name)) throw new ArgumentException("Group name is required");
         string cleanName = name.Trim();
+        string? cleanSlug = string.IsNullOrWhiteSpace(slug) ? null : SlugFor(slug, "group");
+        var roles = roleIds?.Distinct().ToList();
+        var members = memberIds is null ? null : Members(memberIds);
 
         if (UseDb())
         {
-            EnsureTables();
             var upd = new Dictionary<string, object?> { ["name"] = cleanName, ["description"] = description ?? "", ["updated_at"] = NowTs() };
-            if (!string.IsNullOrWhiteSpace(slug)) upd["slug"] = Slugify(slug);
-            if (!LynDb.Table(TableGroups).Where("id", id).Exists()) throw new ArgumentException($"Group #{id} not found");
-            LynDb.Table(TableGroups).Where("id", id).Update(upd);
-            if (roleIds is not null)
+            if (cleanSlug is not null) upd["slug"] = cleanSlug;
+            return Change(() =>
             {
-                LynDb.Table(TableGroupRoles).Where("group_id", id).Delete();
-                foreach (int rid in roleIds.Distinct()) AssignRoleToGroup(id, rid);
-            }
-            if (memberIds is not null)
-            {
-                LynDb.Table(TableGroupMembers).Where("group_id", id).Delete();
-                foreach (string uid in memberIds.Distinct()) AddUserToGroup(uid, id);
-            }
-            ClearCache();
-            return ListUserGroups().First(g => Convert.ToInt32(g["id"]) == id);
+                if (!Held(TableGroups, new[] { id }).Contains(id)) throw NoGroup(id);
+                RolesAreThere(roles ?? new());
+                if (cleanSlug is not null) SlugIsFree(TableGroups, cleanSlug, id, "Group");
+                LynDb.Table(TableGroups).Where("id", id).Update(upd);
+                if (roles is not null)
+                {
+                    LynDb.Table(TableGroupRoles).Where("group_id", id).Delete();
+                    foreach (int rid in roles) Link(TableGroupRoles, "group_id", id, "role_id", rid);
+                }
+                if (members is not null)
+                {
+                    LynDb.Table(TableGroupMembers).Where("group_id", id).Delete();
+                    foreach (string uid in members) Link(TableGroupMembers, "group_id", id, "user_id", uid);
+                }
+                return ListUserGroups().First(g => (int)g["id"]! == id);
+            });
         }
 
         lock (MemLock)
         {
-            if (!MemGroups.TryGetValue(id, out var g)) throw new ArgumentException($"Group #{id} not found");
+            if (!MemGroups.TryGetValue(id, out var g)) throw NoGroup(id);
+            RolesAreThere(roles ?? new());
+            if (cleanSlug is not null)
+            {
+                SlugIsFree(MemGroups.Values.Any(o => o.Id != id && o.Slug == cleanSlug), cleanSlug, "Group");
+                g.Slug = cleanSlug;
+            }
             g.Name = cleanName;
             g.Description = description ?? "";
-            if (!string.IsNullOrWhiteSpace(slug)) g.Slug = Slugify(slug);
-            if (roleIds is not null) { g.RoleIds.Clear(); foreach (int rid in roleIds) g.RoleIds.Add(rid); }
-            if (memberIds is not null) { g.MemberIds.Clear(); foreach (string uid in memberIds) if (!string.IsNullOrWhiteSpace(uid)) g.MemberIds.Add(uid.Trim()); }
+            if (roles is not null) { g.RoleIds.Clear(); g.RoleIds.UnionWith(roles); }
+            if (members is not null) { g.MemberIds.Clear(); g.MemberIds.UnionWith(members); }
             ClearCache();
             return GroupToMap(g);
         }
     }
 
+    /// <summary>Gives everyone in a group a role. A role that doesn't exist is refused: it would count as soon as a new
+    /// role gets its id. So is a group that doesn't.</summary>
     public static void AssignRoleToGroup(int groupId, int roleId)
     {
-        if (UseDb())
+        if (UseDb()) Change(() =>
         {
-            EnsureTables();
-            try { LynDb.Table(TableGroupRoles).Insert(new Dictionary<string, object?> { ["group_id"] = groupId, ["role_id"] = roleId }); }
-            catch { /* unique duplicate */ }
+            GroupIsThere(groupId);
+            RolesAreThere(new() { roleId });
+            Link(TableGroupRoles, "group_id", groupId, "role_id", roleId);
+            return true;
+        });
+        else lock (MemLock)
+        {
+            var g = MemGroups.GetValueOrDefault(groupId) ?? throw NoGroup(groupId);
+            RolesAreThere(new() { roleId });
+            g.RoleIds.Add(roleId);
+            ClearCache();
         }
-        else lock (MemLock) { if (MemGroups.TryGetValue(groupId, out var g)) g.RoleIds.Add(roleId); }
-        ClearCache();
     }
 
+    private static List<string> Members(IEnumerable<string> ids) => ids.Where(id => !string.IsNullOrWhiteSpace(id)).Select(id => id.Trim()).Distinct(StringComparer.Ordinal).ToList();
+
+    /// <summary>Refuses a role that doesn't exist. In the transaction, or the lock, of the change it is for.</summary>
+    private static void RolesAreThere(List<int> ids)
+    {
+        var there = UseDb() ? Held(TableRoles, ids) : MemRoles.Keys.ToHashSet();
+        foreach (int id in ids) if (!there.Contains(id)) throw NoRole(id);
+    }
+
+    private static void GroupIsThere(int id)
+    {
+        if (!Held(TableGroups, new[] { id }).Contains(id)) throw NoGroup(id);
+    }
+
+    /// <summary>Adds a row to a table of pairs, once.</summary>
+    private static void Link(string table, string a, object x, string b, object y)
+    {
+        if (!LynDb.Table(table).Where(a, x).Where(b, y).Exists()) LynDb.Table(table).Insert(new Dictionary<string, object?> { [a] = x, [b] = y });
+    }
+
+    /// <summary>Adds an account to a group; its id isn't looked up. A group that doesn't exist is refused.</summary>
     public static void AddUserToGroup(object userId, int groupId)
     {
         string uid = userId.ToString()!.Trim();
-        if (UseDb())
+        if (UseDb()) Change(() =>
         {
-            EnsureTables();
-            try { LynDb.Table(TableGroupMembers).Insert(new Dictionary<string, object?> { ["group_id"] = groupId, ["user_id"] = uid }); }
-            catch { /* unique duplicate */ }
+            GroupIsThere(groupId);
+            Link(TableGroupMembers, "group_id", groupId, "user_id", uid);
+            return true;
+        });
+        else lock (MemLock)
+        {
+            (MemGroups.GetValueOrDefault(groupId) ?? throw NoGroup(groupId)).MemberIds.Add(uid);
+            ClearCache();
         }
-        else lock (MemLock) { if (MemGroups.TryGetValue(groupId, out var g)) g.MemberIds.Add(uid); }
-        ClearCache();
     }
 
     public static void AssignRoleToUser(object userId, int roleId)
     {
         string uid = userId.ToString()!.Trim();
-        if (UseDb())
+        if (UseDb()) Change(() =>
         {
-            EnsureTables();
-            try { LynDb.Table(TableUserRoles).Insert(new Dictionary<string, object?> { ["user_id"] = uid, ["role_id"] = roleId }); }
-            catch { /* unique duplicate */ }
-        }
+            RolesAreThere(new() { roleId });
+            Link(TableUserRoles, "user_id", uid, "role_id", roleId);
+            return true;
+        });
         else lock (MemLock)
         {
-            if (!MemUserRoles.TryGetValue(uid, out var set)) { set = new HashSet<int>(); MemUserRoles[uid] = set; }
+            RolesAreThere(new() { roleId });
+            if (!MemUserRoles.TryGetValue(uid, out var set)) MemUserRoles[uid] = set = new HashSet<int>();
             set.Add(roleId);
+            ClearCache();
         }
-        ClearCache();
     }
 
     public static bool DeleteUserGroup(int id)
@@ -584,11 +734,13 @@ public static class Permissions
         if (UseDb())
         {
             if (!HasTables()) return false;
-            LynDb.Table(TableGroupRoles).Where("group_id", id).Delete();
-            LynDb.Table(TableGroupMembers).Where("group_id", id).Delete();
-            bool ok = LynDb.Table(TableGroups).Where("id", id).Delete() > 0;
-            ClearCache();
-            return ok;
+            return Change(() =>
+            {
+                Held(TableGroups, new[] { id }); // nobody joins it meanwhile
+                LynDb.Table(TableGroupRoles).Where("group_id", id).Delete();
+                LynDb.Table(TableGroupMembers).Where("group_id", id).Delete();
+                return LynDb.Table(TableGroups).Where("id", id).Delete() > 0;
+            });
         }
         lock (MemLock)
         {
@@ -598,38 +750,41 @@ public static class Permissions
         }
     }
 
+    /// <summary>Every group by name: id, slug, name, description, roleIds, roles, memberIds, memberCount, effectivePermissions.</summary>
     public static List<Dictionary<string, object?>> ListUserGroups()
     {
         if (UseDb())
         {
-            if (!HasTables()) return new List<Dictionary<string, object?>>();
-            var groups = LynDb.Table(TableGroups).OrderBy("name").Get();
-            var grs = LynDb.Table(TableGroupRoles).Get();
-            var gms = LynDb.Table(TableGroupMembers).Get();
-            var rByG = grs.GroupBy(x => Convert.ToInt32(x["group_id"])).ToDictionary(g => g.Key, g => g.Select(x => Convert.ToInt32(x["role_id"])).ToList());
-            var mByG = gms.GroupBy(x => Convert.ToInt32(x["group_id"])).ToDictionary(g => g.Key, g => g.Select(x => x["user_id"]?.ToString() ?? "").ToList());
-            return groups.Select(g =>
+            if (!TablesAreThere()) return new List<Dictionary<string, object?>>();
+            var byId = ListRoles().ToDictionary(r => (int)r["id"]!);
+            // (rows of a role that is gone are nobody's: whichever role gets its id next must not have them)
+            var roles = LynDb.Table(TableGroupRoles).Get().Where(x => byId.ContainsKey(Id(x["role_id"]))).ToLookup(x => Id(x["group_id"]), x => Id(x["role_id"]));
+            var members = LynDb.Table(TableGroupMembers).Get().ToLookup(x => Id(x["group_id"]), x => x["user_id"]?.ToString() ?? "");
+            return LynDb.Table(TableGroups).OrderBy("name").Get().Where(g => Id(g["id"]) != 0).Select(g =>
             {
-                int id = Convert.ToInt32(g["id"]);
-                return new Dictionary<string, object?>(StringComparer.Ordinal)
-                {
-                    ["id"] = id, ["slug"] = g.GetValueOrDefault("slug")?.ToString() ?? "",
-                    ["name"] = g.GetValueOrDefault("name")?.ToString() ?? "",
-                    ["description"] = g.GetValueOrDefault("description")?.ToString() ?? "",
-                    ["roleIds"] = rByG.GetValueOrDefault(id, new List<int>()),
-                    ["memberIds"] = mByG.GetValueOrDefault(id, new List<string>())
-                };
+                int id = Id(g["id"]);
+                return GroupMap(id, Field(g, "slug"), Field(g, "name"), Field(g, "description"), roles[id], members[id], byId);
             }).ToList();
         }
         lock (MemLock) return MemGroups.Values.OrderBy(g => g.Name, StringComparer.OrdinalIgnoreCase).Select(GroupToMap).ToList();
     }
 
-    private static Dictionary<string, object?> GroupToMap(MemGroup g) => new(StringComparer.Ordinal)
+    private static Dictionary<string, object?> GroupToMap(MemGroup g) =>
+        GroupMap(g.Id, g.Slug, g.Name, g.Description, g.RoleIds, g.MemberIds, MemRoles.ToDictionary(r => r.Key, r => RoleToMap(r.Value)));
+
+    private static Dictionary<string, object?> GroupMap(int id, string slug, string name, string description, IEnumerable<int> roleIds, IEnumerable<string> memberIds, Dictionary<int, Dictionary<string, object?>> roles)
     {
-        ["id"] = g.Id, ["slug"] = g.Slug, ["name"] = g.Name, ["description"] = g.Description,
-        ["roleIds"] = g.RoleIds.OrderBy(x => x).ToList(),
-        ["memberIds"] = g.MemberIds.OrderBy(x => x, StringComparer.Ordinal).ToList()
-    };
+        var ids = roleIds.Distinct().OrderBy(x => x).ToList();
+        var members = memberIds.OrderBy(x => x, StringComparer.Ordinal).ToList();
+        var held = ids.Where(roles.ContainsKey).Select(r => roles[r]).ToList();
+        return new Dictionary<string, object?>(StringComparer.Ordinal)
+        {
+            ["id"] = id, ["slug"] = slug, ["name"] = name, ["description"] = description, ["roleIds"] = ids,
+            ["roles"] = held.Select(r => new Dictionary<string, object?> { ["id"] = r["id"], ["slug"] = r["slug"], ["name"] = r["name"], ["permissionCount"] = r["permissionCount"] }).ToList(),
+            ["memberIds"] = members, ["memberCount"] = members.Count,
+            ["effectivePermissions"] = NormalizeList(held.SelectMany(r => (List<string>)r["permissions"]!))
+        };
+    }
 
     // --- Discovery & Inspection ---
 
@@ -637,7 +792,7 @@ public static class Permissions
     {
         var catalog = new Dictionary<string, Dictionary<string, object?>>(StringComparer.Ordinal);
 
-        void Upsert(string key, string label, string category, string desc, string source, bool isCustom = false)
+        void Upsert(string key, string label, string category, string desc, Dictionary<string, object?> source, bool isCustom = false)
         {
             string clean = NormalizeKey(key);
             if (clean.Length == 0) return;
@@ -650,7 +805,7 @@ public static class Permissions
                     ["category"] = string.IsNullOrWhiteSpace(category) ? CategoryOf(clean) : category.Trim(),
                     ["description"] = desc ?? "",
                     ["isCustom"] = isCustom,
-                    ["sources"] = new List<string>()
+                    ["sources"] = new List<Dictionary<string, object?>>()
                 };
                 catalog[clean] = entry;
             }
@@ -661,24 +816,30 @@ public static class Permissions
                 if (!string.IsNullOrWhiteSpace(desc) && string.IsNullOrEmpty(entry["description"]?.ToString()))
                     entry["description"] = desc;
             }
-            var sources = (List<string>)entry["sources"]!;
-            if (!string.IsNullOrEmpty(source) && !sources.Contains(source)) sources.Add(source);
+            if (isCustom) entry["isCustom"] = true;
+            var sources = (List<Dictionary<string, object?>>)entry["sources"]!;
+            if (!sources.Any(s => s.Count == source.Count && s.All(kv => Equals(kv.Value, source.GetValueOrDefault(kv.Key))))) sources.Add(source);
+        }
+
+        void Declared(IEnumerable<Compiler.Analyzer.PermissionAnn> keys, string name, string file, int line)
+        {
+            foreach (var p in keys) Upsert(p.Key, p.Label, p.Group, p.Description, Source("component_attr", "[Permission]", name, project!.DisplayPath(file), line));
         }
 
         // 1. Programmatically defined
         foreach (var kv in DefinedMap)
         {
             var d = kv.Value;
-            Upsert(kv.Key, d["label"]?.ToString() ?? "", d["category"]?.ToString() ?? "", d["description"]?.ToString() ?? "", "Permissions.Define");
+            Upsert(kv.Key, d["label"]?.ToString() ?? "", d["category"]?.ToString() ?? "", d["description"]?.ToString() ?? "", Source("custom", "Permissions.Define()"));
         }
 
         // 2. Stored custom permissions
-        if (UseDb() && HasTables())
+        if (UseDb())
         {
-            foreach (var row in LynDb.Table(TablePermissions).Get())
+            if (TablesAreThere()) foreach (var row in LynDb.Table(TablePermissions).Get())
             {
                 Upsert(row["perm_key"]?.ToString() ?? "", row.GetValueOrDefault("label")?.ToString() ?? "",
-                    row.GetValueOrDefault("category")?.ToString() ?? "", row.GetValueOrDefault("description")?.ToString() ?? "", "Custom", true);
+                    row.GetValueOrDefault("category")?.ToString() ?? "", row.GetValueOrDefault("description")?.ToString() ?? "", Source("custom", "Admin Console"), true);
             }
         }
         else lock (MemLock)
@@ -686,47 +847,42 @@ public static class Permissions
             foreach (var kv in MemPerms)
             {
                 var d = kv.Value;
-                Upsert(kv.Key, d["label"]?.ToString() ?? "", d["category"]?.ToString() ?? "", d["description"]?.ToString() ?? "", "Custom", true);
+                Upsert(kv.Key, d["label"]?.ToString() ?? "", d["category"]?.ToString() ?? "", d["description"]?.ToString() ?? "", Source("custom", "Admin Console"), true);
             }
         }
 
         // 3. Project .lyncs components, routes, RPCs, JSX tags & isAllowed calls
         if (project is not null)
         {
-            foreach (var comp in project.Components.Values)
-            {
-                string src = project.DisplayPath(comp.File) + ":" + comp.Line;
-                foreach (var p in comp.Permissions)
-                    Upsert(p.Key, p.Label, p.Group, p.Description, $"[Permission] <{comp.Name}> ({src})");
-            }
-            foreach (var ep in project.Endpoints)
-            {
-                string src = project.DisplayPath(ep.File) + ":" + ep.Line;
-                foreach (var p in ep.Permissions)
-                    Upsert(p.Key, p.Label, p.Group, p.Description, $"[Permission] {ep.Pattern} ({src})");
-            }
-            foreach (var rpc in project.ServerRegistry.All())
-            {
-                string src = project.DisplayPath(rpc.File) + ":" + rpc.Line;
-                foreach (var p in rpc.Permissions)
-                    Upsert(p.Key, p.Label, p.Group, p.Description, $"[Permission] {rpc.Name}() ({src})");
-            }
+            foreach (var comp in project.Components.Values) Declared(comp.Permissions, comp.Name, comp.File, comp.Line);
+            foreach (var ep in project.Endpoints) Declared(ep.Permissions, ep.Name, ep.File, ep.Line);
+            foreach (var rpc in project.ServerRegistry.All()) Declared(rpc.Permissions, rpc.Name, rpc.File, rpc.Line);
+            foreach (var fn in project.AdminOnlyFunctions) Declared(fn.Permissions, fn.Name, fn.File, fn.Line);
             foreach (var kv in project.CompiledFiles)
             {
-                string disp = project.DisplayPath(kv.Key);
-                string raw = kv.Value.Analysis.RawSource;
+                string file = project.DisplayPath(kv.Key);
+                var analysis = kv.Value.Analysis;
+                string raw = analysis.RawSource;
+                Dictionary<string, object?> Found(string kind, string tag, int at)
+                {
+                    int line = raw.AsSpan(0, at).Count('\n') + 1;
+                    string? within = analysis.Components.Select(c => (c.Name, c.Line)).Concat(analysis.Functions.Select(f => (f.Name, f.Line)))
+                        .Where(f => f.Line <= line).OrderByDescending(f => f.Line).Select(f => f.Name).FirstOrDefault();
+                    return Source(kind, tag, within, file, line);
+                }
                 foreach (Match m in JsxPermAttrRe.Matches(raw))
                 {
                     string tag = m.Groups[1].Value;
-                    string key = m.Groups[2].Success ? m.Groups[2].Value : m.Groups[3].Value;
-                    foreach (string k in SplitKeys(key))
-                        Upsert(k, "", "", "", $"<{tag} permission> ({disp})");
+                    foreach (string k in SplitKeys(m.Groups[2].Success ? m.Groups[2].Value : m.Groups[3].Value))
+                        Upsert(k, "", "", "", Found(char.IsUpper(tag[0]) ? "jsx_component" : "jsx_tag", $"<{tag} permission>", m.Index));
                 }
                 foreach (Match m in CallPermRe.Matches(raw))
                 {
-                    string key = m.Groups[1].Success ? m.Groups[1].Value : m.Groups[2].Value;
-                    foreach (string k in SplitKeys(key))
-                        Upsert(k, "", "", "", $"isAllowed() ({disp})");
+                    // Within what is returned, after the "(" or "<" its JSX starts with
+                    int last = raw.LastIndexOf("return", m.Index, StringComparison.Ordinal);
+                    bool inJsx = last >= 0 && Regex.IsMatch(raw[last..m.Index], @"\Areturn\s*\(?\s*<");
+                    foreach (string k in SplitKeys(m.Groups[1].Success ? m.Groups[1].Value : m.Groups[2].Value))
+                        Upsert(k, "", "", "", Found(inJsx ? "jsx_flow" : "component_body", m.Value[..m.Value.IndexOf('(')].TrimEnd() + "()", m.Index));
                 }
             }
         }
@@ -737,27 +893,54 @@ public static class Permissions
             .ToList();
     }
 
+    private static Dictionary<string, object?> Source(string kind, string tag, string? component = null, string? file = null, int line = 0)
+    {
+        var source = new Dictionary<string, object?>(StringComparer.Ordinal) { ["kind"] = kind, ["tag"] = tag };
+        if (component is not null) source["component"] = component;
+        if (file is not null) (source["file"], source["line"]) = (file, line);
+        return source;
+    }
+
+    /// <summary>
+    /// What a user may do and why: their groups, their roles (each with where it comes from) and the permissions all of it
+    /// gives. "user" is null when no account has the id; a role or group may still name it.
+    /// </summary>
     public static Dictionary<string, object?> InspectUser(object userId)
     {
         string uid = userId.ToString()!.Trim();
-        var accs = LynAuth.ImpersonatableAccounts(200);
-        var user = accs.FirstOrDefault(u =>
-            string.Equals((u.GetValueOrDefault(LynAuth.IdColumn) ?? u.GetValueOrDefault("id"))?.ToString(), uid, StringComparison.Ordinal))
-            ?? new Dictionary<string, object?> { ["id"] = uid };
+        var account = LynAuth.FindAccount(uid);
+        object user = account ?? new Dictionary<string, object?> { ["id"] = uid };
 
-        var allRoles = ListRoles().ToDictionary(r => Convert.ToInt32(r["id"]));
-        var roleIds = UseDb() && HasTables() ? DbUserRoleIds(user) : MemUserRoleIdsLocked(user);
+        var from = new Dictionary<int, List<string>>();
+        void Holds(int role, string why)
+        {
+            if (!from.TryGetValue(role, out var whys)) from[role] = whys = new List<string>();
+            if (!whys.Contains(why)) whys.Add(why);
+        }
+        foreach (int role in DirectRoleIds(uid)) Holds(role, "direct assignment");
         var groups = ListUserGroups().Where(g => ((List<string>)g["memberIds"]!).Contains(uid)).ToList();
-        var roles = roleIds.Where(allRoles.ContainsKey).Select(id => allRoles[id]).ToList();
-        var perms = EffectivePermissions(user);
+        foreach (var g in groups)
+            foreach (int role in (List<int>)g["roleIds"]!) Holds(role, "group: " + g["name"]);
+        var roles = ListRoles();
+        string own = (ExtractField(user, "role")?.ToString() ?? "").Trim().ToLowerInvariant();
+        foreach (var r in roles.Where(r => own.Length > 0 && own.Equals(r["slug"]))) Holds((int)r["id"]!, $"user.role ({own})");
 
         return new Dictionary<string, object?>(StringComparer.Ordinal)
         {
-            ["user"] = user,
-            ["groups"] = groups,
-            ["roles"] = roles,
-            ["permissions"] = perms
+            ["user"] = account,
+            ["groups"] = groups.Select(g => new Dictionary<string, object?> { ["id"] = g["id"], ["slug"] = g["slug"], ["name"] = g["name"] }).ToList(),
+            ["roles"] = roles.Where(r => from.ContainsKey((int)r["id"]!)).Select(r => new Dictionary<string, object?>
+            {
+                ["id"] = r["id"], ["slug"] = r["slug"], ["name"] = r["name"], ["sources"] = from[(int)r["id"]!], ["permissions"] = r["permissions"]
+            }).ToList(),
+            ["permissions"] = EffectivePermissions(user)
         };
+    }
+
+    private static List<int> DirectRoleIds(string uid)
+    {
+        if (UseDb()) return HasTables() ? LynDb.Table(TableUserRoles).Where("user_id", uid).Get().Select(r => Id(r["role_id"])).ToList() : new();
+        lock (MemLock) return MemUserRoles.TryGetValue(uid, out var direct) ? direct.ToList() : new();
     }
 
     // --- Internal Matching & Lookups ---
@@ -765,33 +948,33 @@ public static class Permissions
     private static List<int> DbUserRoleIds(object user)
     {
         var ids = new HashSet<int>();
-        string? uid = ExtractField(user, LynAuth.IdColumn)?.ToString() ?? ExtractField(user, "id")?.ToString();
+        string? uid = LynAuth.IdOf(user)?.ToString();
         if (!string.IsNullOrEmpty(uid))
         {
             foreach (var r in LynDb.Table(TableUserRoles).Where("user_id", uid).Get())
-                ids.Add(Convert.ToInt32(r["role_id"]));
-            var gids = LynDb.Table(TableGroupMembers).Where("user_id", uid).Get().Select(x => x["group_id"]).Where(x => x is not null).ToList();
+                ids.Add(Id(r["role_id"]));
+            var gids = LynDb.Table(TableGroupMembers).Where("user_id", uid).Get().Select(x => (object?)Id(x["group_id"])).ToList();
+            if (gids.Count > 0) gids = LynDb.Table(TableGroups).WhereIn("id", gids).Get().Select(g => g["id"]).ToList();
             if (gids.Count > 0)
             {
                 foreach (var gr in LynDb.Table(TableGroupRoles).WhereIn("group_id", gids).Get())
-                    ids.Add(Convert.ToInt32(gr["role_id"]));
+                    ids.Add(Id(gr["role_id"]));
             }
         }
         string? roleSlug = ExtractField(user, "role")?.ToString();
         if (!string.IsNullOrEmpty(roleSlug))
         {
             var r = LynDb.Table(TableRoles).Where("slug", roleSlug.Trim().ToLowerInvariant()).First();
-            if (r is not null) ids.Add(Convert.ToInt32(r["id"]));
+            if (r is not null) ids.Add(Id(r["id"]));
         }
-        return ids.ToList();
+        // Rows can be left of a role or a group that is gone: they give nobody anything
+        return ids.Count == 0 ? new() : LynDb.Table(TableRoles).WhereIn("id", ids.Cast<object?>()).Get().Select(r => Id(r["id"])).Where(id => id != 0).ToList();
     }
-
-    private static List<int> MemUserRoleIdsLocked(object user) { lock (MemLock) return MemUserRoleIds(user).ToList(); }
 
     private static HashSet<int> MemUserRoleIds(object user)
     {
         var ids = new HashSet<int>();
-        string? uid = ExtractField(user, LynAuth.IdColumn)?.ToString() ?? ExtractField(user, "id")?.ToString();
+        string? uid = LynAuth.IdOf(user)?.ToString();
         if (!string.IsNullOrEmpty(uid))
         {
             if (MemUserRoles.TryGetValue(uid, out var direct)) foreach (int r in direct) ids.Add(r);
@@ -827,22 +1010,27 @@ public static class Permissions
     private static List<string> NormalizeList(IEnumerable<string> list) =>
         list.Select(NormalizeKey).Where(k => k.Length > 0).Distinct(StringComparer.Ordinal).OrderBy(x => x, StringComparer.Ordinal).ToList();
 
-    internal static object? ExtractField(object target, string field)
+    internal static object? ExtractField(object target, string field) => HasField(target, field, out object? value) ? value : null;
+
+    /// <summary>Whether a user has this field at all, also when nothing is in it.</summary>
+    internal static bool HasField(object target, string field, out object? value)
     {
+        value = null;
         if (target is IDictionary d)
         {
-            if (d.Contains(field)) return d[field];
-            foreach (DictionaryEntry e in d)
-                if (string.Equals(e.Key?.ToString(), field, StringComparison.OrdinalIgnoreCase)) return e.Value;
-            return null;
+            object? key = d.Contains(field) ? field : d.Keys.Cast<object>().FirstOrDefault(k => string.Equals(k.ToString(), field, StringComparison.OrdinalIgnoreCase));
+            if (key is null) return false;
+            value = d[key];
+            return true;
         }
         var prop = target.GetType().GetProperty(field, System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.IgnoreCase);
-        return prop?.GetValue(target);
+        value = prop?.GetValue(target);
+        return prop is not null;
     }
 
     private static string? UserCacheKey(object user)
     {
-        string? id = ExtractField(user, LynAuth.IdColumn)?.ToString() ?? ExtractField(user, "id")?.ToString();
+        string? id = LynAuth.IdOf(user)?.ToString();
         string? role = ExtractField(user, "role")?.ToString();
         return id is not null ? $"u:{id}:{role}" : null;
     }

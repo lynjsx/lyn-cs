@@ -249,6 +249,15 @@ export function parseHtml(html) {
           i = cm ? j + cm.index + cm[0].length : html.length;
           continue;
         }
+        if (tl === 'textarea') { // its text is its value (the first line break isn't part of it)
+          const end = html.slice(j).search(/<\/textarea\s*>/i);
+          const text = html.slice(j, end < 0 ? html.length : j + end).replace(/^(?:\r\n?|\n)/, '')
+            .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#0?39;/g, "'").replace(/&amp;/g, '&');
+          if (text) el.appendChild(new Text(text));
+          el.value = text;
+          i = end < 0 ? html.length : html.indexOf('>', j + end) + 1;
+          continue;
+        }
         if (!selfClose && !voidTags.has(tl)) stack.push(el);
         i = j;
         continue;

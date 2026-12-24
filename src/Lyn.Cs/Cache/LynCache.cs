@@ -27,6 +27,17 @@ public static class LynCache
         void Flush();
     }
 
+    /// <summary>One entry of <see cref="IListing"/>: the size of the stored value in bytes, and when it ends in Unix
+    /// seconds (null: it stays until it is forgotten).</summary>
+    public sealed record Listed(string Key, long Bytes, long? ExpiresAt);
+
+    /// <summary>A store that can say which keys it holds, for Lyn Studio's Cache view: never the values.</summary>
+    public interface IListing
+    {
+        /// <summary>Up to <paramref name="limit"/> entries that haven't expired, by key.</summary>
+        List<Listed> Entries(int limit);
+    }
+
     private static IStore _store = new MemoryStore();
 
     public static IStore Store => _store;
@@ -40,7 +51,13 @@ public static class LynCache
     public static void Forget(string key) => _store.Forget(key);
     public static void Flush() => _store.Flush();
 
-    public sealed class MemoryStore : IStore
+    private static long Size(object? value)
+    {
+        try { return Encoding.UTF8.GetByteCount(LynJson.Stringify(value)); }
+        catch (Exception) { return 0; } // an object only this process can hold
+    }
+
+    public sealed class MemoryStore : IStore, IListing
     {
         private sealed record Entry(object? Value, long? ExpMs);
         private readonly ConcurrentDictionary<string, Entry> _map = new(StringComparer.Ordinal);
@@ -84,9 +101,17 @@ public static class LynCache
 
         public void Forget(string key) => _map.TryRemove(key, out _);
         public void Flush() => _map.Clear();
+
+        public List<Listed> Entries(int limit)
+        {
+            long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            return _map.Where(kv => kv.Value.ExpMs is not { } exp || exp >= now)
+                .OrderBy(kv => kv.Key, StringComparer.Ordinal).Take(limit)
+                .Select(kv => new Listed(kv.Key, Size(kv.Value.Value), kv.Value.ExpMs / 1000)).ToList();
+        }
     }
 
-    public sealed class FileStore : IStore
+    public sealed class FileStore : IStore, IListing
     {
         private readonly string _dir;
         private readonly object _lock = new();
@@ -120,7 +145,7 @@ public static class LynCache
         public object? Put(string key, object? value, int? ttlSeconds = null)
         {
             long? exp = ttlSeconds.HasValue ? DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + ttlSeconds.Value * 1000L : null;
-            string json = LynJson.Stringify(new Dictionary<string, object?> { ["val"] = value, ["exp"] = exp });
+            string json = LynJson.Stringify(new Dictionary<string, object?> { ["key"] = key, ["val"] = value, ["exp"] = exp });
             Lyn.Util.PrivateFiles.ReplaceAllText(FileFor(key), json);
             Sweep();
             return value;
@@ -176,10 +201,30 @@ public static class LynCache
             foreach (string f in Directory.EnumerateFiles(_dir, "*.cache"))
                 try { File.Delete(f); } catch { /* ignore */ }
         }
+
+        /// <summary>Entries of lyn-cs 0.8 or older don't hold their key, and aren't listed.</summary>
+        public List<Listed> Entries(int limit)
+        {
+            long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            var found = new SortedDictionary<string, Listed>(StringComparer.Ordinal);
+            foreach (string f in Directory.EnumerateFiles(_dir, "*.cache"))
+            {
+                if (found.Count >= limit) break;
+                try
+                {
+                    var m = LynJson.ParseObject(File.ReadAllText(f, Encoding.UTF8));
+                    long? exp = m.GetValueOrDefault("exp") is { } e ? Convert.ToInt64(e, CultureInfo.InvariantCulture) : null;
+                    if (m.GetValueOrDefault("key") is string key && !(exp < now))
+                        found[key] = new Listed(key, Size(m.GetValueOrDefault("val")), exp / 1000);
+                }
+                catch (Exception) { /* removed meanwhile, or not a cache entry */ }
+            }
+            return found.Values.ToList();
+        }
     }
 
     /// <summary>Pure-C# TCP RESP2 Redis client (zero NuGet packages).</summary>
-    public sealed class RedisStore : IStore
+    public sealed class RedisStore : IStore, IListing
     {
         private readonly string _host;
         private readonly int _port;
@@ -218,7 +263,43 @@ public static class LynCache
         }
 
         public void Forget(string key) => Command("DEL", _prefix + key);
-        public void Flush() => Command("FLUSHDB");
+
+        /// <summary>Deletes the keys that start with this store's prefix: the server may hold those of other apps. Without a
+        /// prefix the database is this store's, and is emptied.</summary>
+        public void Flush()
+        {
+            if (_prefix.Length == 0) { Command("FLUSHDB"); return; }
+            foreach (string key in Keys(int.MaxValue)) Command("DEL", key);
+        }
+
+        public List<Listed> Entries(int limit)
+        {
+            long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            var found = new List<Listed>();
+            foreach (string key in Keys(limit).Order(StringComparer.Ordinal))
+            {
+                long left = Command("TTL", key) is long ttl ? ttl : -1;
+                if (left == -2) continue; // expired meanwhile
+                found.Add(new Listed(key[_prefix.Length..], Command("STRLEN", key) is long bytes ? bytes : 0, left < 0 ? null : now + left));
+            }
+            return found;
+        }
+
+        // This store's keys, prefix included, with SCAN: it doesn't hold up the server as KEYS does
+        private HashSet<string> Keys(int limit)
+        {
+            string pattern = Regex.Replace(_prefix, @"([\\*?\[\]])", @"\$1") + "*";
+            var found = new HashSet<string>(StringComparer.Ordinal);
+            string cursor = "0";
+            do
+            {
+                if (Command("SCAN", cursor, "MATCH", pattern, "COUNT", "500") is not List<object?> { Count: 2 } page) break;
+                foreach (object? k in page[1] as List<object?> ?? new List<object?>())
+                    if (k is string key && key.StartsWith(_prefix, StringComparison.Ordinal) && found.Count < limit) found.Add(key);
+                cursor = page[0]?.ToString() ?? "0";
+            } while (cursor != "0" && found.Count < limit);
+            return found;
+        }
 
         private object? Command(params string[] args)
         {
@@ -274,6 +355,14 @@ public static class LynCache
                     stream.ReadByte();
                     stream.ReadByte();
                     return Encoding.UTF8.GetString(buf);
+                }
+                case '*':
+                {
+                    int count = int.Parse(line);
+                    if (count < 0) return null;
+                    var items = new List<object?>();
+                    for (int i = 0; i < count; i++) items.Add(ReadResp(stream));
+                    return items;
                 }
                 default: return line;
             }
