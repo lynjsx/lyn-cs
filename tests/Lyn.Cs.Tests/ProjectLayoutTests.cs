@@ -129,8 +129,9 @@ public static class ProjectLayoutTests
         var made = Done("new", dir);
         AssertContains(made.Out, "Created Lyn C# (default) app in " + dir);
         AssertContains(made.Out, "http://127.0.0.1:8080/");
-        Same(List(".env", ".gitignore", "app/LynStartup.cs", "database/migrations/.gitkeep", "lyn.json", "public/style.css", "ui/components/Counter.lyncs",
-            "ui/pages/index.lyncs", "ui/pages/layout.lyncs", "ui/pages/not_found.lyncs"), FilesOf(dir), "exactly the standard layout");
+        Same(List(".env", ".gitignore", "app/Accounts.cs", "app/LynStartup.cs", "database/migrations/.gitkeep", "database/migrations/M2026_01_01_000001_create_users.cs", "lyn.json", "public/style.css",
+            "ui/api/account.lyncs", "ui/components/Counter.lyncs", "ui/pages/dashboard.lyncs", "ui/pages/index.lyncs", "ui/pages/layout.lyncs", "ui/pages/login.lyncs", "ui/pages/not_found.lyncs",
+            "ui/pages/register.lyncs"), FilesOf(dir), "exactly the standard layout");
         AssertEqual("""{"name":"My Shop","sources":{"ui":""},"pages":"ui/pages","components":"ui/components","extension":"lyncs","public":"public","cache":".lyn-cache" """.Trim()
             + ""","navigation":"spa","bootstrap":"app/LynStartup.cs","database":"database/app.sqlite","migrations":"database/migrations","port":8080}""",
             Regex.Replace(File.ReadAllText(Path.Combine(dir, "lyn.json")), @"\s*\n\s*|(?<=:) ", ""), "exactly the standard keys, in their order");
@@ -147,7 +148,7 @@ public static class ProjectLayoutTests
         string other = Temp("other");
         Done("new", other);
         AssertFalse(File.ReadAllText(Path.Combine(other, ".env")).Contains(key), "another app has another key");
-        AssertContains(Done("check", dir).Out, "4 source files compiled cleanly (4 components, 1 pages");
+        AssertContains(Done("check", dir).Out, "8 source files compiled cleanly (7 components, 4 pages, 3 endpoints)");
         LynReset.All();
 
         InApp(dir, t =>
@@ -182,7 +183,7 @@ public static class ProjectLayoutTests
             LynReset.All();
             InApp(dir, t => t.Get("/").AssertOk().AssertSee("Welcome to " + Regex.Replace(LynProject.EscHtml(name).Replace("{", "&#123;"), @"\s+", " ").Replace("&#123;", "{").Split('{')[0]));
         }
-        AssertEqual("Lyn App", AppScaffold.AppTitle("--"), "a folder without a letter");
+        AssertEqual("Lyn App", LynConfig.TitleOf("--"), "a folder without a letter");
     }
 
     private static void Presets()
@@ -192,7 +193,7 @@ public static class ProjectLayoutTests
         Same(List(".env", ".gitignore", "app/LynStartup.cs", "database/migrations/.gitkeep", "lyn.json", "public/style.css", "ui/components/.gitkeep", "ui/pages/index.lyncs", "ui/pages/layout.lyncs"), FilesOf(minimal), "--minimal");
         InApp(minimal, t => t.Get("/").AssertOk().AssertSee("Welcome to Tiny"));
 
-        AssertContains(Done("new", api, "--api").Out, "lyncs migrate");
+        AssertContains(Done("new", api, "--api").Out, " migrate\n");
         Done("migrate", api);
         LynReset.All();
         InApp(api, t =>
@@ -203,15 +204,13 @@ public static class ProjectLayoutTests
             t.Get("/api/items").AssertOk().AssertSee("Milk");
         });
 
-        AssertContains(Done("new", saas, "--saas").Out, "lyncs migrate");
+        AssertContains(Done("new", saas, "--saas").Out, " migrate\n");
         Done("migrate", saas);
         LynReset.All();
         InApp(saas, t =>
         {
-            t.Get("/").AssertOk().AssertSee("href=\"/projects\"");
-            t.Get("/projects").AssertOk().AssertSee("<h1>Projects</h1>");
-            t.Rpc("createProject", Map(("name", "Apollo"))).AssertOk();
-            AssertEqual(1L, LynDb.Table("projects").Count());
+            t.Get("/").AssertOk().AssertSee("href=\"/login\"");
+            t.Get("/projects").AssertStatus(302); // (signed in: FirstInstallTests)
         });
         Failed("Unknown option --big", "new", Temp("x"), "--big");
     }
@@ -220,13 +219,13 @@ public static class ProjectLayoutTests
     {
         string dir = App("lyn.json", "{\"name\":\"Mine\"}", ".env", "APP_KEY=mine\n");
         var before = FilesOf(dir);
-        Failed("already exists and is not empty", "new", dir);
+        Failed($"There are files in {dir} already (lyn.json): lyncs new needs an empty folder. Nothing was written.", "new", dir);
         Same(before, FilesOf(dir), "nothing added");
         AssertEqual("APP_KEY=mine\n", File.ReadAllText(Path.Combine(dir, ".env")));
-        Failed("already exists and is not empty", "new", App(".hidden", ""));
+        Failed("already (.hidden)", "new", App(".hidden", ""));
         Failed("is a file, not a directory", "new", Path.Combine(App("a-file", "x"), "a-file"));
         foreach (string[] none in new[] { new[] { "new" }, new[] { "new", "" } }) Failed("Usage: lyncs new", none);
-        Failed("Usage: lyncs new", "new", "--help");
+        AssertContains(Done("new", "--help").Out, "Usage: lyncs new <dir>");
 
         Done("new", Temp()); // an empty folder
         string repo = App(".git/HEAD", "ref: refs/heads/main\n");
@@ -243,9 +242,9 @@ public static class ProjectLayoutTests
 
     private static void StandardKeys()
     {
-        var none = LynConfig.Load(Temp());
+        var none = LynConfig.Load(Temp("bare"));
         string Under(LynConfig c, string p) => Path.Combine(c.Root, p.Replace('/', Path.DirectorySeparatorChar));
-        Same(List(null, "Lyn C# App", Under(none, "ui"), Under(none, "ui/pages"), Under(none, "ui/components"), Under(none, "public"), Under(none, ".lyn-cache"), "spa", null, null, Under(none, "database/migrations"), 8080),
+        Same(List(null, "Bare", Under(none, "ui"), Under(none, "ui/pages"), Under(none, "ui/components"), Under(none, "public"), Under(none, ".lyn-cache"), "spa", null, null, Under(none, "database/migrations"), 8080),
             List(none.Name, none.Title, none.UiDir, none.PagesDir(), none.ComponentsDir(), none.PublicDir, none.CacheDir, none.Navigation, none.Bootstrap, none.Database, none.MigrationsDir, none.Port), "the defaults");
 
         string elsewhere = Temp("static");
@@ -496,7 +495,7 @@ public static class ProjectLayoutTests
         }
         foreach (string name in new[] { "create_notes", "AddDoneToNotes", "tidy up" }) Done("make:migration", name, dir);
         var stamps = Directory.GetFiles(Path.Combine(dir, "db", "changes")).Select(Path.GetFileName).Order(StringComparer.Ordinal).ToList();
-        Same(List("create_notes", "add_done_to_notes", "tidy_up"), stamps.Select(f => Regex.Match(f!, @"\AM\d{14}_(.+)\.cs\z").Groups[1].Value), "in the migrations folder, in the order they were made");
+        Same(List("create_notes", "add_done_to_notes", "tidy_up"), stamps.Select(f => Regex.Match(f!, @"\AM\d{4}_\d\d_\d\d_\d{6}_(.+)\.cs\z").Groups[1].Value), "in the migrations folder, in the order they were made");
         foreach (string[] bad in new[] { new[] { "make:page", "../x" }, new[] { "make:page", "/" }, new[] { "make:page", "a b" }, new[] { "make:component", "../X" }, new[] { "make:component", "1x" }, new[] { "make:job", "..." },
             new[] { "make:migration", "☕" }, new[] { "make:model", "9" }, new[] { "make:model", "Ok", "--fields=a:blob" } })
             AssertEqual(1, Cli(bad.Take(2).Append(dir).Concat(bad.Skip(2)).ToArray()).Code, string.Join(' ', bad) + " is refused");
@@ -516,7 +515,7 @@ public static class ProjectLayoutTests
     {
         string dir = App("lyn.json", "{\"database\":\"app.sqlite\"}");
         var r = Done("make:crud", "Book", dir, "--fields=title:string,price:float,mail:email,copies:int:nullable");
-        AssertContains(r.Out, Path.Combine(dir, "ui", "pages", "books.lyncs") + "  (/books)");
+        AssertContains(r.Out, Path.Combine(dir, "ui", "pages", "books.lyncs") + "  (/books: title, price, mail, copies)");
         AssertContains(r.Out, "_create_books.cs");
         LynReset.All();
         AssertContains(Done("migrate", dir).Out, "_create_books");
@@ -531,7 +530,7 @@ public static class ProjectLayoutTests
         foreach (string name in new[] { "123", "☕", "../" }) Failed("Invalid model name", "make:crud", name, dir);
         foreach (string fields in new[] { "id:int", "a b:string", "ok:blob", "created_at" }) AssertEqual(1, Cli("make:crud", "Cat", dir, "--fields=" + fields).Code, fields + " is refused");
         AssertFalse(File.Exists(Path.Combine(dir, "ui", "pages", "cats.lyncs")), "and nothing written");
-        r = Done("make:crud", "Story", dir);
+        r = Done("make:crud", "Story", dir, "--public");
         AssertFalse(r.Out.Contains("create_stories"), "the table is there: no migration");
         LynReset.All();
         InApp(dir, t =>
@@ -543,7 +542,7 @@ public static class ProjectLayoutTests
             AssertTrue(body.Contains("Ünï ☕") && !body.Contains("☕ </script>"), "a value can't end the page's script");
             AssertTrue(t.Get("/books").Status is 302 or 303 or 401 or 403, "--auth: only for people who signed in");
         });
-        Failed("No Lyn app in", "make:crud", "X", Temp());
+        Failed("There is no lyn.json in", "make:crud", "X", Temp());
     }
 
     private static void CrudKeepsNumbers()
@@ -562,9 +561,9 @@ public static class ProjectLayoutTests
             db.Execute($"CREATE TRIGGER {t}_kept BEFORE DELETE ON \"{t}\" WHEN OLD.name = 'kept' BEGIN SELECT RAISE(IGNORE); END;");
         }
         LynReset.All();
-        Done("make:crud", "order", dir);
+        Done("make:crud", "order", dir, "--public");
         LynReset.All();
-        Done("make:crud", "tag", dir, "--virtual");
+        Done("make:crud", "tag", dir, "--virtual", "--public");
         LynReset.All();
         InApp(dir, t =>
         {
@@ -603,7 +602,7 @@ public static class ProjectLayoutTests
         });
         // Written again while the app has the page
         LynReset.All();
-        Done("make:crud", "order", dir, "--fields=name:string", "--force");
+        Done("make:crud", "order", dir, "--fields=name:string", "--force", "--public");
         LynReset.All();
         InApp(dir, t => AssertContains(t.Rpc("listOrder").AssertOk().Body, $"{{\"id\":\"{high}\",\"name\":\"new\"}}"));
 
@@ -628,7 +627,8 @@ public static class ProjectLayoutTests
         AssertEqual("Nothing to roll back.", Run("migrate:rollback").Out.Trim());
         Run("migrate");
         AssertEqual("Rolled back: M3_c", Run("migrate:rollback", "--step=1").Out.Trim());
-        foreach (string bad in new[] { "--step=0", "--step=-1", "--step=x", "--step" }) Failed("--step takes a number", "migrate:rollback", dir, bad);
+        foreach (string bad in new[] { "--step=0", "--step=-1", "--step=x" }) Failed("--step takes a number", "migrate:rollback", dir, bad);
+        Failed("--step needs a value", "migrate:rollback", dir, "--step");
         LynReset.All();
 
         // One that fails leaves nothing behind, says why, and runs again when it is right
@@ -781,9 +781,7 @@ public static class ProjectLayoutTests
 
     private static void HelpAndDocs()
     {
-        string source = File.ReadAllText(Path.Combine(RepoRoot, "src/Lyn.Cs/Cli/LynCli.cs"));
-        var commands = Regex.Matches(source, "^ {16}\"([a-z]+(?::[a-z]+)?)\"", RegexOptions.Multiline).Select(m => m.Groups[1].Value).ToList();
-        AssertTrue(commands.Count >= 28, "the commands: " + string.Join(' ', commands));
+        var commands = Commands.All.Select(c => c.Name).ToList();
         string help = Done("help").Out, docs = File.ReadAllText(Path.Combine(RepoRoot, "docs/cli.md"));
         foreach (string command in commands)
         {

@@ -249,7 +249,7 @@ public LynNode LoginPage(string next = "/") {
 }
 ```
 
-Set `"login_path": "/login"` in `lyn.json` so unauthenticated guests visiting any `[Auth]` page are automatically redirected to `/login?next=<encoded-url>`.
+Guests who visit an `[Auth]` page are redirected to `/login?next=<encoded-url>` when the app has a page `/login`. `"login_path"` in `lyn.json` names another address; `""` answers `401` instead.
 
 ---
 
@@ -320,7 +320,7 @@ public Dict exportInvoices(string month = "2026-12") {
 
 | Attribute | Enforcement | Failure HTTP Status |
 | --- | --- | --- |
-| `[Auth]` | Requires any authenticated user (`req.User != null`) | `401 Unauthorized` (or `302` to `login_path` on pages) |
+| `[Auth]` | Requires any authenticated user (`req.User != null`) | `401 Unauthorized` (or `302` to `/login` or `login_path` on pages) |
 | `[Auth("ability")]` | Requires authenticated user AND `LynAuth.Can("ability", user)` | `401` if guest; `403 Forbidden` if denied |
 | `[Permission("key", ...)]` | Enforces `Permissions.Allowed("key", user)` AND registers the key in `/_lyn/admin` RBAC catalog | `401` if guest; `403` if denied (or renders `Fallback` on components) |
 | `[RateLimit(Max = 60, Per = 60)]` | Sliding per-client-IP window (`Max` requests per `Per` seconds; positional `[RateLimit(60, 60)]` also works). Works on pages, RPCs and endpoints. Behind a proxy, set [`trusted_proxies`](#behind-a-proxy-trusted_proxies--the-real-client-ip) or every user shares the proxy's IP. IPv6 clients are counted by `/64` network. With a `FileStore` or `RedisStore` in `LynCache`, calls also count together across processes | `429 Too Many Requests` |

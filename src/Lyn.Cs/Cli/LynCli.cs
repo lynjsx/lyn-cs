@@ -14,8 +14,7 @@ using Re = System.Text.RegularExpressions.Regex;
 namespace Lyn.Cli;
 
 /// <summary>
-/// Full-stack Lyn C# CLI (`lyncs`): new, serve, check, list, compile, cache, clear, make,
-/// queue:*, schedule:*, split:plan, ui:*, lsp, version, help.
+/// Full-stack Lyn C# CLI (`lyncs`). <see cref="Commands"/> has the commands and their options.
 /// </summary>
 public static class LynCli
 {
@@ -25,23 +24,29 @@ public static class LynCli
         var stderr = error ?? Console.Error;
 
         if (args.Length == 0) { PrintHelp(stdout); return 0; }
-        string cmd = args[0];
-        string[] rest = args.Length > 1 ? args[1..] : Array.Empty<string>();
+        if (Commands.Find(args[0]) is not { } command) { stderr.WriteLine(Commands.Unknown(args[0])); return 1; }
+        string cmd = command.Name;
+        string[] rest = args[1..];
+        if (rest is ["--help" or "-h", ..]) { stdout.WriteLine("Usage: " + command.Usage); return 0; }
+        if (Commands.Problem(command, rest) is { } problem) { stderr.WriteLine(problem); return 1; }
+        rest = Commands.Joined(command, rest);
 
         try
         {
             return cmd switch
             {
-                "help" or "-h" or "--help" => ReturnZero(() => PrintHelp(stdout)),
-                "version" or "-v" or "--version" => ReturnZero(() => stdout.WriteLine($"lyn-cs {LynConfig.Version} (.NET {Environment.Version})")),
+                "help" => ReturnZero(() => PrintHelp(stdout)),
+                "version" => ReturnZero(() => stdout.WriteLine($"lyn-cs {LynConfig.Version} (.NET {Environment.Version})")),
                 "new" => CmdNew(rest, stdout, stderr),
-                "serve" or "dev" => CmdServe(rest, stdout, stderr),
+                "serve" => CmdServe(rest, stdout, stderr),
                 "check" => CmdCheck(rest, stdout, stderr),
-                "list" or "routes" => CmdList(rest, stdout, stderr),
+                "list" => CmdList(rest, stdout, stderr),
+                "build" => CmdBuild(rest, stdout, stderr),
                 "compile" => CmdCompile(rest, stdout, stderr),
                 "cache" => CmdCache(rest, stdout, stderr),
                 "clear" => CmdClear(rest, stdout, stderr),
-                "make" or "make:component" or "make:page" => CmdMake(cmd, rest, stdout, stderr),
+                "make:component" => CmdMake(cmd, rest, stdout, stderr),
+                "make:page" => CmdMake(cmd, rest, stdout, stderr),
                 "make:migration" => CmdMakeMigration(rest, stdout, stderr),
                 "make:model" => CmdMakeModel(rest, stdout, stderr),
                 "make:job" => CmdMakeJob(rest, stdout, stderr),
@@ -61,8 +66,7 @@ public static class LynCli
                 "ui:add" => CmdUiAdd(rest, stdout, stderr),
                 "ui:export" => CmdUiExport(rest, stdout, stderr),
                 "ui:install" => CmdUiInstall(rest, stdout, stderr),
-                "lsp" => ReturnZero(() => new LspServer().RunStdio()),
-                _ => UnknownCommand(cmd, stderr)
+                _ => ReturnZero(() => new LspServer().RunStdio()) // lsp
             };
         }
         catch (Exception ex)
@@ -77,42 +81,101 @@ public static class LynCli
 
     private static int ReturnZero(Action a) { a(); return 0; }
 
-    private static int UnknownCommand(string cmd, TextWriter stderr)
+    /// <summary>
+    /// The app a command works on: the folder it names, or without one the current folder or the first above it that has a
+    /// lyn.json. (An app from before lyn.json has only ui/.)
+    /// </summary>
+    /// <exception cref="InvalidOperationException">There is no app: nothing is made in such a folder.</exception>
+    private static string AppFolder(string? named)
     {
-        stderr.WriteLine("Unknown command: " + cmd);
-        PrintHelp(stderr);
-        return 1;
+        string start = Path.GetFullPath(named ?? ".");
+        if (IsApp(start)) return named ?? ".";
+        for (string? up = Path.GetDirectoryName(start); named is null && up is not null; up = Path.GetDirectoryName(up))
+            if (File.Exists(Path.Combine(up, "lyn.json"))) return up;
+        throw new InvalidOperationException($"There is no lyn.json in {start}{(named is null ? " or above" : "")}: {Self()} new my-app makes an app");
     }
+
+    private static bool IsApp(string dir) => File.Exists(Path.Combine(dir, "lyn.json")) || Directory.Exists(LynConfig.ForEditor(dir).UiDir);
+
+    /// <summary>The first word that isn't an option: the app's folder.</summary>
+    private static string? Word(IEnumerable<string> args) => args.FirstOrDefault(a => !a.StartsWith('-'));
+
+    /// <summary>This program as a line to copy: "lyncs" when that is what the shell finds under this name, else its whole path.</summary>
+    internal static string Self() => Self(LynEnv.Get("LYN_LAUNCHER"), Environment.GetEnvironmentVariable("PATH"));
+
+    internal static string Self(string? launcher, string? path)
+    {
+        if (string.IsNullOrEmpty(launcher)) // (bin/lyncs says where it is; without it this is the lyncs program, or dotnet lyncs.dll)
+        {
+            var own = SelfCommand();
+            if (own.ArgumentList.Count > 0) return "dotnet " + ShellQuoted(Path.GetFullPath(own.ArgumentList[0]));
+            launcher = own.FileName;
+        }
+        foreach (string dir in (path ?? "").Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+        {
+            string there = Path.Combine(dir, OperatingSystem.IsWindows() ? "lyncs.exe" : "lyncs");
+            if (!File.Exists(there)) continue;
+            if (Real(there) == Real(launcher)) return "lyncs";
+            break; // the shell would start that one
+        }
+        return ShellQuoted(Path.GetFullPath(launcher));
+    }
+
+    /// <summary>The path without links.</summary>
+    private static string Real(string path)
+    {
+        path = Path.GetFullPath(path);
+        if (Path.GetDirectoryName(path) is not { } parent) return path;
+        string at = Path.Combine(parent = Real(parent), Path.GetFileName(path));
+        return new FileInfo(at).LinkTarget is { } to ? Real(Path.Combine(parent, to)) : at;
+    }
+
+    /// <summary>A word as a POSIX shell takes it whole.</summary>
+    internal static string ShellQuoted(string s) => Re.IsMatch(s, @"\A[A-Za-z0-9_@%+=:,./][A-Za-z0-9_@%+=:,./-]*\z") ? s : "'" + s.Replace("'", "'\\''") + "'";
+
+    /// <summary>A command for the app in <paramref name="dir"/>, as a line to copy.</summary>
+    private static string InApp(string? dir, string command) => $"{Self()} {command}{(dir is null ? "" : " " + ShellQuoted(dir))}";
 
     private static int CmdNew(string[] args, TextWriter stdout, TextWriter stderr)
     {
-        const string usage = "Usage: lyncs new <dir> [--minimal|--api|--saas] [--ext=lyncs|lcs]";
-        string? target = null, extension = null;
-        string preset = "default";
-        foreach (string a in args)
+        string? target = Word(args), extension = null, preset = null;
+        foreach (string a in args.Where(a => a.StartsWith('-')))
         {
-            if (a.StartsWith("--", StringComparison.Ordinal) && AppScaffold.Presets.Contains(a[2..])) preset = a[2..];
-            else if (a.StartsWith("--ext=", StringComparison.Ordinal))
+            if (a.StartsWith("--ext=", StringComparison.Ordinal))
             {
                 extension = a[6..];
                 if (!SourceFile.Extensions.Contains(extension)) { stderr.WriteLine($"Unknown extension '{LynResponse.LogSafe(extension, 40)}': Lyn C#'s source files end in {SourceFile.Known}"); return 1; }
             }
-            else if (a.StartsWith('-')) { stderr.WriteLine($"Unknown option {a}. {usage}"); return 1; }
-            else target ??= a;
+            else if (preset is not null && preset != a[2..]) { stderr.WriteLine($"lyncs new makes one kind of app: --{preset} or {a}"); return 1; }
+            else preset = a[2..];
         }
-        if (string.IsNullOrWhiteSpace(target)) { stderr.WriteLine(usage); return 1; }
+        preset ??= "default";
+        if (string.IsNullOrWhiteSpace(target)) { stderr.WriteLine("Usage: " + Commands.Find("new")!.Usage); return 1; }
 
         string dir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(target));
         AppScaffold.Create(dir, preset, extension ?? SourceFile.Extensions[0]);
         stdout.WriteLine($"Created Lyn C# ({preset}) app in {dir}");
-        if (preset is "saas" or "api") stdout.WriteLine($"Then: lyncs migrate {target}   (creates the {(preset == "saas" ? "projects" : "items")} table)");
-        stdout.WriteLine($"Run: lyncs serve {target}   (then open http://127.0.0.1:{LynConfig.DefaultPort}/)");
+        stdout.WriteLine();
+        stdout.WriteLine("Next:");
+        if (dir != Path.TrimEndingDirectorySeparator(Path.GetFullPath("."))) stdout.WriteLine("  cd " + ShellQuoted(target));
+        bool tables = preset != "minimal";
+        if (tables) stdout.WriteLine($"  {Self()} migrate");
+        stdout.WriteLine($"  {Self()} serve");
+        stdout.WriteLine();
+        string at = $"http://127.0.0.1:{LynConfig.DefaultPort}";
+        stdout.WriteLine($"App:    {at}{(preset == "api" ? "/api/ping" : "/")}");
+        stdout.WriteLine($"Studio: {at}{LynStudio.Prefix}");
+        if (!Lyn.Db.LynDb.SqliteAvailable())
+        {
+            stdout.WriteLine();
+            stdout.WriteLine(Lyn.Db.LynDb.SqliteMissing + (tables ? "" : ". This app starts without it, as long as it uses no database"));
+        }
         return 0;
     }
 
     private static int CmdServe(string[] args, TextWriter stdout, TextWriter stderr)
     {
-        string dir = ".";
+        string? named = null;
         string host = "127.0.0.1";
         int? portFlag = null;
         bool forceProd = false;
@@ -123,25 +186,24 @@ public static class LynCli
         int replicas = 1;
         int? splitPort = null;
 
-        for (int i = 0; i < args.Length; i++)
+        foreach (string a in args)
         {
-            string a = args[i];
-            if (a == "--dir" && i + 1 < args.Length) dir = args[++i];
-            else if (a.StartsWith("--dir=", StringComparison.Ordinal)) dir = a[6..];
-            else if (a == "--port" && i + 1 < args.Length) portFlag = PortNumber(args[++i], "--port");
-            else if (a.StartsWith("--port=", StringComparison.Ordinal)) portFlag = PortNumber(a[7..], "--port");
-            else if (a == "--host" && i + 1 < args.Length) host = args[++i];
-            else if (a.StartsWith("--host=", StringComparison.Ordinal)) host = a[7..];
+            string value = a[(a.IndexOf('=') + 1)..];
+            if (a.StartsWith("--dir=", StringComparison.Ordinal)) named = value;
+            else if (a.StartsWith("--port=", StringComparison.Ordinal)) portFlag = PortNumber(value, "--port");
+            else if (a.StartsWith("--host=", StringComparison.Ordinal)) host = value;
             else if (a == "--prod") forceProd = true;
             else if (a == "--admin") enableAdmin = true;
             else if (a == "--service") serviceOnly = true;
             else if (a == "--worker") worker = true;
-            else if (a == "--split") splitSpec = i + 1 < args.Length && !args[i + 1].StartsWith('-') && LooksLikeSplitSpec(args[i + 1]) ? args[++i] : "*";
-            else if (a.StartsWith("--split=", StringComparison.Ordinal)) splitSpec = a[8..];
-            else if (a.StartsWith("--replicas=", StringComparison.Ordinal)) replicas = Math.Clamp(int.Parse(a[11..], CultureInfo.InvariantCulture), 1, 8);
-            else if (a.StartsWith("--split-port=", StringComparison.Ordinal)) splitPort = PortNumber(a[13..], "--split-port");
-            else if (!a.StartsWith('-')) dir = a;
+            else if (a == "--split") splitSpec = "*";
+            else if (a.StartsWith("--split=", StringComparison.Ordinal)) splitSpec = value;
+            else if (a.StartsWith("--replicas=", StringComparison.Ordinal))
+                replicas = int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out int many) ? Math.Clamp(many, 1, 8) : throw new ArgumentException($"--replicas: '{value}' is not a number from 1 to 8");
+            else if (a.StartsWith("--split-port=", StringComparison.Ordinal)) splitPort = PortNumber(value, "--split-port");
+            else named = a;
         }
+        string dir = AppFolder(named);
 
         if (forceProd) LynConfig.MarkProduction();
         var cfg = LynConfig.Load(dir);
@@ -150,9 +212,9 @@ public static class LynCli
         {
             cfg.Dev = false;
             cfg.Studio = false;
-            if (!Lyn.Auth.LynAuth.HasSecret())
-                stderr.WriteLine("WARNING: neither APP_KEY nor LYN_APP_SECRET is set: signing or reading sessions will fail in production.");
         }
+        if (LynConfig.IsProductionEnv() && !Lyn.Auth.LynAuth.HasSecret())
+            stderr.WriteLine("WARNING: neither APP_KEY nor LYN_APP_SECRET is set: signing or reading sessions will fail in production. Set APP_KEY in the environment or in .env, to what this writes: openssl rand -hex 32");
         if (serviceOnly) cfg.ServiceOnly = true;
         if (cfg.ServiceOnly && LynService.ServiceSecret() is null)
         {
@@ -273,8 +335,6 @@ public static class LynCli
         int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out int port) && port <= 65535 ? port
             : throw new ArgumentException($"{flag}: '{text}' is not a port (a number up to 65535)");
 
-    private static bool LooksLikeSplitSpec(string a) => a.Contains('=') || !Directory.Exists(a);
-
     private sealed class DisposeAction(Action action) : IDisposable
     {
         public void Dispose() => action();
@@ -379,15 +439,9 @@ public static class LynCli
 
     private static int CmdCheck(string[] args, TextWriter stdout, TextWriter stderr)
     {
-        string dir = ".";
-        string format = "text";
-        for (int i = 0; i < args.Length; i++)
-        {
-            string a = args[i];
-            if (a == "--format" && i + 1 < args.Length) format = args[++i];
-            else if (a.StartsWith("--format=", StringComparison.Ordinal)) format = a[9..];
-            else if (!a.StartsWith('-')) dir = a;
-        }
+        string format = DirAndFlags(args).Flags.GetValueOrDefault("format", "text");
+        if (format is not ("text" or "json" or "github")) { stderr.WriteLine($"--format takes text, json or github, not {LynResponse.LogSafe(format, 40)}"); return 1; }
+        string dir = AppFolder(Word(args));
 
         using var proj = new LynProject(LynConfig.Load(dir));
         var res = proj.CheckAll();
@@ -421,13 +475,8 @@ public static class LynCli
 
     private static int CmdList(string[] args, TextWriter stdout, TextWriter stderr)
     {
-        string dir = ".";
-        bool json = false;
-        foreach (string a in args)
-        {
-            if (a == "--json") json = true;
-            else if (!a.StartsWith('-')) dir = a;
-        }
+        string dir = AppFolder(Word(args));
+        bool json = args.Contains("--json");
         using var proj = LynProject.FromDir(dir);
         if (json)
         {
@@ -485,9 +534,27 @@ public static class LynCli
         return 0;
     }
 
+    /// <summary>Compiles the whole app, and says how to run it in production: there is no other build step, the server compiles it at its start.</summary>
+    private static int CmdBuild(string[] args, TextWriter stdout, TextWriter stderr)
+    {
+        string dir = AppFolder(Word(args));
+        using var proj = new LynProject(LynConfig.Load(dir));
+        var res = proj.CheckAll();
+        if (!res.Ok)
+        {
+            foreach (var d in res.Diagnostics) stderr.WriteLine($"{d["file"]}:{d["line"]}:{d["col"]}: {d["message"]}");
+            return 1;
+        }
+        stdout.WriteLine($"Built {res.Files} source files: the app compiles.");
+        stdout.WriteLine("For production, copy the app's folder to the server, with an .env of its own (APP_ENV=production, APP_KEY), and run there:");
+        if (proj.Config.Database is not null) stdout.WriteLine($"  {Self()} migrate");
+        stdout.WriteLine($"  {Self()} serve --prod");
+        return 0;
+    }
+
     private static int CmdCache(string[] args, TextWriter stdout, TextWriter stderr)
     {
-        string dir = args.FirstOrDefault(a => !a.StartsWith('-')) ?? ".";
+        string dir = AppFolder(Word(args));
         var cfg = LynConfig.Load(dir);
         if (cfg.WrongTypesNotice() is not null) return 1; // Load said what is wrong
         Directory.CreateDirectory(cfg.CacheDir);
@@ -515,16 +582,22 @@ public static class LynCli
         return 0;
     }
 
+    private static int Usage(string command, TextWriter stderr)
+    {
+        stderr.WriteLine("Usage: " + Commands.Find(command)!.Usage);
+        return 1;
+    }
+
     /// <summary>The arguments that aren't flags; each command says in its usage line what they are.</summary>
     private static List<string> Positional(string[] args) => args.Where(a => !a.StartsWith("--", StringComparison.Ordinal)).ToList();
 
-    private static LynConfig AppConfig(List<string> pos) => LynConfig.Load(pos.Count > 1 ? pos[1] : ".");
+    private static LynConfig AppConfig(List<string> pos) => LynConfig.Load(AppFolder(pos.Count > 1 ? pos[1] : null));
 
     private static int CmdMake(string cmd, string[] args, TextWriter stdout, TextWriter stderr)
     {
         bool isPage = cmd == "make:page";
         var pos = Positional(args);
-        if (pos.Count == 0) { stderr.WriteLine(isPage ? "Usage: lyncs make:page <path> [dir] [--force]   (about, users/[id], blog/[...slug])" : $"Usage: lyncs {cmd} <Name> [dir] [--force]"); return 1; }
+        if (pos.Count == 0) { return Usage(cmd, stderr); }
         var cfg = AppConfig(pos);
         bool force = args.Contains("--force");
         stdout.WriteLine("Created " + (isPage ? MakePage(cfg, pos[0], force) : MakeComponent(cfg, pos[0], force)));
@@ -576,17 +649,10 @@ public static class LynCli
     // --- Generators: migrations, models, jobs, CRUD pages ---
 
     /// <summary>--fields=title:string,done:bool,note:text:nullable. A name or type that can't be used is an error here, before anything is written.</summary>
-    private static List<CrudScaffold.Field> ParseFields(Dictionary<string, string> flags)
+    private static List<CrudScaffold.Field> ParseFields(string? spec)
     {
-        if (!flags.TryGetValue("fields", out string? spec) || string.IsNullOrWhiteSpace(spec)) return new();
-        foreach (string part in spec.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-        {
-            var bits = part.Split(':');
-            if (!Re.IsMatch(bits[0], @"\A[A-Za-z_][A-Za-z0-9_]{0,62}\z") || CrudScaffold.ParseFields(bits[0]).Count == 0)
-                throw new ArgumentException($"Invalid field name '{bits[0]}'");
-            if (bits.Length > 1 && !Re.IsMatch(bits[1].Trim(), @"\A(?:string|text|int|integer|bigint|float|number|bool|boolean|email)\z", System.Text.RegularExpressions.RegexOptions.IgnoreCase))
-                throw new ArgumentException($"Unknown field type '{bits[1]}' (string, text, int, bigint, float, bool, email)");
-        }
+        foreach (string part in (spec ?? "").Split(','))
+            if (part.Split(':')[0].Trim() is var name && CrudScaffold.IsKeptByTheTable(name)) throw new ArgumentException($"Invalid field name '{name}': the table has this column by itself");
         return CrudScaffold.ParseFields(spec);
     }
 
@@ -604,7 +670,7 @@ public static class LynCli
     private static int CmdMakeMigration(string[] args, TextWriter stdout, TextWriter stderr)
     {
         var pos = Positional(args);
-        if (pos.Count == 0) { stderr.WriteLine("Usage: lyncs make:migration <name> [dir]   (create_notes writes a Schema.Create, add_done_to_notes an ALTER TABLE)"); return 1; }
+        if (pos.Count == 0) { return Usage("make:migration", stderr); }
         string name = SnakeName(pos[0]);
         var create = Re.Match(name, @"\Acreate_([a-z0-9_]+?)(?:_table)?\z");
         var add = Re.Match(name, @"\Aadd_([a-z0-9_]+)_to_([a-z0-9_]+?)(?:_table)?\z");
@@ -624,10 +690,10 @@ public static class LynCli
     {
         var (_, flags) = DirAndFlags(args);
         var pos = Positional(args);
-        if (pos.Count == 0) { stderr.WriteLine("Usage: lyncs make:model <Name> [dir] [--fields=title:string,done:bool] [--migration] [--force]"); return 1; }
+        if (pos.Count == 0) { return Usage("make:model", stderr); }
         string singular = CrudScaffold.Singular(SnakeName(pos[0])), table = CrudScaffold.Plural(singular), cls = CrudScaffold.Pascal(singular);
         var cfg = AppConfig(pos);
-        var fields = ParseFields(flags);
+        var fields = ParseFields(flags.GetValueOrDefault("fields"));
         if (fields.Count == 0) fields = CrudScaffold.ParseFields("title:string");
         stdout.WriteLine("Created " + WriteNew(Path.Combine(cfg.NewCodeDir(), "Models", cls + ".cs"), $$"""
             using Lyn.Db;
@@ -647,7 +713,7 @@ public static class LynCli
     private static int CmdMakeJob(string[] args, TextWriter stdout, TextWriter stderr)
     {
         var pos = Positional(args);
-        if (pos.Count == 0) { stderr.WriteLine("Usage: lyncs make:job <Name> [dir] [--force]"); return 1; }
+        if (pos.Count == 0) { return Usage("make:job", stderr); }
         string snake = SnakeName(pos[0]);
         if (snake.EndsWith("_job", StringComparison.Ordinal)) snake = snake[..^4];
         string cls = CrudScaffold.Pascal(snake) + "Job";
@@ -685,30 +751,56 @@ public static class LynCli
     private static int CmdMakeCrud(string[] args, TextWriter stdout, TextWriter stderr)
     {
         var (_, flags) = DirAndFlags(args);
-        var pos = Positional(args);
-        if (pos.Count == 0) { stderr.WriteLine("Usage: lyncs make:crud <name> [dir] [--fields=title:string,done:bool,note:text:nullable] [--virtual] [--auth] [--force]"); return 1; }
-        var fields = ParseFields(flags);
-        var app = LoadApp(pos.Count > 1 ? pos[1] : ".", stderr); // with its database: an existing table's own columns are used
+        // title:string price:float, without --fields; a folder's name may have a ":" too
+        var words = Positional(args).ToLookup(a => Re.IsMatch(a, @"\A[A-Za-z_][A-Za-z0-9_]*:[A-Za-z:]+\z") && !Directory.Exists(a));
+        var pos = words[false].ToList();
+        if (pos.Count is 0 or > 2) return Usage("make:crud", stderr);
+        if (flags.ContainsKey("auth") && flags.ContainsKey("public")) { stderr.WriteLine("--public opens the page to everybody and --auth to people who are signed in: choose one"); return 1; }
+        var fields = ParseFields(string.Join(',', words[true].Prepend(flags.GetValueOrDefault("fields", ""))));
+        string? dir = pos.Count > 1 ? pos[1] : null;
+        var app = LoadApp(dir, stderr); // with its database: an existing table's own columns are used
         if (app is null) return 1;
         using var project = app.Project;
-        var made = CrudScaffold.Generate(project, pos[0], fields, flags.ContainsKey("virtual"), flags.ContainsKey("auth"), flags.ContainsKey("force"));
+        var made = CrudScaffold.Generate(project, pos[0], fields, flags.ContainsKey("virtual"), !flags.ContainsKey("public"), flags.ContainsKey("force"));
         if (made.Migration is not null) stdout.WriteLine("Created " + made.Migration);
-        stdout.WriteLine($"Created {made.Path}  ({made.Route})");
-        if (made.Migration is not null) stdout.WriteLine("Next: lyncs migrate");
+        stdout.WriteLine($"Created {made.Path}  ({made.Route}: {string.Join(", ", made.Fields.Select(f => f.Name))})");
+        stdout.WriteLine();
+        stdout.WriteLine("Next:");
+        if (!made.HasTable) stdout.WriteLine("  " + InApp(dir, "migrate"));
+        stdout.WriteLine("  " + InApp(dir, "serve"));
+        stdout.WriteLine($"Then open http://127.0.0.1:{app.Config.Port}{made.Route}");
+        stdout.WriteLine(WayIn(project, made));
         return 0;
+    }
+
+    /// <summary>Who may open the page, and how to become one of them.</summary>
+    private static string WayIn(LynProject project, CrudScaffold.Result made)
+    {
+        string at = $"http://127.0.0.1:{project.Config.Port}";
+        if (made.Ability is null) return "Everybody can open it. Careful: with --public everybody who reaches the app can read, change and delete these rows.";
+        if (project.LoginPath() is not { } login)
+            return "Visitors have to be signed in, and this app has no page /login: write one (docs/auth-and-middleware.md), or make the page\nfor everybody with --public --force.";
+        bool admins = made.Ability.Length > 0;
+        string account = project.HasPage("/register") ? $"make an account at {at}/register{(admins ? "" : $", or sign in at {at}{login}")}" : $"sign in at {at}{login}";
+        if (!admins) return $"People who are signed in can open it: {account}.";
+        if (Lyn.Auth.LynAuth.HasGate("admin") && made.HasTable && Lyn.Db.LynDb.Columns(made.Table).Contains("role"))
+            return $"Admins can open it: {account}, then make it an admin: in Studio's SQL Runner ({at}{LynStudio.Prefix})\n"
+                + $"allow write queries and run   UPDATE {made.Table} SET role = 'admin' WHERE email = 'you@example.com'";
+        return $"People with the permission admin can open it: {account}, then give the account a role with this permission\n"
+            + $"in the Admin Console ({at}/_lyn/admin), or say in LynStartup who is one: LynAuth.DefineGate(\"admin\", user => ...).";
     }
 
     private static int CmdMigrate(string what, string[] args, TextWriter stdout, TextWriter stderr)
     {
-        var (dir, flags) = DirAndFlags(args);
+        var (_, flags) = DirAndFlags(args);
         string? steps = flags.GetValueOrDefault("step") ?? flags.GetValueOrDefault("steps");
         if (steps is not null && (!int.TryParse(steps, NumberStyles.None, CultureInfo.InvariantCulture, out int n) || n < 1)) { stderr.WriteLine("--step takes a number from 1, as in --step=2"); return 1; }
-        var app = LoadApp(dir, stderr);
+        var app = LoadApp(Word(args), stderr);
         if (app is null) return 1;
         using var project = app.Project;
         if (!Lyn.Db.LynDb.HasConnection())
         {
-            stderr.WriteLine("No database: set \"database\" in lyn.json (\"database/app.sqlite\"), or connect one in LynStartup.Configure");
+            stderr.WriteLine(Lyn.Db.LynDb.WhyNone ?? "No database: set \"database\" in lyn.json (\"database/app.sqlite\"), or connect one in LynStartup.Configure");
             return 1;
         }
         var migrator = new Lyn.Db.LynDb.Migrator().AddFrom(project);
@@ -735,14 +827,9 @@ public static class LynCli
     /// Loads the app as `lyncs serve` does (compiles it and runs LynStartup.Configure), so the queue, job handlers,
     /// scheduled tasks and connections it sets up exist in this process too. Null when it can't start.
     /// </summary>
-    internal static LynApp? LoadApp(string dir, TextWriter stderr)
+    internal static LynApp? LoadApp(string? named, TextWriter stderr)
     {
-        if (!File.Exists(Path.Combine(dir, "lyn.json")) && !Directory.Exists(Path.Combine(dir, "ui")))
-        {
-            stderr.WriteLine($"No Lyn app in {Path.GetFullPath(dir)} (no lyn.json or ui/): pass the app's folder");
-            return null;
-        }
-        var app = new LynApp(LynConfig.Load(dir));
+        var app = new LynApp(LynConfig.Load(AppFolder(named)));
         try
         {
             app.RunStartup();
@@ -775,8 +862,8 @@ public static class LynCli
 
     private static int CmdQueueWork(string[] args, TextWriter stdout, TextWriter stderr)
     {
-        var (dir, flags) = DirAndFlags(args);
-        var app = LoadApp(dir, stderr);
+        var (_, flags) = DirAndFlags(args);
+        var app = LoadApp(Word(args), stderr);
         if (app is null) return 1;
         using var project = app.Project;
         Lyn.Studio.Activity.WorkerStarts(app.Config.CacheDir);
@@ -799,7 +886,7 @@ public static class LynCli
 
     private static int CmdQueueStatus(string[] args, TextWriter stdout, TextWriter stderr)
     {
-        var app = LoadApp(DirAndFlags(args).Dir, stderr);
+        var app = LoadApp(Word(args), stderr);
         if (app is null) return 1;
         using var project = app.Project;
         stdout.WriteLine(LynJson.Stringify(LynQueue.Stats(), pretty: true));
@@ -808,18 +895,19 @@ public static class LynCli
 
     private static int CmdQueueFailed(string[] args, TextWriter stdout, TextWriter stderr)
     {
-        var app = LoadApp(DirAndFlags(args).Dir, stderr);
+        var app = LoadApp(Word(args), stderr);
         if (app is null) return 1;
         using var project = app.Project;
-        stdout.WriteLine(LynJson.Stringify(LynQueue.Failed(), pretty: true));
+        var failed = LynQueue.Failed();
+        stdout.WriteLine(failed.Count == 0 ? "No failed jobs." : LynJson.Stringify(failed, pretty: true));
         return 0;
     }
 
     private static int CmdQueueRetry(string[] args, TextWriter stdout, TextWriter stderr)
     {
         var pos = args.Where(a => !a.StartsWith('-')).ToList();
-        if (pos.Count == 0) { stderr.WriteLine("Usage: lyncs queue:retry <job-id|all> [dir]"); return 1; }
-        var app = LoadApp(pos.Count > 1 ? pos[1] : ".", stderr);
+        if (pos.Count == 0) { return Usage("queue:retry", stderr); }
+        var app = LoadApp(pos.Count > 1 ? pos[1] : null, stderr);
         if (app is null) return 1;
         using var project = app.Project;
         if (pos[0] == "all")
@@ -836,7 +924,7 @@ public static class LynCli
 
     private static int CmdScheduleList(string[] args, TextWriter stdout, TextWriter stderr)
     {
-        var app = LoadApp(DirAndFlags(args).Dir, stderr);
+        var app = LoadApp(Word(args), stderr);
         if (app is null) return 1;
         using var project = app.Project;
         var tasks = LynSchedule.Tasks();
@@ -849,7 +937,7 @@ public static class LynCli
     {
         var (dir, flags) = DirAndFlags(args);
         if (flags.TryGetValue("studio", out string? one)) return RunForStudio(one, dir, stderr); // Studio's Run now
-        var app = LoadApp(dir, stderr);
+        var app = LoadApp(Word(args), stderr);
         if (app is null) return 1;
         using var project = app.Project;
         Lyn.Studio.Activity.WorkerStarts(app.Config.CacheDir);
@@ -891,8 +979,8 @@ public static class LynCli
     /// <summary>The scheduler in the foreground: runs what is due once at the start of every minute.</summary>
     private static int CmdScheduleWork(string[] args, TextWriter stdout, TextWriter stderr)
     {
-        var (dir, flags) = DirAndFlags(args);
-        var app = LoadApp(dir, stderr);
+        var (_, flags) = DirAndFlags(args);
+        var app = LoadApp(Word(args), stderr);
         if (app is null) return 1;
         using var project = app.Project;
         Lyn.Studio.Activity.WorkerStarts(app.Config.CacheDir);
@@ -922,8 +1010,7 @@ public static class LynCli
 
     private static int CmdSplitPlan(string[] args, TextWriter stdout)
     {
-        string dir = args.FirstOrDefault(a => !a.StartsWith('-')) ?? ".";
-        using var proj = LynProject.FromDir(dir);
+        using var proj = LynProject.FromDir(AppFolder(Word(args)));
         var bySvc = proj.ServerRegistry.All()
             .Where(r => r.Service is not null)
             .GroupBy(r => r.Service!.Name)
@@ -944,13 +1031,20 @@ public static class LynCli
         var (_, flags) = DirAndFlags(args);
         bool force = flags.ContainsKey("force");
         var pos = Positional(args);
-        if (pos.Count == 0)
-        {
-            stderr.WriteLine("Usage: lyncs ui:add <Component> [dir] [--force]   |   lyncs ui:add <owner/repo>:<path/Name.lyncs> [dir] [--branch=main] [--force]");
-            return 1;
-        }
-        using var project = new LynProject(LynConfig.Load(pos.Count > 1 ? pos[1] : ".")); // (not built: an error elsewhere in the app is no reason to refuse)
+        bool all = flags.ContainsKey("all");
+        if (pos.Count == 0 != all && !(all && pos.Count == 1)) return Usage("ui:add", stderr);
+        if (all) pos.Insert(0, "--all");
+        using var project = new LynProject(LynConfig.Load(AppFolder(pos.Count > 1 ? pos[1] : null))); // (not built: an error elsewhere in the app is no reason to refuse)
         string dest = project.Config.ComponentsDir();
+        if (all)
+        {
+            foreach (var c in UiKit.Catalog)
+            {
+                if (!force && SourceFile.Extensions.Any(e => SourceFile.Exists(Path.Combine(dest, $"{c.Name}.{e}")))) stdout.WriteLine($"{c.Name} is there already (--force writes it again)");
+                else stdout.WriteLine("Added " + UiKit.Add(c.Name, dest, force, project));
+            }
+            return 0;
+        }
         int colon = pos[0].IndexOf(':');
         if (colon < 0)
         {
@@ -968,7 +1062,7 @@ public static class LynCli
     {
         var (_, flags) = DirAndFlags(args);
         var pos = Positional(args);
-        string dir = pos.Count > 1 ? pos[1] : ".";
+        string dir = pos.Count > 0 && SourceFile.Is(pos[0]) ? "." : AppFolder(pos.Count > 1 ? pos[1] : null); // (a file that is named needs no app)
         if (pos.Count == 0 || pos[0].EndsWith(".json", StringComparison.OrdinalIgnoreCase))
         {
             stdout.WriteLine("Exported UI bundle to " + UiKit.ExportBundle(dir, pos.Count > 0 ? pos[0] : "lyn-ui-bundle.json"));
@@ -989,8 +1083,8 @@ public static class LynCli
     private static int CmdUiInstall(string[] args, TextWriter stdout, TextWriter stderr)
     {
         var pos = Positional(args);
-        if (pos.Count == 0) { stderr.WriteLine("Usage: lyncs ui:install <bundle.json> [dir] [--force]"); return 1; }
-        var written = UiKit.InstallBundle(pos.Count > 1 ? pos[1] : ".", pos[0], args.Contains("--force"));
+        if (pos.Count == 0) { return Usage("ui:install", stderr); }
+        var written = UiKit.InstallBundle(AppFolder(pos.Count > 1 ? pos[1] : null), pos[0], args.Contains("--force"));
         stdout.WriteLine($"Installed {written.Count} component(s).");
         return 0;
     }
@@ -1003,36 +1097,40 @@ Lyn C# (.lyncs) CLI v{LynConfig.Version} — Zero-dependency full-stack JSX-in-C
 Usage: lyncs <command> [options]
 
 Commands:
-  new <dir> [--minimal|--api|--saas] [--ext=lyncs|lcs]   Scaffold a new Lyn C# project
-  serve [dir] [--port 8080] [--prod]    Start standalone HTTP server + HMR + Studio + Admin
-              [--service] [--worker]
+  new <dir> [--minimal|--api|--saas] [--ext=lyncs|lcs]
+                                        An app with accounts: sign-up, sign-in, a dashboard. Or one of --minimal (one page),
+                                        --api (endpoints only), --saas (projects and settings too)
+  serve [dir] [--port=8080] [--host=127.0.0.1] [--prod] [--admin]
+              [--service] [--worker]    Start the app with hot reload, Studio and Admin (also: lyncs dev)
               [--split | --split=billing,reports | --split=billing=http://host:port] [--replicas=N]
-  check [dir] [--format text|json|github] Compile & type-check every .lyncs and .lcs file via Roslyn
-  list [dir] [--json]                   List discovered pages, [Route] endpoints, and RPCs
-  compile <file.lyncs> [--js]           Inspect generated C# class or tree-shaken ES2020 JS
-  cache [dir] / clear [dir]             Pre-compile, or delete what Lyn wrote to the cache folder
-  make:component <Name> [dir]           A component in ui/components
-  make:page <path> [dir]                A page in ui/pages: about, users/[id], blog/[...slug]
-  make:crud <name> [dir] [--fields=title:string,done:bool] [--virtual] [--auth]
-                                        A page over a table, and the table's migration
-                                        (--virtual: one scrolling list instead of pages)
-  make:model <Name> [dir] [--fields=...] [--migration]   A LynDb.Model class in app/Models
-  make:migration <name> [dir]           A migration class in database/migrations
-  make:job <Name> [dir]                 A queue job class in app/Jobs
+  check [dir] [--format=text|json|github] Compile & type-check every .lyncs and .lcs file via Roslyn
+  build [dir]                           Compile everything, and say how to start the app in production
+  clear [dir]                           Delete .lyn-cache, or what Lyn wrote to another cache folder
   migrate|migrate:rollback [--step=N]|migrate:status [dir]
                                         Run the migrations, undo the last batch (or N of them), list them
+  make:page <path> [dir]                A page in ui/pages: about, users/[id], blog/[...slug]
+  make:component <Name> [dir]           A component in ui/components
+  make:migration <name> [dir]           A migration class in database/migrations
+  make:crud <name> [dir] [--fields=title:string,done:bool] [--virtual] [--auth|--public] [--force]
+                                        A page over a table, and the table's migration, for people who are signed in
+                                        (--public: for everybody; --virtual: one scrolling list instead of pages)
+  make:model <Name> [dir] [--fields=...] [--migration]   A LynDb.Model class in app/Models
+  make:job <Name> [dir]                 A queue job class in app/Jobs
+  ui:list                               The UI kit: DataTable, VirtualList, Pagination, CrudPanel
+  ui:add <Component>|--all [dir]        Copy one into ui/components, or all of them
+  ui:add <owner/repo>:<path> [dir] [--branch=main]   Install one from GitHub, pinned to its commit
+  ui:export <Component|file.lyncs> [dir] [--out=..] [--name=..] [--version=..] [--author=..] [--description=..]
+  ui:install <bundle.json> [dir]        Install the components of a .lyn-ui.json
+  schedule:list|run [dir]               List the app's cron tasks, or run the due ones (for crontab)
+  schedule:work [dir] [--once]          Run due tasks every minute in the foreground
   queue:work [dir] [--stop-when-empty|--once] [--sleep=ms] [--max-jobs=N] [--lease=s]
                                         Work the app's queue (loads the app; loops until Ctrl+C)
   queue:status|failed [dir]             Inspect the app's jobs
   queue:retry <id|all> [dir] [--force]  Queue failed jobs again (--force: one left running)
-  schedule:list|run [dir]               List the app's cron tasks, or run the due ones (for crontab)
-  schedule:work [dir] [--once]          Run due tasks every minute in the foreground
+  list [dir] [--json]                   List discovered pages, [Route] endpoints, and RPCs
+  compile <file.lyncs> [--js]           Inspect generated C# class or tree-shaken ES2020 JS
+  cache [dir]                           Write the generated C# into .lyn-cache
   split:plan [dir]                      Inspect [Service] microservice split topology
-  ui:list                               The UI kit: DataTable, VirtualList, Pagination, CrudPanel
-  ui:add <Component> [dir]              Copy one into ui/components
-  ui:add <owner/repo>:<path> [dir] [--branch=main]   Install one from GitHub, pinned to its commit
-  ui:export <Component|file.lyncs> [dir] [--out=..] [--name=..] [--version=..] [--author=..] [--description=..]
-  ui:install <bundle.json> [dir]        Install the components of a .lyn-ui.json
   lsp                                   Start built-in LSP 3.17 server over stdio
   version / help                        Show version or help
 """);

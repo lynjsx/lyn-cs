@@ -17,7 +17,7 @@ public sealed class LynConfig
     public string Root { get; set; }
     /// <summary>The app's name (lyn.json "name"): the page title's default and the Admin Console's title. Null: none given.</summary>
     public string? Name { get; set; }
-    /// <summary>The title of a page that sets none: the app's <see cref="Name"/> when it has one.</summary>
+    /// <summary>The title of a page that sets none: the app's <see cref="Name"/>, else .env's APP_NAME, else its folder's name.</summary>
     public string Title { get; set; } = "Lyn C# App";
     /// <summary>The first source folder: lyn.json's "sources" (default ui/).</summary>
     public string UiDir { get; set; }
@@ -67,6 +67,8 @@ public sealed class LynConfig
     /// <summary>Most live() event streams open at once; more get 503 and the browser falls back to polling
     /// (lyn.json "max_live_streams", default 1000, 0 = no limit).</summary>
     public int MaxLiveStreams { get; set; } = 1000;
+    /// <summary>Where a page sends visitors who aren't signed in. Null: the app's page /login, when it has one; "": nowhere, they
+    /// get a 401. See <see cref="LynProject.LoginPath"/>.</summary>
     public string? LoginPath { get; set; }
     /// <summary>The code that sets the app up (lyn.json "bootstrap"): a file ("app/LynStartup.cs") or a class name, with
     /// public static void Configure(LynApp app). Default: the class LynStartup, when app/ has one.</summary>
@@ -364,6 +366,7 @@ public sealed class LynConfig
             foreach (string k in new[] { "sources", "bootstrap" })
                 if (cfg._wrongTypes.TryGetValue(k, out string? must)) throw new InvalidOperationException($"{jsonFile}: \"{k}\" must be {must}");
         }
+        if (cfg.Name is null) cfg.Title = LynEnv.Get("APP_NAME") is { } called && !string.IsNullOrWhiteSpace(called) ? called.Trim() : TitleOf(cfg.Root);
         // Production always wins over lyn.json: no dev mode, no Studio
         if (IsProductionEnv())
         {
@@ -371,6 +374,13 @@ public sealed class LynConfig
             cfg.Studio = false;
         }
         return cfg;
+    }
+
+    /// <summary>An app's name from its folder's: "my-shop" is "My Shop".</summary>
+    internal static string TitleOf(string folder)
+    {
+        var words = Path.GetFileName(folder).Split(new[] { '-', '_', '.', ' ' }, StringSplitOptions.RemoveEmptyEntries).Select(w => char.ToUpperInvariant(w[0]) + w[1..]);
+        return string.Join(' ', words) is { Length: > 0 } title ? title : "Lyn App";
     }
 
     private string InRoot(string value) => Path.GetFullPath(Path.Combine(Root, value.Trim().Replace('\\', '/')));
@@ -456,7 +466,7 @@ public sealed class LynConfig
         RpcPath = Text(m, "rpc_path") ?? RpcPath;
         LivePath = Text(m, "live_path") ?? LivePath;
         AssetBase = Text(m, "asset_base")?.TrimEnd('/') ?? AssetBase;
-        LoginPath = Text(m, "login_path") ?? LoginPath;
+        LoginPath = m.GetValueOrDefault("login_path") is "" ? "" : Text(m, "login_path") ?? LoginPath;
         Dev = Flag(m, "dev") ?? Dev;
         Studio = Flag(m, "studio") ?? Studio;
         StudioRemote = Flag(m, "studio_remote") ?? StudioRemote;

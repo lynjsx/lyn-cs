@@ -707,7 +707,7 @@ public static class StudioContractTests
             var crud = Post(app, "ui/crud", ("model", "Book"), ("fields", "title:string,price:float:nullable,sold:bool:nullable"));
             Same(Map(("path", "ui/pages/books.lyncs"), ("component", "BooksPage"), ("table", "books"), ("route", "/books"), ("mode", "Paginated DataTable")),
                 Pick(crud, "path", "component", "table", "route", "mode"), "the page");
-            AssertTrue(System.Text.RegularExpressions.Regex.IsMatch((string)crud["migration"]!, @"\Adatabase/migrations/M\d{14}_create_books\.cs\z"), "the migration of the table that isn't there yet: " + crud["migration"]);
+            AssertTrue(System.Text.RegularExpressions.Regex.IsMatch((string)crud["migration"]!, @"\Adatabase/migrations/M\d{4}_\d\d_\d\d_\d{6}_create_books\.cs\z"), "the migration of the table that isn't there yet: " + crud["migration"]);
             AssertContains(Refused(500, app, "ui/crud", ("model", "Book")), "already exists");
             Refused(422, app, "ui/crud", ("model", "Book"), ("auth", "yes"));
             Same(Map(("mode", "VirtualList"), ("route", "/user_notes")), Pick(Post(app, "ui/crud", ("model", "UserNote"), ("virtual", true), ("auth", true)), "mode", "route"), "one scrolling list");
