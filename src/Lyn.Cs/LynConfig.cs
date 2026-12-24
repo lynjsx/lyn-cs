@@ -31,6 +31,8 @@ public sealed class LynConfig
     public string? Components { get; set; }
     public string PublicDir { get; set; }
     public string CacheDir { get; set; }
+    /// <summary>"cache" as lyn.json has it, for messages; null when it has none.</summary>
+    internal string? CacheAsWritten { get; private set; }
     /// <summary>lyn.json "database": the SQLite file that becomes LynDb's default connection when the startup class
     /// connects none. Opened on the first query. Null: no database unless the app connects one.</summary>
     public string? Database { get; set; }
@@ -430,7 +432,7 @@ public sealed class LynConfig
             else WrongType("extension", "\"lyncs\" or \"lcs\"");
         }
         if ((s = Text(m, "public")) is not null) PublicDir = InRoot(s);
-        if ((s = Text(m, "cache")) is not null) CacheDir = InRoot(s);
+        if ((s = Text(m, "cache")) is not null) CacheDir = InRoot(CacheAsWritten = s);
         if ((s = Text(m, "navigation")) is not null)
         {
             Navigation = s.ToLowerInvariant();

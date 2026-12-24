@@ -312,7 +312,7 @@ public static class ActivityStoreTests
         foreach (string other in new[] { "{", "[1]", "{}", "{\"sentAt\":1,\"status\":\"new\",\"to\":[]," + lists, "{\"sentAt\":1,\"status\":\"sent\",\"to\":\"x\"," + lists, "{\"status\":\"sent\",\"to\":[]," + lists })
             File.WriteAllText(Path.Combine(folder, $"{Activity.Now():D16}-0000000f.json"), other);
         AssertEqual(5, store.Mails().Count, "files another version wrote are passed over");
-        string half = Path.Combine(folder, "half.tmp");
+        string half = Path.Combine(folder, "1700000000000000-0a1b2c3d.json." + new string('0', 32) + ".tmp");
         File.WriteAllText(half, "{");
         store.Mails();
         AssertTrue(File.Exists(half), "one that is being written stays");

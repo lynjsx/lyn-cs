@@ -504,13 +504,14 @@ public static class LynCli
     {
         string dir = args.FirstOrDefault(a => !a.StartsWith('-')) ?? ".";
         var cfg = LynConfig.Load(dir);
-        if ((cfg.Root + Path.DirectorySeparatorChar).StartsWith(cfg.CacheDir.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar, StringComparison.Ordinal))
+        try { CacheFolder.Clear(cfg); }
+        catch (InvalidOperationException e)
         {
-            stderr.WriteLine($"lyn.json's \"cache\" is {cfg.CacheDir}, which holds the app itself: nothing was deleted");
+            stderr.WriteLine(e.Message);
             return 1;
         }
-        if (Directory.Exists(cfg.CacheDir)) Directory.Delete(cfg.CacheDir, true);
-        stdout.WriteLine("Cleared cache: " + cfg.CacheDir);
+        string stay = Directory.Exists(cfg.CacheDir) && new DirectoryInfo(Path.TrimEndingDirectorySeparator(cfg.CacheDir)).LinkTarget is null ? " (files that aren't Lyn's stay)" : "";
+        stdout.WriteLine("Cleared cache: " + cfg.CacheDir + stay);
         return 0;
     }
 
@@ -1009,7 +1010,7 @@ Commands:
   check [dir] [--format text|json|github] Compile & type-check every .lyncs and .lcs file via Roslyn
   list [dir] [--json]                   List discovered pages, [Route] endpoints, and RPCs
   compile <file.lyncs> [--js]           Inspect generated C# class or tree-shaken ES2020 JS
-  cache [dir] / clear [dir]             Pre-compile or clear .lyn-cache
+  cache [dir] / clear [dir]             Pre-compile, or delete what Lyn wrote to the cache folder
   make:component <Name> [dir]           A component in ui/components
   make:page <path> [dir]                A page in ui/pages: about, users/[id], blog/[...slug]
   make:crud <name> [dir] [--fields=title:string,done:bool] [--virtual] [--auth]

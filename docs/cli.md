@@ -45,7 +45,7 @@ To inspect your installed version or print help:
 | `lyncs list [dir]` | `routes` | List discovered pages, `[Route]` endpoints, and server RPCs (`--json`) |
 | `lyncs compile <file>` | — | Print generated C# class (default) or tree-shaken ES2020 JS (`--js`) |
 | `lyncs cache [dir]` | — | Pre-compile all `.lyncs` files into `.lyn-cache` |
-| `lyncs clear [dir]` | — | Delete `.lyn-cache` |
+| `lyncs clear [dir]` | — | Delete the cache folder (`.lyn-cache`) |
 | `lyncs make:component <Name> [dir]` | `make` | Scaffold `ui/components/<Name>.lyncs` |
 | `lyncs make:page <path> [dir]` | — | Scaffold a page: `about`, `users/[id]`, `blog/[...slug]` |
 | `lyncs make:crud <name> [dir]` | — | A working page to search, sort, add, edit and delete rows, plus the table's migration when it needs one (`--fields=title:string,done:bool`, `--virtual`, `--auth`, `--force`) |
@@ -223,7 +223,7 @@ Inspects exactly what the compiler generates for a single `.lyncs` file — grea
 ### `lyncs cache [dir]` and `lyncs clear [dir]`
 
 - `cache` compiles every `.lyncs` file and writes generated `.cs` files into `Config.CacheDir` (`.lyn-cache` by default).
-- `clear` deletes the `.lyn-cache` directory cleanly. It refuses when `"cache"` names a folder that holds the app.
+- `clear` deletes the cache folder. When it isn't named `.lyn-cache`, only Lyn's own files in it go. When it holds something of the app (`"cache": "."` or `"ui"`), nothing is deleted and the exit code is 1.
 
 `check` and `cache` also fail when a key of `lyn.json` has a value of the wrong type, and name it.
 
