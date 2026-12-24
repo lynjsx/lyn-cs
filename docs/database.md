@@ -133,6 +133,8 @@ var perCustomer = LynDb.Table("orders")
 LynDb.Table("stock").Upsert(rows, uniqueBy: new[] { "sku" }, update: new[] { "qty" });
 ```
 
+`Count`, `Exists` and the total of `Paginate` count the rows that `Get` would give, without `Limit` and `Offset`: after `Join` the joined rows, after `GroupBy` or `Having` the groups. `Sum`, `Avg`, `Min` and `Max` include joined rows as well; after `GroupBy` or `Having` they throw, because there is one value per group: `Select("SUM(total) AS spent")` reads them, as above.
+
 `Select` takes a column, `col AS alias`, or `COUNT|SUM|AVG|MIN|MAX(col or *) AS alias`, nothing else; `Upsert` needs a unique index on the `uniqueBy` columns.
 
 ### Automatic `LiveHub` Tracking & Notifications

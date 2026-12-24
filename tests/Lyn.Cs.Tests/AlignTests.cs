@@ -663,6 +663,51 @@ public static class AlignTests
         });
         LynReset.All();
 
+        Test("Count, Exists, Paginate, Sum, Avg, Min and Max see Join and GroupBy", () =>
+        {
+            Lyn.Db.LynDb.Connect(Path.Combine(MakeTempDir("lyncs_count_"), "app.db"));
+            Lyn.Db.LynDb.Schema.Create("people", t => t.Id().String("name"));
+            Lyn.Db.LynDb.Schema.Create("sales", t => t.Integer("person_id").Integer("total").String("kind"));
+            foreach (string name in new[] { "ann", "bob", "cy" }) Lyn.Db.LynDb.Table("people").Insert(new Dictionary<string, object?> { ["name"] = name });
+            foreach (var (who, total, kind) in new[] { (1, 10, "a"), (1, 20, "b"), (1, 30, "a"), (2, 5, "a"), (9, 1000, "a") })
+                Lyn.Db.LynDb.Table("sales").Insert(new Dictionary<string, object?> { ["person_id"] = who, ["total"] = total, ["kind"] = kind });
+            var people = () => Lyn.Db.LynDb.Table("people");
+            var sales = () => Lyn.Db.LynDb.Table("sales");
+            foreach (var (what, make, want) in new (string, Func<Lyn.Db.LynDb.Query>, long)[]
+            {
+                ("nothing", people, 3), ("Join", () => people().Join("sales", "id", "person_id"), 4),
+                ("LEFT Join", () => people().Join("sales", "id", "person_id", "LEFT"), 5),
+                ("Join and Where on the other table", () => people().Join("sales", "id", "person_id").Where("kind", "a").Where("name", "ann"), 2),
+                ("GroupBy", () => sales().Select("person_id").GroupBy("person_id"), 3),
+                ("two columns", () => sales().Select("person_id", "kind").GroupBy("person_id", "kind"), 4),
+                ("GroupBy, Where and Having", () => sales().Select("person_id", "COUNT(*) AS n").Where("total", ">", 5).GroupBy("person_id").Having("COUNT(*)", ">", 1), 1),
+                ("Having by its other name", () => sales().Select("person_id", "SUM(total) AS spent").GroupBy("person_id").Having("spent", ">", 50), 2),
+                ("Join and GroupBy", () => people().Select("name", "SUM(total) AS spent").Join("sales", "id", "person_id").GroupBy("name").OrderBy("name"), 2),
+                ("no group", () => sales().Select("person_id").GroupBy("person_id").Having("COUNT(*)", ">", 9), 0),
+            })
+            {
+                AssertEqual(want, (long)make().Get().Count, what + ": Get");
+                AssertEqual(want, make().Count(), what + ": Count");
+                AssertEqual(want > 0, make().Exists(), what + ": Exists");
+                AssertEqual(want, make().Limit(1).Count(), what + ": Count leaves out Limit");
+                AssertEqual(want, Convert.ToInt64(make().Paginate(1, 2)["total"]), what + ": Paginate");
+            }
+            AssertEqual(3L, sales().GroupBy("person_id").Count(), "groups without Select");
+            var joined = () => people().Join("sales", "id", "person_id");
+            AssertEqual("65,16.25,5,30", string.Join(",", new[] { joined().Sum("total"), joined().Avg("total"), joined().Min("total"), joined().Max("total") }
+                .Select(v => Convert.ToString(v, System.Globalization.CultureInfo.InvariantCulture))));
+            foreach (var (what, act) in new (string, Func<Lyn.Db.LynDb.Query, object?>)[] { ("Sum", q => q.Sum("total")), ("Avg", q => q.Avg("total")), ("Min", q => q.Min("total")), ("Max", q => q.Max("total")) })
+            {
+                foreach (var (part, q) in new[] { ("GroupBy", sales().GroupBy("person_id")), ("Having", sales().Having("COUNT(*)", ">", 0)) })
+                {
+                    string said = "";
+                    try { act(q); } catch (InvalidOperationException e) { said = e.Message; }
+                    AssertEqual($"{what}() can't follow {part}(), which gives a value for each group: use Select(\"{what.ToUpperInvariant()}(total) AS result\") and Get()", said);
+                }
+            }
+        });
+        LynReset.All();
+
         Test("Update and Delete refuse Limit, Offset, Join and GroupBy instead of changing every row that matches", () =>
         {
             Lyn.Db.LynDb.Connect(Path.Combine(MakeTempDir("lyncs_only_"), "app.db"));

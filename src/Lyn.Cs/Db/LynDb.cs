@@ -836,6 +836,7 @@ public static partial class LynDb
         private readonly Conn _conn;
         private readonly string _table;
         private readonly List<string> _selects = new();
+        private readonly List<string> _aliased = new(); // those of them with AS
         private readonly List<string> _joins = new();
         private readonly List<(string Conj, string Sql)> _wheres = new();
         private readonly List<object?> _binds = new();
@@ -871,7 +872,8 @@ public static partial class LynDb
                 var alias = AliasRe.Match(c);
                 string expr = alias.Success ? alias.Groups[1].Value.Trim() : c;
                 string sql = AggregateRe.IsMatch(expr) ? Aggregate(expr) : _conn.Ident(expr);
-                _selects.Add(alias.Success ? $"{sql} AS {_conn.Ident(alias.Groups[2].Value)}" : sql);
+                if (alias.Success) _aliased.Add(sql = $"{sql} AS {_conn.Ident(alias.Groups[2].Value)}");
+                _selects.Add(sql);
             }
             return this;
         }
@@ -983,17 +985,18 @@ public static partial class LynDb
             return sb.ToString();
         }
 
+        private string FromSql() => $" FROM {_conn.Ident(_table)}{string.Concat(_joins.Select(j => " " + j))}{BuildWhereSql()}";
+
+        private string GroupSql() =>
+            (_groups.Count > 0 ? " GROUP BY " + string.Join(", ", _groups) : "") + (_havings.Count > 0 ? " HAVING " + string.Join(" AND ", _havings) : "");
+
         public List<Dictionary<string, object?>> Get()
         {
             LiveHub.TrackTable(_table);
             if (_trackedId is not null) LiveHub.TrackRow(_table, _trackedId);
 
             string cols = _selects.Count == 0 ? "*" : string.Join(", ", _selects);
-            var sb = new StringBuilder($"SELECT {cols} FROM {_conn.Ident(_table)}");
-            foreach (var j in _joins) sb.Append(' ').Append(j);
-            sb.Append(BuildWhereSql());
-            if (_groups.Count > 0) sb.Append(" GROUP BY ").Append(string.Join(", ", _groups));
-            if (_havings.Count > 0) sb.Append(" HAVING ").Append(string.Join(" AND ", _havings));
+            var sb = new StringBuilder($"SELECT {cols}{FromSql()}{GroupSql()}");
             if (_conn.Dialect == SqlDialect.SqlServer)
             {
                 if (_orders.Count > 0 || _limit.HasValue || _offset.HasValue)
@@ -1031,11 +1034,16 @@ public static partial class LynDb
 
         public Dictionary<string, object?>? Find(object id) => Where("id", id).First();
 
+        /// <summary>How many rows Get would give without Limit and Offset: after Join the joined rows, after GroupBy or Having the groups.</summary>
         public long Count()
         {
             LiveHub.TrackTable(_table);
-            string sql = $"SELECT COUNT(*) AS cnt FROM {_conn.Ident(_table)}{BuildWhereSql()};";
-            var row = _conn.QueryOne(sql, _binds);
+            string sql = $"SELECT COUNT(*) AS cnt{FromSql()};";
+            // One row per group; of the selected columns only those with a name of their own, which Having may use:
+            // a derived table with two columns of the same name is an error on MySQL and SQL Server
+            if (_groups.Count > 0 || _havings.Count > 0)
+                sql = $"SELECT COUNT(*) AS cnt FROM (SELECT {string.Join(", ", _aliased.Prepend("1 AS lyn_row"))}{FromSql()}{GroupSql()}) AS lyn_groups;";
+            var row = _conn.QueryOne(sql, _binds.Concat(_havingBinds).ToList());
             return row is not null && row.TryGetValue("cnt", out var c) && c is not null ? Convert.ToInt64(c) : 0;
         }
 
@@ -1045,10 +1053,12 @@ public static partial class LynDb
         public List<object?> Pluck(string col)
         {
             _selects.Clear();
+            _aliased.Clear();
             _selects.Add(_conn.Ident(col));
             return Get().Select(r => r.Values.FirstOrDefault()).ToList();
         }
 
+        /// <summary>Of the rows that Get would give without Limit and Offset, the joined ones too. After GroupBy or Having it throws, as Avg, Min and Max do.</summary>
         public object? Sum(string col) => Scalar("SUM", col);
         public object? Avg(string col) => Scalar("AVG", col);
         public object? Min(string col) => Scalar("MIN", col);
@@ -1056,8 +1066,11 @@ public static partial class LynDb
 
         private object? Scalar(string fn, string col)
         {
+            string? part = _groups.Count > 0 ? "GroupBy" : _havings.Count > 0 ? "Having" : null;
+            if (part is not null)
+                throw new InvalidOperationException($"{fn[..1]}{fn[1..].ToLowerInvariant()}() can't follow {part}(), which gives a value for each group: use Select(\"{fn}({col}) AS result\") and Get()");
             LiveHub.TrackTable(_table);
-            string sql = $"SELECT {fn}({_conn.Ident(col)}) AS agg FROM {_conn.Ident(_table)}{BuildWhereSql()};";
+            string sql = $"SELECT {fn}({_conn.Ident(col)}) AS agg{FromSql()};";
             var row = _conn.QueryOne(sql, _binds);
             return row?.GetValueOrDefault("agg");
         }
