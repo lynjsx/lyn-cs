@@ -1140,7 +1140,7 @@ public sealed partial class CSharpToJs
     }
 
     /// <summary>Code with its comments made blanks (strings kept).</summary>
-    private static string StripComments(string code)
+    internal static string StripComments(string code)
     {
         if (code.IndexOf('/') < 0) return code;
         var sb = new StringBuilder(code.Length);

@@ -663,6 +663,43 @@ public static class AlignTests
         });
         LynReset.All();
 
+        Test("Update and Delete refuse Limit, Offset, Join and GroupBy instead of changing every row that matches", () =>
+        {
+            Lyn.Db.LynDb.Connect(Path.Combine(MakeTempDir("lyncs_only_"), "app.db"));
+            Lyn.Db.LynDb.Schema.Create("notes", t => t.Id().String("title").Integer("user_id"));
+            var q = () => Lyn.Db.LynDb.Table("notes").Where("user_id", 1);
+            foreach (string title in new[] { "a", "b", "c" })
+                q().Insert(new Dictionary<string, object?> { ["title"] = title, ["user_id"] = 1 });
+            string Titles() => string.Join(",", Lyn.Db.LynDb.Table("notes").OrderBy("id").Pluck("title"));
+            var change = new Dictionary<string, object?> { ["title"] = "x" };
+            foreach (var (part, make) in new (string, Func<Lyn.Db.LynDb.Query>)[]
+            {
+                ("Limit", () => q().Limit(1)), ("Limit", () => q().Limit(0)), ("Offset", () => q().Offset(1)), ("Offset", () => q().Offset(0)),
+                ("Join", () => q().Join("notes", "id", "id")), ("GroupBy", () => q().GroupBy("user_id")), ("Having", () => q().Having("COUNT(*)", ">", 0)),
+            })
+            {
+                foreach (var (what, act) in new (string, Action)[] { ("Delete", () => make().Delete()), ("Update", () => make().Update(change)) })
+                {
+                    string said = "";
+                    try { act(); } catch (InvalidOperationException e) { said = e.Message; }
+                    AssertTrue(said.StartsWith($"{what}() can't follow {part}()", StringComparison.Ordinal) && said.Contains("WhereIn("), $"{what} after {part}: {said}");
+                    AssertEqual("a,b,c", Titles(), $"{what} after {part} changed rows");
+                }
+            }
+            // First and Paginate leave no limit behind: the same query can be used for a change
+            var one = q().Where("title", "a");
+            AssertEqual("a", one.First()!["title"]);
+            AssertEqual(1, one.Update(change));
+            var all = q();
+            all.Paginate(2, 1);
+            AssertEqual(3, all.Get().Count);
+            AssertEqual(1, Lyn.Db.LynDb.Table("notes").WhereIn("id", q().OrderBy("id").Limit(1).Pluck("id")).Delete());
+            AssertEqual("b,c", Titles());
+            AssertEqual(2, all.OrderBy("id").Delete());
+            AssertEqual("", Titles());
+        });
+        LynReset.All();
+
         Test("F19 AfterCommit runs after the outermost COMMIT, never after a rollback (or a rolled-back savepoint)", () =>
         {
             Lyn.Db.LynDb.Connect(Path.Combine(MakeTempDir("lyncs_ac_"), "app.db"));

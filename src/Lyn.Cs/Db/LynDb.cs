@@ -1014,10 +1014,18 @@ public static partial class LynDb
             return _conn.QueryRows(sb.ToString(), _binds.Concat(_havingBinds).ToList());
         }
 
+        // First and Paginate leave the query's own Limit and Offset as they were, for what it is used for next
+        private List<Dictionary<string, object?>> GetPart(int limit, int? offset)
+        {
+            var (ownLimit, ownOffset) = (_limit, _offset);
+            (_limit, _offset) = (limit, offset);
+            try { return Get(); }
+            finally { (_limit, _offset) = (ownLimit, ownOffset); }
+        }
+
         public Dictionary<string, object?>? First()
         {
-            Limit(1);
-            var rows = Get();
+            var rows = GetPart(1, _offset);
             return rows.Count > 0 ? rows[0] : null;
         }
 
@@ -1096,7 +1104,7 @@ public static partial class LynDb
             int p = Math.Max(1, page);
             int pp = Math.Max(1, perPage);
             long total = Count();
-            var items = Limit(pp).Offset((p - 1) * pp).Get();
+            var items = GetPart(pp, (p - 1) * pp);
             int lastPage = Math.Max(1, (int)Math.Ceiling(total / (double)pp));
             return new Dictionary<string, object?>(StringComparer.Ordinal)
             {
@@ -1120,8 +1128,19 @@ public static partial class LynDb
             return id;
         }
 
+        /// <summary>Refuses what an UPDATE or DELETE would leave out of its SQL: it would change every row that the conditions match.</summary>
+        private void OnlyWheres(string what)
+        {
+            string? part = _joins.Count > 0 ? "Join" : _groups.Count > 0 ? "GroupBy" : _havings.Count > 0 ? "Having"
+                : _limit.HasValue ? "Limit" : _offset.HasValue ? "Offset" : null;
+            if (part is not null)
+                throw new InvalidOperationException($"{what}() can't follow {part}(), which it would ignore: read the ids of the rows first, then use WhereIn(\"id\", ids)");
+        }
+
+        /// <summary>Changes the rows that the conditions match and says how many. After Join, GroupBy, Having, Limit or Offset it throws.</summary>
         public int Update(Dictionary<string, object?> values)
         {
+            OnlyWheres("Update");
             if (values.Count == 0) return 0;
             var sets = new List<string>();
             var allBinds = new List<object?>();
@@ -1139,8 +1158,10 @@ public static partial class LynDb
             return n;
         }
 
+        /// <summary>Deletes the rows that the conditions match and says how many. After Join, GroupBy, Having, Limit or Offset it throws.</summary>
         public int Delete()
         {
+            OnlyWheres("Delete");
             string sql = $"DELETE FROM {_conn.Ident(_table)}{BuildWhereSql()};";
             int n = _conn.Execute(sql, _binds);
             _conn.Notify("table:" + _table, new Dictionary<string, object?> { ["action"] = "delete" });

@@ -394,7 +394,8 @@ public sealed class JsxParser
                 if (exprEnd < 0)
                     throw new LynErrors.CompileError("Unclosed '{' in JSX expression", _file, exprLine, 1);
                 string inner = ScanCSharp(i + 1, exprEnd, false).Trim();
-                if (inner.Length > 0)
+                // {/* a note */} shows nothing: only a comment isn't a value
+                if (CSharpToJs.StripComments(inner).Trim().Length > 0)
                 {
                     children.Add(new JsxExpr(inner, CodeLine(i + 1, exprEnd)));
                 }

@@ -29,6 +29,34 @@ public LynNode Hero(string title = "Welcome") {
                 AssertEqual("", cf.JsComponents["Hero"]);
             });
 
+            Test("A comment in the markup shows nothing", () =>
+            {
+                string src = """"
+public LynNode Notes(string name = "x") {
+    int n = state(1);
+    return (
+        <div>
+            {/* it's a note */}
+            {/* say "one */}
+            {/* } */}
+            {
+                // a line that isn't code
+            }
+            <b title="{/* text */}">{n /* the number's value */}</b>
+            <button onClick={() => { n = n + 1; }}>+1</button>
+        </div>
+    );
+}
+"""";
+                var cf = FileCompiler.CompileSource(src, "Notes.lyncs");
+                foreach (string code in new[] { cf.JsComponents["Notes"], cf.CSharpCode })
+                {
+                    AssertFalse(code.Contains("note */") || code.Contains("isn't code"), code);
+                }
+                RoslynCompiler.Compile("LynNotes_" + Guid.NewGuid().ToString("N")[..8], [("Notes.cs", cf.CSharpCode)],
+                    new() { [cf.ClassName] = cf });
+            });
+
             Test("Interactive component compiles state, derived locals, C# interpolated strings, lambdas, and RPCs", () =>
             {
                 string src = """
