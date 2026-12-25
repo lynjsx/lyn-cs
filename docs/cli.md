@@ -18,7 +18,7 @@ lyncs <command> [options]
 dotnet run --project src/Lyn.Cs.Cli -- <command> [options]
 
 lyncs version
-# lyn-cs 0.10.0 (.NET 11.0.1)
+# lyn-cs 0.10.1 (.NET 11.0.1)
 
 lyncs help
 lyncs serve --help          # the options of one command
@@ -162,7 +162,7 @@ lyncs serve --dir ~/lyn-cs/examples/taskboard --admin --port 8080
 Expected output:
 
 ```text
-Lyn C# 0.10.0 serving /path/to/lyn-cs/examples/taskboard (.NET 11.0.0)
+Lyn C# 0.10.1 serving /path/to/lyn-cs/examples/taskboard (.NET 11.0.0)
   App:           http://127.0.0.1:8080/
   Studio:        http://127.0.0.1:8080/_lyn/studio (loopback clients only)
   Lyn Admin UI:  http://127.0.0.1:8080/_lyn/admin

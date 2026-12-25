@@ -65,7 +65,7 @@ For Debian, other systems and Windows: [dotnet.microsoft.com/download](https://d
 ### Install
 
 ```bash
-git clone --branch v0.10.0 https://github.com/lynjsx/lyn-cs.git ~/lyn-cs
+git clone --branch v0.10.1 https://github.com/lynjsx/lyn-cs.git ~/lyn-cs
 mkdir -p ~/.local/bin && ln -s ~/lyn-cs/bin/lyncs ~/.local/bin/lyncs
 export PATH="$HOME/.local/bin:$PATH"          # and the same line in ~/.profile or ~/.zshrc
 lyncs version

@@ -1,3 +1,7 @@
+using System.Diagnostics;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
 using Lyn;
 using Lyn.Auth;
 using Lyn.Db;
@@ -11,7 +15,36 @@ namespace Lyn.Cs.Tests;
 /// <summary>What a request does that its answer doesn't need, counted in production mode: queries, and databases opened.</summary>
 public static class RequestWorkTests
 {
-    public static void Run() => Suite("Work in a request", () => ProjectLayoutTests.ATest("a request that uses no database asks it nothing; the list of permissions is for pages that ask", Counted));
+    public static void Run() => Suite("Work in a request", () =>
+    {
+        ProjectLayoutTests.ATest("a request that uses no database asks it nothing; the list of permissions is for pages that ask", Counted);
+        Test("40 visitors who read the database at once don't hold each other up", Crowded);
+    });
+
+    /// <summary>Each asks the sqlite3 program, whose input and output need threads too: with one a second from .NET's pool nobody got on.</summary>
+    private static void Crowded()
+    {
+        LynDb.Reset();
+        LynDb.Connect(Path.Combine(MakeTempDir(), "app.sqlite")).Execute("CREATE TABLE many (n INTEGER)");
+        LynDb.Connection().Execute("INSERT INTO many (n) VALUES (7)");
+        var app = LynApp.FromDir(HardeningRound2Tests.NewApp());
+        app.Use((req, next) => req.Path == "/many" ? LynResponse.Text($"n={LynDb.Table("many").First()!["n"]}.") : next(req));
+        using var server = new DevServer(app, "127.0.0.1", 0);
+        server.Start();
+        var clock = Stopwatch.StartNew();
+        for (int round = 0; round < 3; round++)
+        {
+            var visitors = Enumerable.Range(0, 40).Select(_ => { var c = new TcpClient { ReceiveTimeout = 60_000 }; c.Connect(IPAddress.Loopback, server.Port); return c; }).ToList();
+            foreach (var v in visitors) v.GetStream().Write("GET /many HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"u8);
+            foreach (var v in visitors)
+            {
+                using (v)
+                using (var answer = new StreamReader(v.GetStream(), Encoding.Latin1)) AssertContains(answer.ReadToEnd(), "n=7.");
+            }
+        }
+        AssertTrue(clock.Elapsed < TimeSpan.FromSeconds(8), $"120 questions took {clock.Elapsed.TotalSeconds:0.0} s");
+        LynDb.Reset();
+    }
 
     private static void Counted()
     {
