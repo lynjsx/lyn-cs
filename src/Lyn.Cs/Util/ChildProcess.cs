@@ -26,8 +26,9 @@ public static class ChildProcess
 
         using var proc = Start(psi);
         StringBuilder stdout = new(), stderr = new();
-        var reading = Task.WhenAll(Read(proc, proc.StandardOutput, stdout, maxChars), Read(proc, proc.StandardError, stderr, null));
-        if (stdin is not null) _ = Task.Run(() => Write(proc, stdin)); // (one that never reads it doesn't hold the caller up)
+        // On threads of their own: the pool's may all be waiting here, each for its own child, which waits for what it is to read
+        var reading = Task.WhenAll(OnItsOwn(() => Read(proc, proc.StandardOutput, stdout, maxChars)), OnItsOwn(() => Read(proc, proc.StandardError, stderr, null)));
+        if (stdin is not null) _ = OnItsOwn(() => Write(proc, stdin)); // (one that never reads it doesn't hold the caller up)
         // (WaitForExit() without a limit would also wait for the output)
         if (!proc.WaitForExit((int)Math.Min(int.MaxValue, limit.TotalMilliseconds)))
         {
@@ -56,11 +57,23 @@ public static class ChildProcess
         catch (Exception e) when (e is IOException or InvalidOperationException) { /* the child exited early; its stderr says why */ }
     }
 
-    private static async Task Read(Process proc, StreamReader from, StringBuilder text, int? most)
+    private static Task OnItsOwn(Action work)
     {
-        var part = new char[64 * 1024];
+        var done = new TaskCompletionSource();
+        var thread = new Thread(() =>
+        {
+            try { work(); done.SetResult(); }
+            catch (Exception e) { done.SetException(e); }
+        }, 256 * 1024) { IsBackground = true };
+        thread.UnsafeStart(); // (without the caller's context, which nothing here needs)
+        return done.Task;
+    }
+
+    private static void Read(Process proc, StreamReader from, StringBuilder text, int? most)
+    {
+        var part = new char[16 * 1024];
         int n;
-        while ((n = await from.ReadAsync(part)) > 0)
+        while ((n = from.Read(part)) > 0)
         {
             lock (text) text.Append(part, 0, n);
             if (most is null || text.Length <= most) continue;

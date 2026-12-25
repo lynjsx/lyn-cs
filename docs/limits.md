@@ -369,6 +369,10 @@ Studio, the Admin Console, the project layout and `lyn.json` are now the same as
 
 `lyncs clear` deletes nothing when the `"cache"` folder of `lyn.json` holds something of the app, such as `"ui"`, and says so with exit code 1; it deleted that folder. In a folder that isn't named `.lyn-cache`, only Lyn's own files go: other files stay.
 
+### Many visitors at once and the `sqlite3` program (v0.10.1)
+
+An app that reads SQLite through the `sqlite3` program (no `Microsoft.Data.Sqlite` registered) nearly stood still when more visitors came at once than the computer has cores: every thread waited for a program whose input and output needed a thread as well. Nothing to change in the app.
+
 ---
 
 ## Common Mistakes & Troubleshooting

@@ -35,6 +35,11 @@ public sealed class DevServer : IDisposable
         _listener.Start();
         Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
         _cts = new CancellationTokenSource();
+        // Code of the app waits for the database on its thread, and what it waits for needs one of the pool's too: with as many
+        // visitors as there are cores nobody would get on, for .NET adds one or two threads a second
+        ThreadPool.GetMinThreads(out int workers, out int ports);
+        ThreadPool.GetMaxThreads(out int most, out _);
+        if (workers < 200) ThreadPool.SetMinThreads(Math.Min(200, most), ports);
         _app.ServerStarts();
         // Without the caller's context: someone signed in with LynAuth.Login at startup isn't every visitor's user
         using (ExecutionContext.SuppressFlow())
